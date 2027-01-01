@@ -67,7 +67,7 @@ func (s *Store) UpdateTenantQuota(ctx context.Context, tenantID string, patch do
 	q := s.queries.WithTx(tx)
 	var previous db.TenantQuotaOverrideRow
 	if s.businessAudit {
-		previous, err = q.GetTenantQuotaOverrides(ctx, tenantID)
+		previous, err = q.LockTenantQuotaOverrides(ctx, tenantID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return domain.TenantQuota{}, fmt.Errorf("read prior tenant quota: %w", err)
 		}

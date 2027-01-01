@@ -5,6 +5,12 @@ SELECT max_concurrent, rpm, daily_tokens, updated_by, updated_at
 FROM vela.tenant_quotas
 WHERE tenant_id = $1;
 
+-- name: LockTenantQuotaOverrides :one
+SELECT max_concurrent, rpm, daily_tokens, updated_by, updated_at
+FROM vela.tenant_quotas
+WHERE tenant_id = $1
+FOR UPDATE;
+
 -- name: GetTenantQuotaUsage :one
 SELECT
     (SELECT count(*)

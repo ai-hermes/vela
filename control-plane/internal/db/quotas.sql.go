@@ -36,6 +36,17 @@ func (q *Queries) GetTenantQuotaOverrides(ctx context.Context, tenantID string) 
 	return scanTenantQuotaOverride(q.db.QueryRow(ctx, getTenantQuotaOverrides, tenantID))
 }
 
+const lockTenantQuotaOverrides = `-- name: LockTenantQuotaOverrides :one
+SELECT ` + tenantQuotaOverrideColumns + `
+FROM vela.tenant_quotas
+WHERE tenant_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) LockTenantQuotaOverrides(ctx context.Context, tenantID string) (TenantQuotaOverrideRow, error) {
+	return scanTenantQuotaOverride(q.db.QueryRow(ctx, lockTenantQuotaOverrides, tenantID))
+}
+
 type TenantQuotaUsageRow struct {
 	Concurrent  int64
 	RPM         int64

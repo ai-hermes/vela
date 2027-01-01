@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
@@ -109,8 +111,14 @@ func (s *Store) CheckEmergencyAdmission(ctx context.Context, tenantID string) er
 
 // A clear releases admission while the cutoff stays durable until a subsequent
 // suspension. The canceler can finish batches after a clear or worker restart.
-func (s *Store) SetEmergencySwitch(ctx context.Context, tenantID string, enable bool, reason, operator string) (EmergencySwitch, error) {
-	var result EmergencySwitch
+func (s *Store) SetEmergencySwitch(ctx context.Context, tenantID string, enable bool, reason, operator string) (result EmergencySwitch, err error) {
+	event := emergencySwitchAuditEvent(tenantID, enable)
+	attributable := tenantID == ""
+	if s.businessAudit {
+		defer func() {
+			s.recordEmergencyAdminFailure(ctx, tenantID, event, operator, attributable, err, emergencyAdminAuditAttrs(reason))
+		}()
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return result, err
@@ -127,6 +135,7 @@ func (s *Store) SetEmergencySwitch(ctx context.Context, tenantID string, enable 
 	if err := tx.QueryRow(ctx, "SELECT suspended_at FROM "+target, tenantID).Scan(&result.SuspendedAt); err != nil {
 		return result, fmt.Errorf("read emergency switch: %w", err)
 	}
+	attributable = true
 	result.Changed = enable != (result.SuspendedAt != nil)
 	if result.Changed {
 		var suspendedReason, suspendedBy *string
@@ -156,7 +165,14 @@ func (s *Store) SetEmergencySwitch(ctx context.Context, tenantID string, enable 
 			}
 		}
 	}
-	return result, tx.Commit(ctx)
+	if s.businessAudit {
+		attrs := emergencyAdminAuditAttrs(reason)
+		attrs["changed"], attrs["affectedRequests"] = result.Changed, result.AffectedRequests
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, event, audit.ResultSuccess, operator, attrs); err != nil {
+			return result, err
+		}
+	}
+	return result, s.commitEmergencyAudit(ctx, tx, event)
 }
 
 func emergencyCancellationPending(ctx context.Context, conn db.DBTX, tenantID string, createdAt time.Time) (bool, error) {
@@ -343,6 +359,18 @@ func (s *Store) RecordEmergencyStopFailure(ctx context.Context, claim domain.Eme
 	if current, err := emergencyStopLeaseCurrent(ctx, tx, claim); err != nil || !current {
 		return false, err
 	}
+	if s.businessAudit {
+		// The same lease can survive a failed delete and a retry of its settlement.
+		var recorded bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM vela.audit_outbox WHERE source_id = $1)`,
+			emergencyAttemptSource(binding.ID, claim.Owner)).Scan(&recorded); err != nil {
+			s.reportBusinessAuditFailure(emergencyStopAuditEvent)
+			return false, err
+		}
+		if recorded {
+			return false, nil
+		}
+	}
 	var failures int
 	var firstFailed pgtype.Timestamptz
 	if err := tx.QueryRow(ctx, `SELECT emergency_stop_failures, emergency_stop_first_failed_at
@@ -397,7 +425,13 @@ func (s *Store) RecordEmergencyStopFailure(ctx context.Context, claim domain.Eme
 	if updated.RowsAffected() != 1 {
 		return false, nil
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if s.businessAudit {
+		attrs := map[string]any{"state": nextState}
+		if err := s.enqueueEmergencyAttempt(ctx, tx, binding, claim.Owner, "stop", audit.ResultFailure, attrs); err != nil {
+			return false, err
+		}
+	}
+	if err := s.commitEmergencyAudit(ctx, tx, emergencyStopAuditEvent); err != nil {
 		return false, fmt.Errorf("commit emergency stop failure: %w", err)
 	}
 	return reached, nil
@@ -405,7 +439,15 @@ func (s *Store) RecordEmergencyStopFailure(ctx context.Context, claim domain.Eme
 
 // RetryEmergencyStop makes an emergency_failed binding immediately claimable
 // again. The existing generation and pinned binding remain fenced.
-func (s *Store) RetryEmergencyStop(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) error {
+func (s *Store) RetryEmergencyStop(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, operator, reason string) (err error) {
+	var attributable bool
+	var attrs map[string]any
+	if s.businessAudit {
+		attrs = emergencyRecoveryAuditAttrs(agentID, aggregateID, "retry", reason)
+		defer func() {
+			s.recordEmergencyAdminFailure(ctx, tenantID, emergencyStopAuditEvent, operator, attributable, err, attrs)
+		}()
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -417,6 +459,10 @@ func (s *Store) RetryEmergencyStop(ctx context.Context, tenantID string, agentID
 	})
 	if err != nil {
 		return err
+	}
+	attributable = true
+	if s.businessAudit && row.ActiveBindingID.Valid {
+		attrs["binding_id"] = row.ActiveBindingID.UUID
 	}
 	if row.State != "emergency_failed" {
 		return ErrEmergencyRetryNotAllowed
@@ -439,7 +485,13 @@ func (s *Store) RetryEmergencyStop(ctx context.Context, tenantID string, agentID
 	if updated.RowsAffected() != 1 {
 		return ErrEmergencyRetryNotAllowed
 	}
-	return tx.Commit(ctx)
+	if s.businessAudit {
+		attrs["affectedRequests"] = int64(0)
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, emergencyStopAuditEvent, audit.ResultSuccess, operator, attrs); err != nil {
+			return err
+		}
+	}
+	return s.commitEmergencyAudit(ctx, tx, emergencyStopAuditEvent)
 }
 
 // ForceResetEmergencyAggregate fences off an emergency_failed binding, or an
@@ -447,8 +499,16 @@ func (s *Store) RetryEmergencyStop(ctx context.Context, tenantID string, agentID
 // DeleteActor. Rotating the generation makes any surviving old Actor
 // unreachable by the next request, and the same transaction persists the old
 // binding so the worker keeps retrying deletion by pinned UID.
-func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (EmergencyForceResetResult, error) {
-	var result EmergencyForceResetResult
+func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, operator, reason string) (result EmergencyForceResetResult, err error) {
+	const event = "aggregate.reset"
+	var attributable bool
+	var attrs map[string]any
+	if s.businessAudit {
+		attrs = emergencyRecoveryAuditAttrs(agentID, aggregateID, "force_reset", reason)
+		defer func() {
+			s.recordEmergencyAdminFailure(ctx, tenantID, event, operator, attributable, err, attrs)
+		}()
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return result, err
@@ -460,6 +520,10 @@ func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID strin
 	})
 	if err != nil {
 		return result, err
+	}
+	attributable = true
+	if s.businessAudit && row.ActiveBindingID.Valid {
+		attrs["binding_id"] = row.ActiveBindingID.UUID
 	}
 	var now time.Time
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
@@ -482,6 +546,9 @@ func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID strin
 		return result, fmt.Errorf("load emergency reset Actor binding: %w", err)
 	}
 	previousBinding := bindingFromDB(binding)
+	if s.businessAudit {
+		addEmergencyBindingEvidence(attrs, previousBinding)
+	}
 	if previousBinding.ActorUID == "" || previousBinding.AggregateID != aggregateID {
 		return result, fmt.Errorf("emergency force reset requires a dedicated binding with an Actor UID: %w", ErrEmergencyRecoveryNotAllowed)
 	}
@@ -497,7 +564,16 @@ func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID strin
 		previousBinding.ClusterID, previousBinding.Atespace, previousBinding.ActorName, previousBinding.ActorUID); err != nil {
 		return result, fmt.Errorf("track emergency orphan Actor: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if s.businessAudit {
+		attrs := maps.Clone(attrs)
+		attrs["affectedRequests"] = settled
+		attrs["previous_actor_name"], attrs["actor_name"] = previousBinding.ActorName, updated.DesiredActorName
+		attrs["actor_stopped"], attrs["orphan_tracked"], attrs["generation"] = false, true, updated.Generation
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, event, audit.ResultSuccess, operator, attrs); err != nil {
+			return result, err
+		}
+	}
+	if err := s.commitEmergencyAudit(ctx, tx, event); err != nil {
 		return result, err
 	}
 	metrics.AddTenantTokensUsed(quotaCharged)
@@ -564,12 +640,8 @@ func (s *Store) ClaimDueEmergencyOrphans(ctx context.Context, owner string, leas
 // CompleteEmergencyOrphan removes a cleanup row only while the caller still
 // owns its lease. The caller must already have confirmed the old UID is gone.
 func (s *Store) CompleteEmergencyOrphan(ctx context.Context, bindingID uuid.UUID, owner string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM vela.emergency_orphan_actors
+	return s.settleEmergencyOrphan(ctx, bindingID, owner, audit.ResultSuccess, `DELETE FROM vela.emergency_orphan_actors
 		WHERE binding_id = $1 AND lease_owner = $2`, bindingID, owner)
-	if err != nil {
-		return false, fmt.Errorf("complete emergency orphan Actor: %w", err)
-	}
-	return tag.RowsAffected() == 1, nil
 }
 
 // RescheduleEmergencyOrphan records a failed cleanup attempt, applies the
@@ -578,7 +650,7 @@ func (s *Store) CompleteEmergencyOrphan(ctx context.Context, bindingID uuid.UUID
 func (s *Store) RescheduleEmergencyOrphan(ctx context.Context, bindingID uuid.UUID, owner string, retryAfter time.Duration, message string) (bool, error) {
 	message = boundedEmergencyStopError(message)
 	micros := retryMicros(retryAfter)
-	tag, err := s.pool.Exec(ctx, `UPDATE vela.emergency_orphan_actors
+	return s.settleEmergencyOrphan(ctx, bindingID, owner, audit.ResultFailure, `UPDATE vela.emergency_orphan_actors
 		SET attempt_count = attempt_count + 1,
 		    next_attempt_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
 		    last_error = $4,
@@ -586,10 +658,6 @@ func (s *Store) RescheduleEmergencyOrphan(ctx context.Context, bindingID uuid.UU
 		    lease_expires_at = NULL,
 		    updated_at = clock_timestamp()
 		WHERE binding_id = $1 AND lease_owner = $2`, bindingID, owner, micros, message)
-	if err != nil {
-		return false, fmt.Errorf("reschedule emergency orphan Actor: %w", err)
-	}
-	return tag.RowsAffected() == 1, nil
 }
 
 func (s *Store) CountEmergencyOrphans(ctx context.Context) (int64, error) {
@@ -624,7 +692,13 @@ func (s *Store) CompleteEmergencyStop(ctx context.Context, claim domain.Emergenc
 	if err != nil {
 		return false, 0, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if s.businessAudit {
+		if err := s.enqueueEmergencyAttempt(ctx, tx, binding, claim.Owner, "stop", audit.ResultSuccess,
+			map[string]any{"affectedRequests": settled}); err != nil {
+			return false, 0, err
+		}
+	}
+	if err := s.commitEmergencyAudit(ctx, tx, emergencyStopAuditEvent); err != nil {
 		return false, 0, err
 	}
 	metrics.AddTenantTokensUsed(charged)

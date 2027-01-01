@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -27,6 +28,115 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
+
+func TestEmergencySwitchAudit(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
+	server := httptest.NewServer(api.API{Store: db, AdminToken: adminToken, AuditEventsEnabled: true}.Router())
+	defer server.Close()
+	const tenantPath = "/admin/v1/tenants/integration/"
+	const globalPath = "/admin/v1/kill-switch"
+	call(t, server.URL, "POST", globalPath, adminToken, map[string]any{"enabled": true, "reason": "INC-201"}, 200, nil)
+	call(t, server.URL, "POST", globalPath, adminToken, map[string]any{"enabled": false, "reason": "INC-202"}, 200, nil)
+	call(t, server.URL, "POST", tenantPath+"suspend", adminToken, map[string]string{"reason": "\u0002INC-301"}, 200, nil)
+	call(t, server.URL, "POST", tenantPath+"suspend", adminToken, map[string]string{"reason": "Bearer example-private-token"}, 200, nil)
+	call(t, server.URL, "POST", "/admin/v1/tenants/missing/suspend", adminToken, map[string]string{"reason": "INC-302"}, 404, nil)
+
+	if _, err := conn.Exec(ctx, `ALTER TABLE vela.audit_outbox ADD CONSTRAINT reject_resume_success
+		CHECK (event <> 'tenant.resume' OR result <> 'success')`); err != nil {
+		t.Fatal(err)
+	}
+	call(t, server.URL, "POST", tenantPath+"resume", adminToken, map[string]string{"reason": "INC-303"}, 503, nil)
+	var suspended bool
+	if err := conn.QueryRow(ctx, `SELECT suspended_at IS NOT NULL FROM vela.tenants WHERE id = 'integration'`).Scan(&suspended); err != nil || !suspended {
+		t.Fatalf("tenant suspension after outbox rejection = %t, err = %v", suspended, err)
+	}
+	if _, err := conn.Exec(ctx, `ALTER TABLE vela.audit_outbox DROP CONSTRAINT reject_resume_success`); err != nil {
+		t.Fatal(err)
+	}
+	call(t, server.URL, "POST", tenantPath+"resume", adminToken, map[string]string{"reason": "INC-304"}, 200, nil)
+
+	var platform, safeReason, redacted int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE tenant_id IS NULL AND event IN ('global.suspend', 'global.resume')),
+		count(*) FILTER (WHERE event = 'tenant.suspend' AND attrs->>'reason' = 'INC-301'),
+		count(*) FILTER (WHERE event = 'tenant.suspend' AND attrs->>'reason' = '[REDACTED]')
+		FROM vela.audit_outbox`).Scan(&platform, &safeReason, &redacted); err != nil || platform != 2 || safeReason != 1 || redacted != 1 {
+		t.Fatalf("platform=%d safe reason=%d redacted=%d err=%v", platform, safeReason, redacted, err)
+	}
+	if n, err := db.AppendPendingAuditEvents(ctx, 20); err != nil || n != 6 {
+		t.Fatalf("appended %d emergency audit events, err = %v", n, err)
+	}
+	items := readEmergencyAuditItems(t, server.URL)
+	if len(items) != 4 || items[0].Event != "tenant.resume" || items[0].Result != "success" ||
+		items[1].Event != "tenant.resume" || items[1].Result != "failure" ||
+		items[2].Attrs["changed"] != false || items[3].Attrs["changed"] != true {
+		t.Fatalf("unexpected tenant switch audit projection: %+v", items)
+	}
+}
+
+type emergencyAuditItem struct {
+	Event      string
+	Result     string
+	Actor      string
+	OccurredAt time.Time
+	Attrs      map[string]any
+}
+
+func readEmergencyAuditItems(t *testing.T, baseURL string) []emergencyAuditItem {
+	t.Helper()
+	var page struct{ Items []emergencyAuditItem }
+	call(t, baseURL, "GET", "/v1/audit-events", testAPIToken, nil, 200, &page)
+	for _, item := range page.Items {
+		if item.OccurredAt.IsZero() || (item.Actor != "admin" && item.Actor != "system") {
+			t.Fatalf("invalid audit metadata: %+v", item)
+		}
+		for key := range item.Attrs {
+			switch key {
+			case "agentId", "aggregateId", "action", "affectedRequests", "changed":
+			default:
+				t.Fatalf("private audit attribute %q in %+v", key, item)
+			}
+		}
+	}
+	return page.Items
+}
+
+func assertEmergencyAggregateAudit(t *testing.T, env *phase2Env, want map[string]int) {
+	t.Helper()
+	if _, err := env.db.AppendPendingAuditEvents(env.ctx, 20); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]int)
+	for _, item := range readEmergencyAuditItems(t, env.server.URL) {
+		if item.Event == "aggregate.emergency_stop" || item.Event == "aggregate.reset" {
+			action, _ := item.Attrs["action"].(string)
+			got[action+"/"+item.Result+"/"+item.Actor]++
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("aggregate audit events = %v, want %v", got, want)
+	}
+}
+
+func TestEmergencyStopAuditDeduplicatesSettlement(t *testing.T) {
+	env := newPhase2EnvWithAudit(t, 0, true)
+	agent := env.registerDedicated(t, "emergency-dedup")
+	admitEmergencyRun(t, env, agent, "emergency-dedup")
+	if _, err := env.db.SetEmergencySwitch(env.ctx, "integration", true, "INC-305", "test-admin"); err != nil {
+		t.Fatal(err)
+	}
+	old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	claim, err := env.db.ClaimEmergencyStop(env.ctx, old, 0, time.Minute)
+	if err != nil || claim == nil {
+		t.Fatalf("emergency claim = %+v, err = %v", claim, err)
+	}
+	for range 2 {
+		reached, err := env.db.RecordEmergencyStopFailure(env.ctx, *claim, "delete failed", 2, time.Hour)
+		if err != nil || reached {
+			t.Fatalf("settlement reached the second-attempt threshold = %t, err = %v", reached, err)
+		}
+	}
+	assertEmergencyAggregateAudit(t, env, map[string]int{"stop/failure/system": 1})
+}
 
 func TestEmergencyTenantCooperativeConvergence(t *testing.T) {
 	env := newPhase2Env(t, 0)
@@ -636,7 +746,7 @@ func TestEmergencyStopReclaimsExpiredLeaseAfterClear(t *testing.T) {
 }
 
 func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
-	env := newPhase2Env(t, 0)
+	env := newPhase2EnvWithAudit(t, 0, true)
 	var logs bytes.Buffer
 	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	agent := env.registerDedicated(t, "emergency-failure-threshold")
@@ -744,6 +854,7 @@ func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
 		fresh.DesiredActorName == old.DesiredActorName {
 		t.Fatalf("fresh binding after retry = %+v", fresh)
 	}
+	assertEmergencyAggregateAudit(t, env, map[string]int{"stop/failure/system": 3, "retry/success/admin": 1, "stop/success/system": 1})
 }
 
 func TestEmergencyStopFailureTimeoutTransitionsToRecoverableState(t *testing.T) {
@@ -937,7 +1048,7 @@ func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
 }
 
 func TestEmergencyForceResetRequiresExpiredLease(t *testing.T) {
-	env := newPhase2Env(t, 0)
+	env := newPhase2EnvWithAudit(t, 0, true)
 	var logs bytes.Buffer
 	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	agent := env.registerDedicated(t, "emergency-expired-lease")
@@ -996,10 +1107,11 @@ func TestEmergencyForceResetRequiresExpiredLease(t *testing.T) {
 		t.Fatalf("expired-lease force reset orphan count = %d, err = %v", count, err)
 	}
 	env.createRequest(t, agent, "emergency-after-expired-lease", "emergency")
+	assertEmergencyAggregateAudit(t, env, map[string]int{"retry/failure/admin": 1, "force_reset/failure/admin": 1, "force_reset/success/admin": 1})
 }
 
 func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
-	env := newPhase2Env(t, 0)
+	env := newPhase2EnvWithAudit(t, 0, true)
 	var logs bytes.Buffer
 	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	_, _, oldBinding, recovered := forceResetExpiredEmergency(t, env, "emergency-orphan-restart")
@@ -1026,7 +1138,7 @@ func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
 		t.Fatalf("orphan failure audit missing: %s", logs.String())
 	}
 
-	reopened, err := store.Open(env.ctx, testDatabaseURL)
+	reopened, err := store.Open(env.ctx, testDatabaseURL, store.WithBusinessAudit(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1062,6 +1174,7 @@ func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
 	if !bytes.Contains(logs.Bytes(), []byte(`"audit_result":"success"`)) {
 		t.Fatalf("orphan success audit missing: %s", logs.String())
 	}
+	assertEmergencyAggregateAudit(t, env, map[string]int{"force_reset/success/admin": 1, "orphan_cleanup/failure/system": 2, "orphan_cleanup/success/system": 1})
 }
 
 func TestEmergencyForceResetPreservesSameNameReplacementUID(t *testing.T) {

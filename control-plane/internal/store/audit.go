@@ -42,18 +42,25 @@ func (s *Store) enqueueAdminAudit(ctx context.Context, tx pgx.Tx, tenantID, even
 	if attrs == nil {
 		attrs = make(map[string]any)
 	}
-	attrs["occurredAt"] = time.Now().UTC()
 	if principal != "" {
 		attrs["admin_principal"] = principal
 	}
+	entry := AuditEvent{Event: event, Result: result, Actor: "admin"}
+	if tenantID != "" {
+		entry.TenantID = &tenantID
+	}
+	return s.enqueueBusinessAudit(ctx, tx, event+":"+uuid.NewString(), entry, attrs)
+}
+
+func (s *Store) enqueueBusinessAudit(ctx context.Context, tx pgx.Tx, sourceID string, entry AuditEvent, attrs map[string]any) error {
+	attrs["occurredAt"] = time.Now().UTC()
 	raw, err := json.Marshal(attrs)
 	if err == nil {
-		err = EnqueueAuditEvent(ctx, tx, event+":"+uuid.NewString(), AuditEvent{
-			TenantID: &tenantID, Event: event, Result: result, Actor: "admin", Attrs: raw,
-		})
+		entry.Attrs = raw
+		err = EnqueueAuditEvent(ctx, tx, sourceID, entry)
 	}
 	if err != nil {
-		s.reportBusinessAuditFailure(event)
+		s.reportBusinessAuditFailure(entry.Event)
 	}
 	return err
 }
@@ -64,7 +71,8 @@ func (s *Store) reportBusinessAuditFailure(event string) {
 }
 
 // RecordAdminAuditFailure preserves attributable attempts that made no durable
-// business change. The caller must establish tenant ownership first.
+// business change. The caller must establish tenant ownership first, or pass
+// an empty tenant ID for a platform operation.
 func (s *Store) RecordAdminAuditFailure(ctx context.Context, tenantID, event, principal string, attrs map[string]any) {
 	if !s.businessAudit {
 		return

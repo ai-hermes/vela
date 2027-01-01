@@ -561,12 +561,16 @@ type phase2Env struct {
 }
 
 func newPhase2Env(t *testing.T, maxAggregates int) *phase2Env {
+	return newPhase2EnvWithAudit(t, maxAggregates, false)
+}
+
+func newPhase2EnvWithAudit(t *testing.T, maxAggregates int, auditEnabled bool) *phase2Env {
 	t.Helper()
 	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
 	resetInfrastructure(t, ctx)
-	db, err := store.Open(ctx, testDatabaseURL)
+	db, err := store.Open(ctx, testDatabaseURL, store.WithBusinessAudit(auditEnabled))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +613,8 @@ func newPhase2Env(t *testing.T, maxAggregates int) *phase2Env {
 	t.Cleanup(provisioner.Close)
 	server := httptest.NewServer(api.API{
 		Store: db, Health: db, AdminToken: adminToken, Prober: fakeProber{},
-		Provisioner: provisioner, ProvisionTimeout: 5 * time.Second,
+		AuditEventsEnabled: auditEnabled,
+		Provisioner:        provisioner, ProvisionTimeout: 5 * time.Second,
 		EventPollInterval: 10 * time.Millisecond, Logger: logger,
 	}.Router())
 	t.Cleanup(server.Close)
