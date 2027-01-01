@@ -60,9 +60,10 @@ type Harvester struct {
 	// Lease is the grace period added to each request's remaining harvest
 	// deadline. It covers database settlement after the step deadline and
 	// defaults to 30 seconds.
-	Lease  time.Duration
-	Owner  string
-	Logger *slog.Logger
+	Lease          time.Duration
+	Owner          string
+	Logger         *slog.Logger
+	DrainToolAudit func(context.Context, domain.Request) error
 }
 
 // Run starts the harvest loop. It returns nil when the context is cancelled.
@@ -118,6 +119,11 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 		}
 	}
 	started := time.Now()
+	if h.DrainToolAudit != nil {
+		drain, done := context.WithTimeout(ctx, time.Second)
+		_ = h.DrainToolAudit(drain, claim.Request)
+		done()
+	}
 	stepCtx, cancel := h.stepContext(ctx, claim)
 	defer cancel()
 	result := make(map[string]string, len(h.Steps))

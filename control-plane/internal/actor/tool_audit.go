@@ -103,6 +103,9 @@ func (c *Client) toolAuditRequest(ctx context.Context, submissionID int64, metho
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	if err := CheckLease(ctx); err != nil {
+		return nil, err
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("%w: send request: %w", ErrToolAuditUnavailable, err)

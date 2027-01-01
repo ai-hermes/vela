@@ -57,6 +57,7 @@ type Metrics struct {
 	CallbackDeadTotal        prometheus.Counter
 
 	AuditOutboxPending, AuditOutboxOldestAgeSeconds, AuditStorePrivilegedRuntime prometheus.Gauge
+	AuditWriteFailures                                                           *prometheus.CounterVec
 
 	ArtifactOperations *prometheus.CounterVec
 
@@ -194,6 +195,9 @@ func New() *Metrics {
 		AuditStorePrivilegedRuntime: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "vela_audit_store_privileged_runtime", Help: "Whether the audit-enabled process has privileged access to audit events.",
 		}),
+		AuditWriteFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_audit_write_failures_total", Help: "Audit write failures by persistence stage.",
+		}, []string{"stage"}),
 		ArtifactOperations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_artifact_operations_total",
 			Help: "Total artifact API operations by low-cardinality operation and result.",
@@ -280,7 +284,7 @@ func New() *Metrics {
 		m.CallbackDeliveryDuration,
 		m.CallbackOutboxPending,
 		m.CallbackDeadTotal,
-		m.AuditOutboxPending, m.AuditOutboxOldestAgeSeconds, m.AuditStorePrivilegedRuntime,
+		m.AuditOutboxPending, m.AuditOutboxOldestAgeSeconds, m.AuditStorePrivilegedRuntime, m.AuditWriteFailures,
 		m.ArtifactOperations,
 		m.ProvisionTotal,
 		m.ProvisionDuration,
@@ -303,6 +307,9 @@ func New() *Metrics {
 // initSeries materializes the finite label sets at zero so a scrape always
 // exposes every documented metric, including before the first event.
 func (m *Metrics) initSeries() {
+	for _, stage := range []string{"runtime_journal", "control_outbox", "ledger"} {
+		m.AuditWriteFailures.WithLabelValues(stage)
+	}
 	for _, route := range []string{"/healthz", "/metrics"} {
 		m.HTTPRequests.WithLabelValues("GET", route, "200")
 		m.HTTPRequestDuration.WithLabelValues("GET", route)
@@ -372,6 +379,10 @@ func (m *Metrics) initSeries() {
 	for _, outcome := range []string{"success", "failed"} {
 		m.EmergencyStopTotal.WithLabelValues(outcome)
 	}
+}
+
+func AddAuditWriteFailures(stage string, delta int64) {
+	Default().AuditWriteFailures.WithLabelValues(stage).Add(float64(delta))
 }
 
 // Handler returns the Prometheus text exposition handler for this registry.

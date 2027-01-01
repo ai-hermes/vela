@@ -47,6 +47,7 @@ func main() {
 		store.WithSubagentLimits(cfg.SubagentLimits()),
 		store.WithTenantQuotaDefaults(cfg.TenantQuotaLimits()),
 		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)),
+		store.WithToolAuditCollection(cfg.AuditEventsEnabled && cfg.ToolAuditCollectionEnabled),
 		store.WithLogger(logger))
 	if err != nil {
 		logger.Error("open store", "error", err)
@@ -188,6 +189,16 @@ func main() {
 		logger.Warn("artifact storage unavailable; artifact endpoints, Agent imports, and maintenance disabled")
 	}
 	artifactImportStep.Importer = artifactService
+	var auditCollector *worker.ToolAuditCollector
+	if cfg.AuditEventsEnabled && cfg.ToolAuditCollectionEnabled && resolver != nil {
+		auditCollector = &worker.ToolAuditCollector{
+			Store: db, Resolver: resolver, Interval: cfg.ReconcileInterval,
+			Timeout: cfg.ActorRequestTimeout, Logger: logger, WriteFailures: metrics.AddAuditWriteFailures,
+		}
+		if provisioner != nil {
+			provisioner.DrainToolAudit = auditCollector.DrainBinding
+		}
+	}
 	if artifactService != nil {
 		artifactService.Logger = logger
 		run("artifact-maintenance", func(ctx context.Context) error {
@@ -271,6 +282,10 @@ func main() {
 			Store: db, Resolver: resolver, Steps: harvestSteps,
 			Interval: cfg.ReconcileInterval, Concurrency: cfg.HarvestConcurrency,
 			Timeout: cfg.HarvestTimeout, Owner: cfg.ConsumerName, Logger: logger,
+		}
+		if auditCollector != nil {
+			run("tool-audit-collection", auditCollector.Run)
+			harvester.DrainToolAudit = auditCollector.Drain
 		}
 		run("request-harvester", harvester.Run)
 		handlers := worker.NewResolutionHandlers(db, resolver, provisioner, logger)
@@ -359,6 +374,9 @@ func runAuditOutbox(ctx context.Context, db *store.Store, interval time.Duration
 	tick, m := time.Tick(interval), metrics.Default()
 	for ctx.Err() == nil {
 		_, appendErr := db.AppendPendingAuditEvents(ctx, 100)
+		if appendErr != nil && ctx.Err() == nil {
+			metrics.AddAuditWriteFailures("ledger", 1)
+		}
 		count, age, backlogErr := db.AuditOutboxBacklog(ctx)
 		if backlogErr == nil {
 			m.AuditOutboxPending.Set(float64(count))

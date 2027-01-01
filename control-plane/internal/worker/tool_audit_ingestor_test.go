@@ -25,15 +25,16 @@ type auditJournalReply struct {
 }
 
 type auditIngestFixture struct {
-	t         *testing.T
-	source    ToolAuditSource
-	cursor    ToolAuditCursor
-	entries   []ToolAuditOutboxEntry
-	replies   []auditJournalReply
-	acks      []int64
-	deltas    []int64
-	commitErr error
-	ackErr    error
+	t              *testing.T
+	source         ToolAuditSource
+	cursor         ToolAuditCursor
+	entries        []ToolAuditOutboxEntry
+	replies        []auditJournalReply
+	acks           []int64
+	deltas         []int64
+	outboxFailures int64
+	commitErr      error
+	ackErr         error
 }
 
 func newAuditIngestFixture(t *testing.T) (*auditIngestFixture, *ToolAuditIngestor) {
@@ -43,6 +44,10 @@ func newAuditIngestFixture(t *testing.T) (*auditIngestFixture, *ToolAuditIngesto
 	}}
 	return f, &ToolAuditIngestor{Store: f, Runtime: f, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		WriteFailures: func(stage string, delta int64) {
+			if stage == "control_outbox" {
+				f.outboxFailures += delta
+				return
+			}
 			if stage != "runtime_journal" || delta <= 0 || f.cursor.WriteFailuresTotal == 0 {
 				t.Fatalf("metric before commit or with unexpected labels: %s %d", stage, delta)
 			}
@@ -160,6 +165,9 @@ func TestToolAuditIngestorCommitFailureDoesNotAck(t *testing.T) {
 	}
 	if f.cursor.JournalID != "" || len(f.acks)+len(f.entries)+len(f.deltas) != 0 {
 		t.Fatalf("failed transaction advanced collection: %+v", f)
+	}
+	if f.outboxFailures != 1 {
+		t.Fatalf("outbox failures = %d, want 1", f.outboxFailures)
 	}
 	f.commitErr = nil
 	f.ingest(ingestor, 1)

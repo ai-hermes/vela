@@ -56,6 +56,13 @@ func (p *Provisioner) PrepareConfigSwitch(ctx context.Context, lease store.Confi
 			staged[request.ID] = snapshot
 		}
 	}
+	if p.DrainToolAudit != nil {
+		drain, done := context.WithTimeout(actor.WithLeaseCheck(ctx, func(ctx context.Context) error {
+			return s.CheckConfigDrainClosed(ctx, lease)
+		}), p.prepareTimeout())
+		p.DrainToolAudit(drain, binding.ID)
+		done()
+	}
 	prep, done := context.WithTimeout(ctx, p.prepareTimeout())
 	defer done()
 	if err := s.CheckConfigDrainClosed(prep, lease); err != nil {

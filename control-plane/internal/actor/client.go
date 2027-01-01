@@ -485,6 +485,12 @@ type CapabilitiesFeatures struct {
 	// Ignore non-boolean values so this advisory capability cannot affect readiness.
 	SubmissionIdentity json.RawMessage `json:"submissionIdentity,omitempty"`
 	ConfigRevision     json.RawMessage `json:"configRevision,omitempty"`
+	ToolAuditJournal   json.RawMessage `json:"toolAuditJournal,omitempty"`
+}
+
+func (f CapabilitiesFeatures) SupportsToolAuditJournal() bool {
+	var enabled bool
+	return json.Unmarshal(f.ToolAuditJournal, &enabled) == nil && enabled
 }
 
 func (f CapabilitiesFeatures) configGate(version string) domain.BindingConfigGate {

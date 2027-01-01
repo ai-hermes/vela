@@ -28,6 +28,7 @@ type Store struct {
 	harvestSteps   []string
 	harvestMu      sync.RWMutex
 	log            *slog.Logger
+	toolAudit      bool
 
 	listenerConfig *pgx.ConnConfig
 	listenerCancel context.CancelFunc
@@ -40,6 +41,7 @@ type openConfig struct {
 	quotaDefaults  domain.TenantQuotaLimits
 	harvestSteps   []string
 	logger         *slog.Logger
+	toolAudit      bool
 }
 
 // WithLogger injects the store's structured logger (used for ledger anomaly
@@ -61,6 +63,10 @@ func (s *Store) logger() *slog.Logger {
 
 // OpenOption customizes store construction.
 type OpenOption func(*openConfig)
+
+func WithToolAuditCollection(enabled bool) OpenOption {
+	return func(config *openConfig) { config.toolAudit = enabled }
+}
 
 // WithMaxConns overrides the default pool size for a single control-plane
 // process. A non-positive value keeps the default.
@@ -167,6 +173,7 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		quotaDefaults:  optionsConfig.quotaDefaults,
 		harvestSteps:   optionsConfig.harvestSteps,
 		log:            optionsConfig.logger,
+		toolAudit:      optionsConfig.toolAudit,
 		listenerConfig: listenerConfig,
 		listenerCancel: listenerCancel,
 		listenerDone:   make(chan struct{}),
@@ -620,7 +627,22 @@ func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(
 }
 
 func (s *Store) MarkAdmitted(ctx context.Context, id uuid.UUID, submissionID int64) error {
-	rows, err := s.queries.MarkAdmitted(ctx, db.MarkAdmittedParams{
+	if !s.toolAudit {
+		return markAdmitted(ctx, s.queries, id, submissionID)
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := markAdmitted(ctx, s.queries.WithTx(tx), id, submissionID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO vela.tool_audit_collection (request_id, binding_id, submission_id)
+			SELECT id, binding_id, actor_submission_id FROM vela.agent_requests WHERE id = $1
+			ON CONFLICT (request_id) DO NOTHING`, id)
+		return err
+	})
+}
+
+func markAdmitted(ctx context.Context, queries *db.Queries, id uuid.UUID, submissionID int64) error {
+	rows, err := queries.MarkAdmitted(ctx, db.MarkAdmittedParams{
 		ID: id, ActorSubmissionID: pgtype.Int8{Int64: submissionID, Valid: true},
 	})
 	if err != nil {
