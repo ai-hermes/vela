@@ -2,8 +2,10 @@ package provision
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
@@ -48,9 +50,6 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 		SuspendActorForConfigSwitch(context.Context, string, string, string, func(context.Context) error) (*pb.Actor, *pb.Snapshot, error)
 		UpdateActorConfigImage(context.Context, string, string, string, string, func(context.Context) error) (ateapi.Actor, error)
 	})
-	if !ok || !lifecycle.ImageVolumeSwapEnabled() {
-		return ateapi.ErrImageVolumeSwapDisabled
-	}
 	check := func(ctx context.Context) error { _, err := s.ConfigSwitchPhase(ctx, lease, false); return err }
 	drained := func(ctx context.Context) error { _, err := s.ConfigSwitchPhase(ctx, lease, true); return err }
 	ctx = actor.WithLeaseCheck(ctx, check)
@@ -62,64 +61,79 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 	if err != nil {
 		return err
 	}
+	fail := func(reason string, cause error, retry bool) error {
+		return exitConfigSwitch(ctx, s, b, lease, a, client, reason, cause, retry)
+	}
+	if !ok || !lifecycle.ImageVolumeSwapEnabled() {
+		return fail("volume swap disabled", ateapi.ErrImageVolumeSwapDisabled, false)
+	}
 	if a.Status != store.AssignmentApplying || a.DerivedTemplate == nil || a.BaseTemplate == nil || a.BaseUID == nil || a.BaseVersion == nil {
-		return fmt.Errorf("config switch target was not persisted")
+		return fail("target was not persisted", nil, false)
 	}
 	version, err := strconv.ParseInt(*a.BaseVersion, 10, 64)
 	if err != nil || version <= 0 {
-		return fmt.Errorf("invalid persisted config switch base version")
+		return fail("invalid persisted base version", err, false)
 	}
 	if err := check(ctx); err != nil {
 		return err
 	}
 	template, err := lifecycle.GetActorTemplate(ctx, b.Atespace, *a.DerivedTemplate)
 	if err != nil {
-		return err
+		return fail("target template unavailable", err, !permanentConfigRPC(err))
 	}
 	if template.GetMetadata().GetAtespace() != b.Atespace || template.GetMetadata().GetName() != *a.DerivedTemplate {
-		return domain.ErrAggregateStateChanged
+		return fail("target template identity changed", nil, false)
 	}
 	volume, err := configImageVolume(template, "runtime")
 	if err != nil {
-		return err
+		return fail("target template has incompatible volume", err, false)
 	}
 	image, err := domain.ParseSkillImage(volume.Reference)
 	if err != nil || configTemplateName(*a.BaseTemplate, *a.BaseUID, version, image.Digest) != *a.DerivedTemplate {
-		return fmt.Errorf("persisted config switch target no longer matches its image")
+		return fail("persisted target no longer matches its image", err, false)
 	}
 	if err := check(ctx); err != nil {
 		return err
 	}
 	current, err := client.GetActor(ctx, b.Atespace, b.ActorName)
 	if err != nil {
-		return err
+		return fail("Actor lookup failed", err, !permanentConfigRPC(err))
 	}
 	if current.UID != b.ActorUID {
-		return domain.ErrAggregateStateChanged
+		return fail("Actor UID changed", nil, false)
 	}
 	updated := current.TemplateAtespace == b.Atespace && current.TemplateName == *a.DerivedTemplate
 	if phase == "updated" && !updated {
-		return fmt.Errorf("Actor no longer uses the confirmed config switch template")
+		return fail("Actor no longer uses confirmed template", nil, false)
 	}
 	if !updated {
 		switch phase {
 		case "claimed", "preparing", "draining":
 			if err := p.PrepareConfigSwitch(ctx, lease); err != nil {
-				return err
+				if errors.Is(err, actor.ErrActorBusy) {
+					return fail("actor_busy", err, true)
+				}
+				return fail("prepare-sleep failed", err, !permanentConfigRPC(err))
 			}
-		case "prepared", "suspended":
+		case "prepared", "suspended", "updating":
 		default:
 			return fmt.Errorf("unexpected config switch phase %q", phase)
 		}
 		if _, _, err := lifecycle.SuspendActorForConfigSwitch(ctx, b.Atespace, b.ActorName, b.ActorUID, drained); err != nil {
+			return fail("durable suspension unavailable", err, !permanentConfigRPC(err))
+		}
+		if err := s.SetConfigSwitchVolumePhase(ctx, lease, "updating"); err != nil {
 			return err
 		}
 		current, err = lifecycle.UpdateActorConfigImage(ctx, b.Atespace, b.ActorName, b.ActorUID, *a.DerivedTemplate, drained)
 		if err != nil {
+			if permanentConfigRPC(err) {
+				return fail("volume update rejected", err, false)
+			}
 			return err
 		}
 	}
-	if err := s.MarkConfigSwitchUpdated(ctx, lease); err != nil {
+	if err := s.SetConfigSwitchVolumePhase(ctx, lease, "updated"); err != nil {
 		return err
 	}
 	if current.State != "ACTOR_STATE_RUNNING" {
@@ -131,7 +145,7 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 			return err
 		}
 		if resumed.UID != b.ActorUID || resumed.TemplateAtespace != b.Atespace || resumed.TemplateName != *a.DerivedTemplate {
-			return domain.ErrAggregateStateChanged
+			return fail("resumed Actor identity or template changed", nil, false)
 		}
 	}
 	adapter, err := p.HarnessAdapter(ctx, b.TenantID, b.AgentID)
@@ -143,12 +157,69 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 	}
 	probed, err := p.Prober.Probe(ctx, registrationFor(b, adapter))
 	if err != nil {
+		if permanentConfigRPC(err) {
+			return fail("resumed Actor identity or harness changed", err, false)
+		}
 		return err
 	}
+	if probed.ActorUID != b.ActorUID || probed.HarnessID != b.HarnessID {
+		return fail("resumed Actor identity or harness changed", nil, false)
+	}
 	if !probed.ConfigGate.AllowsMaterialization(p.Profiles[b.ClusterID].SubstrateVersion) {
-		return fmt.Errorf("resumed Actor no longer reports config verification")
+		return fail("resumed Actor no longer reports config verification", nil, false)
 	}
 	return s.FinishConfigSwitch(ctx, lease, store.VerifiedConfigMount{ActorUID: probed.ActorUID, HarnessID: probed.HarnessID,
 		Digests: a.DesiredDigests, ImageReference: volume.Reference, TemplateName: *a.DerivedTemplate,
 		BaseTemplate: *a.BaseTemplate, BaseUID: *a.BaseUID, BaseVersion: version})
+}
+
+func permanentConfigRPC(err error) bool {
+	return errors.Is(err, ateapi.ErrNotFound) || errors.Is(err, ateapi.ErrPermissionDenied) ||
+		errors.Is(err, ateapi.ErrInvalidArgument) || errors.Is(err, ateapi.ErrImageVolumeSwapDisabled) ||
+		errors.Is(err, ateapi.ErrConfigUpdateRejected) || errors.Is(err, actor.ErrHarnessConflict) ||
+		errors.Is(err, actor.ErrPinnedIdentityMismatch)
+}
+
+func exitConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lease store.ConfigSwitchLease,
+	a store.ActorConfigAssignment, client AteAPI, reason string, cause error, retry bool) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+	defer cancel()
+	phase, err := s.ConfigSwitchPhase(cleanup, lease, false)
+	if err != nil {
+		return errors.Join(fmt.Errorf("config switch: %s", reason), cause, err)
+	}
+	current, err := client.GetActor(cleanup, b.Atespace, b.ActorName)
+	sameActor := err == nil && current.UID == b.ActorUID
+	if retry && (err == nil && !sameActor || errors.Is(err, ateapi.ErrNotFound)) {
+		reason, retry = "Actor UID changed or Actor disappeared", false
+	}
+	failure := errors.Join(fmt.Errorf("config switch: %s", reason), cause)
+	previous := ""
+	if a.BaseTemplate != nil {
+		previous = *a.BaseTemplate
+		if a.CompositeDigest != nil && a.BaseUID != nil && a.BaseVersion != nil {
+			version, _ := strconv.ParseInt(*a.BaseVersion, 10, 64)
+			previous = configTemplateName(previous, *a.BaseUID, version, *a.CompositeDigest)
+		}
+	}
+	oldMounted := sameActor && previous != "" && current.TemplateAtespace == b.Atespace && current.TemplateName == previous
+	targetMounted := sameActor && a.DerivedTemplate != nil && current.TemplateAtespace == b.Atespace && current.TemplateName == *a.DerivedTemplate
+	actorGone := errors.Is(err, ateapi.ErrNotFound) || err == nil && !sameActor
+	if phase == "updating" && !oldMounted && !targetMounted && !actorGone {
+		return errors.Join(failure, err)
+	}
+	state := "active"
+	if sameActor && current.State == "ACTOR_STATE_SUSPENDED" {
+		state = "suspended"
+	}
+	snapshotPending := state == "suspended" && (phase == "prepared" || phase == "suspended")
+	if retry && (!sameActor || (current.State != "ACTOR_STATE_RUNNING" && !snapshotPending) || phase == "updating" || phase == "updated") {
+		return errors.Join(failure, err)
+	}
+	if !oldMounted {
+		previous = ""
+	}
+	return errors.Join(failure, s.ExitConfigSwitch(cleanup, lease, store.ConfigSwitchExit{
+		Phase: phase, ActorUID: b.ActorUID, State: state, Reason: reason, PreviousTemplate: previous, Retry: retry, PreserveMount: oldMounted || retry,
+	}))
 }

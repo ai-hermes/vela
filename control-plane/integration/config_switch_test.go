@@ -88,6 +88,27 @@ func testConfigSwitch(t *testing.T, origin string) {
 	}
 	assertState("config_switching", store.AssignmentApplying, nil)
 
+	takeover := func(wantPhase string) {
+		t.Helper()
+		old := lease
+		_, err := conn.Exec(ctx, "UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp() WHERE active_binding_id = $1", binding.ID)
+		check(err)
+		expiredIDs, err := state.ExpiredConfigSwitches(ctx, 4)
+		check(err)
+		if len(expiredIDs) != 1 || expiredIDs[0] != binding.ID {
+			t.Fatalf("expired switches = %v", expiredIDs)
+		}
+		lease, err = state.TakeOverConfigSwitch(ctx, binding, "recovery-"+wantPhase, time.Minute)
+		check(err)
+		phase, err := state.ConfigSwitchPhase(ctx, lease, true)
+		check(err)
+		if phase != wantPhase || lease.Epoch != old.Epoch+1 {
+			t.Fatalf("takeover got phase=%s epoch=%d, want %s/%d", phase, lease.Epoch, wantPhase, old.Epoch+1)
+		}
+		if err := state.FinishConfigSwitch(ctx, old, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
+			t.Fatalf("superseded owner could finish: %v", err)
+		}
+	}
 	if origin == "active" {
 		phase, err := state.ConfigSwitchPhase(ctx, lease, false)
 		check(err)
@@ -101,36 +122,24 @@ func testConfigSwitch(t *testing.T, origin string) {
 			t.Fatalf("drain closed with an outstanding reader: %v", err)
 		}
 		state.ReleaseConfigDrain(ctx, drain)
+		takeover("preparing")
 		check(state.CheckConfigDrainClosed(ctx, lease))
 		check(state.SetConfigDrainPhase(ctx, lease, "prepared"))
+		takeover("prepared")
+	} else {
+		takeover("suspended")
 	}
 	if err := state.FinishConfigSwitch(ctx, lease, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
 		t.Fatalf("finish before the swap was recorded: %v", err)
 	}
 	expired := lease
 	expired.Epoch--
-	if err := state.MarkConfigSwitchUpdated(ctx, expired); !errors.Is(err, domain.ErrAggregateStateChanged) {
+	if err := state.SetConfigSwitchVolumePhase(ctx, expired, "updating"); !errors.Is(err, domain.ErrAggregateStateChanged) {
 		t.Fatalf("record the swap with a superseded fence epoch: %v", err)
 	}
-	check(state.MarkConfigSwitchUpdated(ctx, lease))
-	old := lease
-	_, err = conn.Exec(ctx, "UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp() WHERE active_binding_id = $1", binding.ID)
-	check(err)
-	expiredIDs, err := state.ExpiredConfigSwitches(ctx, 4)
-	check(err)
-	if len(expiredIDs) != 1 || expiredIDs[0] != binding.ID {
-		t.Fatalf("expired switches = %v", expiredIDs)
-	}
-	lease, err = state.TakeOverConfigSwitch(ctx, binding, "recovery-owner", time.Minute)
-	check(err)
-	phase, err := state.ConfigSwitchPhase(ctx, lease, true)
-	check(err)
-	if phase != "updated" || lease.Epoch != old.Epoch+1 {
-		t.Fatalf("takeover got phase=%s epoch=%d", phase, lease.Epoch)
-	}
-	if err := state.FinishConfigSwitch(ctx, old, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
-		t.Fatalf("superseded owner could finish: %v", err)
-	}
+	check(state.SetConfigSwitchVolumePhase(ctx, lease, "updating"))
+	check(state.SetConfigSwitchVolumePhase(ctx, lease, "updated"))
+	takeover("updated")
 	for _, tc := range []struct {
 		name  string
 		alter func(*store.ConfigSwitchLease, *store.VerifiedConfigMount)

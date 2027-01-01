@@ -143,7 +143,7 @@ func (s *Store) SaveConfigPlan(ctx context.Context, lease AssignmentLease, targe
 SET target_digest = NULLIF($5, ''),
     desired_digests = COALESCE($6, desired_digests), status = $7,
     blocked_reason = CASE WHEN $7 = 'blocked' THEN $8 END, last_error = NULLIF($8, ''),
-    attempts = CASE WHEN $7 = 'retry_wait' THEN LEAST(attempts, 64) + 1 ELSE 0 END,
+    attempts = CASE WHEN $7 = 'retry_wait' THEN LEAST(attempts, 63) + 1 WHEN $7 = 'pending' THEN attempts ELSE 0 END,
     retry_at = CASE WHEN $7 = 'retry_wait' THEN clock_timestamp() + LEAST(60, 1 << LEAST(attempts, 6)) * interval '1 second' END,
     updated_at = clock_timestamp()
 WHERE `+assignmentLeaseGuard+` AND switch_phase IS NULL AND status NOT IN ('applying', 'retired')

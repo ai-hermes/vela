@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -123,6 +124,9 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	lease := store.AssignmentLease{AssignmentKey: key, Owner: owner, Epoch: assignment.FenceEpoch}
 	defer r.Store.ReleaseActorConfigAssignment(ctx, lease)
 	if assignment.Status == store.AssignmentApplying || assignment.SwitchPhase != nil {
+		return nil
+	}
+	if assignment.Status == store.AssignmentStale && assignment.LastError != nil && strings.HasPrefix(*assignment.LastError, store.ConfigSwitchFailurePrefix) {
 		return nil
 	}
 	work, cancel := context.WithTimeout(ctx, 55*time.Second)

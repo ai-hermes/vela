@@ -13,6 +13,7 @@ import (
 )
 
 var ErrActorPrecondition = errors.New("ateapi: actor precondition failed")
+var ErrConfigUpdateRejected = errors.New("ateapi: config volume update rejected")
 
 const (
 	suspended = pb.ActorState_ACTOR_STATE_SUSPENDED
@@ -134,7 +135,7 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 		return Actor{}, fmt.Errorf("read next actor template: %w", err)
 	}
 	if !onlyConfigImageChanged(old, next) {
-		return Actor{}, fmt.Errorf("%w: template change is not limited to the config image reference", ErrActorPrecondition)
+		return Actor{}, fmt.Errorf("%w: %w: template change is not limited to the config image reference", ErrConfigUpdateRejected, ErrActorPrecondition)
 	}
 	request := proto.CloneOf(current)
 	request.Status = nil
@@ -144,6 +145,10 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 	}
 	updated, err := c.rpc.UpdateActor(ctx, &pb.UpdateActorRequest{Actor: request})
 	if err != nil {
+		switch status.Code(err) {
+		case codes.InvalidArgument, codes.NotFound, codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition, codes.Unimplemented:
+			return Actor{}, errors.Join(ErrConfigUpdateRejected, mapActorGuardError(err))
+		}
 		return Actor{}, mapActorGuardError(err)
 	}
 	if err := checkActor(updated, ref, uid, suspended); err != nil {

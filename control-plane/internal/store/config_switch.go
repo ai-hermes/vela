@@ -44,7 +44,7 @@ RETURNING a.config_fence_epoch`, b.ID, plan.Owner, ttl.Microseconds(), aggregate
 			return err
 		}
 		rows, err := tx.Exec(ctx, `UPDATE vela.actor_config_assignments x
-SET status = 'applying', switch_phase = 'claimed', attempts = attempts + 1,
+SET status = 'applying', switch_phase = 'claimed', attempts = LEAST(attempts, 63) + 1,
     derived_template = $7, base_template = $8, base_uid = $9, base_version = $10,
     lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
 WHERE `+assignmentLeaseGuard+` AND status = 'pending' AND switch_phase IS NULL
@@ -100,12 +100,14 @@ func (s *Store) ConfigSwitchPhase(ctx context.Context, lease ConfigSwitchLease, 
 	return phase, aggregateLeaseError(err)
 }
 
-// MarkConfigSwitchUpdated records the confirmed volume update before resume.
-func (s *Store) MarkConfigSwitchUpdated(ctx context.Context, lease ConfigSwitchLease) error {
+// SetConfigSwitchVolumePhase records intent before UpdateActor and confirmation before resume.
+func (s *Store) SetConfigSwitchVolumePhase(ctx context.Context, lease ConfigSwitchLease, phase string) error {
 	rows, err := s.pool.Exec(ctx, `UPDATE vela.aggregate_bindings a
-SET switch_phase = 'updated', updated_at = clock_timestamp()
-WHERE `+configSwitchOwner+` AND a.switch_phase IN ('prepared', 'suspended', 'updated')
-  AND `+configSwitchDrained, lease.BindingID, lease.Owner, lease.Epoch)
+SET switch_phase = $4, updated_at = clock_timestamp()
+WHERE `+configSwitchOwner+`
+  AND (($4 = 'updating' AND a.switch_phase IN ('prepared', 'suspended', 'updating'))
+    OR ($4 = 'updated' AND a.switch_phase IN ('updating', 'updated')))
+  AND `+configSwitchDrained, lease.BindingID, lease.Owner, lease.Epoch, phase)
 	if err == nil && rows.RowsAffected() != 1 {
 		err = domain.ErrAggregateStateChanged
 	}
@@ -113,6 +115,47 @@ WHERE `+configSwitchOwner+` AND a.switch_phase IN ('prepared', 'suspended', 'upd
 		return fmt.Errorf("record config volume update: %w", err)
 	}
 	return nil
+}
+
+const ConfigSwitchFailurePrefix = "config switch: "
+
+type ConfigSwitchExit struct {
+	Phase, ActorUID, State, Reason string
+	PreviousTemplate               string
+	Retry, PreserveMount           bool
+}
+
+// ExitConfigSwitch changes the assignment and releases its aggregate fence together.
+func (s *Store) ExitConfigSwitch(ctx context.Context, lease ConfigSwitchLease, exit ConfigSwitchExit) error {
+	if (exit.State != "active" && exit.State != "suspended") || exit.Reason == "" ||
+		(exit.Retry && (exit.Phase == "updating" || exit.Phase == "updated" || !exit.PreserveMount)) {
+		return domain.ErrAggregateStateChanged
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Exec(ctx, `UPDATE vela.aggregate_bindings a
+SET state = $5, switch_kind = NULL, switch_phase = NULL, config_prepared_epoch = NULL,
+    suspended_at = CASE WHEN $5 = 'suspended' THEN COALESCE(suspended_at, clock_timestamp()) END,
+    suspend_claimed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+WHERE `+configSwitchOwner+` AND a.switch_phase = $4`, lease.BindingID, lease.Owner, lease.Epoch, exit.Phase, exit.State)
+		if err != nil {
+			return err
+		}
+		if rows.RowsAffected() != 1 {
+			return domain.ErrAggregateStateChanged
+		}
+		rows, err = tx.Exec(ctx, `UPDATE vela.actor_config_assignments
+SET status = CASE WHEN $3 THEN 'retry_wait' ELSE 'stale' END, switch_phase = NULL,
+    retry_at = CASE WHEN $3 THEN clock_timestamp() + LEAST(60, 1 << LEAST(GREATEST(attempts - 1, 0), 6)) * interval '1 second' END,
+    last_error = $4, derived_template = NULLIF($5, ''),
+    mounted_digests = CASE WHEN $6 THEN mounted_digests ELSE '{}' END,
+    composite_digest = CASE WHEN $6 THEN composite_digest END, updated_at = clock_timestamp()
+WHERE binding_id = $1 AND actor_uid = $2 AND status = 'applying' AND switch_phase = 'claimed'`,
+			lease.BindingID, exit.ActorUID, exit.Retry, ConfigSwitchFailurePrefix+exit.Reason, exit.PreviousTemplate, exit.PreserveMount)
+		if err == nil && rows.RowsAffected() != 1 {
+			return domain.ErrAggregateStateChanged
+		}
+		return err
+	})
 }
 
 type VerifiedConfigMount struct {
