@@ -30,6 +30,17 @@ type PolicyHook struct {
 	UpdatedAt        time.Time  `json:"updatedAt"`
 }
 
+// ToolCallRequestPin is the admission-frozen tool.call gate snapshot stored in
+// request_tool_call_pins. It references the selected hook and its generation
+// (D13 A) plus the selector instruction the runtime will receive once dispatch
+// is enabled (D7 A).
+type ToolCallRequestPin struct {
+	HookID     uuid.UUID
+	Generation int64
+	MatchAll   bool
+	Selectors  []string
+}
+
 // PolicyAction is the pending tenant input action stored in a policy_decision
 // wait while the hook decision is pending. Payload stays bounded by the input
 // 256 KiB limit and is cleared together with the wait resolution on settle.

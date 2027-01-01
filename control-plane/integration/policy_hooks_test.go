@@ -21,6 +21,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/api"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
@@ -692,6 +693,86 @@ func TestPolicyHookToolCallStaging(t *testing.T) {
 		if status != test.want || (test.want == http.StatusBadRequest && !strings.Contains(string(raw), stagingError)) {
 			t.Fatalf("%s: patch status=%d want=%d raw=%s", test.name, status, test.want, raw)
 		}
+	}
+}
+
+func TestPolicyToolCallPinAtAdmission(t *testing.T) {
+	ctx, db, _ := setupNotifyTest(t)
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := func(requestID string) uuid.UUID {
+		t.Helper()
+		request, created, err := db.CreateRequest(ctx, "integration", agentID, requestID, "default", "hello")
+		if err != nil || !created {
+			t.Fatalf("create request %s: created=%t err=%v", requestID, created, err)
+		}
+		return request.ID
+	}
+	readPin := func(requestID uuid.UUID) *domain.ToolCallRequestPin {
+		t.Helper()
+		pin, err := db.GetRequestToolCallPin(ctx, requestID)
+		if err != nil {
+			t.Fatalf("read pin: %v", err)
+		}
+		return pin
+	}
+
+	if pin := readPin(admit("pin-no-hook")); pin != nil {
+		t.Fatalf("no hook: unexpected pin %+v", pin)
+	}
+	ciphertext, version, err := testPolicyKeyRing(t, 1, 0, 1).Encrypt([]byte("pin-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook, err := db.CreatePolicyHook(ctx, domain.PolicyHook{
+		ID: uuid.New(), TenantID: "integration", URL: "https://policy.example.com",
+		Events: []string{policy.ToolCallEvent}, ToolFilter: []string{"write", "mcp:memory/*"},
+		TimeoutMS: 3000, SecretCiphertext: ciphertext, SecretKeyVersion: version,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pin := readPin(admit("pin-disabled")); pin != nil {
+		t.Fatalf("disabled hook: unexpected pin %+v", pin)
+	}
+
+	// Seed an enabled subscription at the store boundary while admin writes
+	// require tool.call hooks to remain disabled.
+	hook.Enabled = true
+	hook, err = db.UpdatePolicyHook(ctx, hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := admit("pin-selectors")
+	firstGeneration := hook.Generation
+	if pin := readPin(first); pin == nil || pin.HookID != hook.ID ||
+		pin.Generation != firstGeneration || pin.MatchAll ||
+		!slices.Equal(pin.Selectors, []string{"mcp:memory/*", "write"}) {
+		t.Fatalf("selector pin = %+v", pin)
+	}
+
+	hook.ToolFilter = nil
+	hook, err = db.UpdatePolicyHook(ctx, hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchAll := admit("pin-match-all")
+	if pin := readPin(matchAll); pin == nil || pin.HookID != hook.ID ||
+		pin.Generation != firstGeneration+1 || !pin.MatchAll || len(pin.Selectors) != 0 {
+		t.Fatalf("match-all pin = %+v", pin)
+	}
+	if err := db.DeletePolicyHook(ctx, hook.TenantID, hook.ID); err != nil {
+		t.Fatalf("delete pinned hook: %v", err)
+	}
+	if pin := readPin(admit("pin-after-delete")); pin != nil {
+		t.Fatalf("deleted hook: unexpected pin %+v", pin)
+	}
+	if pin := readPin(first); pin == nil || pin.HookID != hook.ID ||
+		pin.Generation != firstGeneration || pin.MatchAll ||
+		!slices.Equal(pin.Selectors, []string{"mcp:memory/*", "write"}) {
+		t.Fatalf("first pin changed after hook update and deletion: %+v", pin)
 	}
 }
 

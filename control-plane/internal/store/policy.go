@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/policy"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -110,6 +111,57 @@ func (s *Store) ResolvePolicyHook(ctx context.Context, tenantID string, agentID 
 		return domain.PolicyHook{}, err
 	}
 	return policyHookFromDB(row), nil
+}
+
+// GetRequestToolCallPin returns the admission-pinned tool.call instruction, or
+// nil for requests admitted without a tool.call subscription (D7 A).
+func (s *Store) GetRequestToolCallPin(ctx context.Context, requestID uuid.UUID) (*domain.ToolCallRequestPin, error) {
+	var pin domain.ToolCallRequestPin
+	err := s.pool.QueryRow(ctx, `
+SELECT hook_id, generation, match_all, selectors
+FROM vela.request_tool_call_pins
+WHERE request_id = $1`, requestID).Scan(&pin.HookID, &pin.Generation, &pin.MatchAll, &pin.Selectors)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read tool.call pin for request %s: %w", requestID, err)
+	}
+	return &pin, nil
+}
+
+// pinRequestToolCallTx freezes the tool.call gate instruction for a request at
+// admission (D7 A). It selects the most specific enabled tool.call subscription
+// and stores the pinned hook id, generation and selectors with the request,
+// alongside the config pin. No eligible subscription yields no pin row, so
+// dispatch proceeds unchanged.
+func pinRequestToolCallTx(ctx context.Context, tx pgx.Tx, q *db.Queries, requestID uuid.UUID, tenantID string, agentID uuid.UUID) error {
+	row, err := q.ResolvePolicyHook(ctx, db.ResolvePolicyHookParams{
+		TenantID: tenantID,
+		AgentID:  agentID,
+		Event:    policy.ToolCallEvent,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("resolve tool.call hook: %w", err)
+	}
+	pin, err := policy.BuildToolCallPin(tenantID, agentID, []policy.ToolCallHook{{
+		PolicyHook: policyHookFromDB(row), ToolFilter: row.ToolFilter, Generation: row.Generation,
+	}})
+	if err != nil {
+		return fmt.Errorf("build tool.call pin: %w", err)
+	}
+	if pin == nil {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+INSERT INTO vela.request_tool_call_pins (request_id, hook_id, generation, match_all, selectors)
+VALUES ($1, $2, $3, $4, COALESCE($5::text[], '{}'))`, requestID, pin.HookID, pin.Generation, pin.Instruction.MatchAll, pin.Instruction.Selectors); err != nil {
+		return fmt.Errorf("pin tool.call instruction for request %s: %w", requestID, err)
+	}
+	return nil
 }
 
 func policyWaitPayloadFromRaw(raw []byte) (domain.PolicyWaitPayload, error) {
