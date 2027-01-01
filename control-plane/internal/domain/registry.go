@@ -86,7 +86,8 @@ type Registration struct {
 	IsolationPolicy string `json:"isolationPolicy"`
 	// HarnessAdapter is the harness the Actor must report on /capabilities.
 	// Empty defaults to pi-durable.
-	HarnessAdapter string `json:"harnessAdapter"`
+	HarnessAdapter    string `json:"harnessAdapter"`
+	ConfigSwitchOptIn bool   `json:"configSwitchOptIn,omitempty"`
 }
 
 type RegisteredAgent struct {

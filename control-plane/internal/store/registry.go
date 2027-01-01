@@ -136,6 +136,12 @@ func (s *Store) RegisterAgent(ctx context.Context, tenantID string, input domain
 	if err != nil {
 		return domain.RegisteredAgent{}, registryError(err)
 	}
+	if input.ConfigSwitchOptIn {
+		key := AssignmentKey{BindingID: result.Binding.ID, ActorUID: result.Binding.ActorUID}
+		if err := ensureActorConfigAssignment(ctx, tx, key, true); err != nil {
+			return domain.RegisteredAgent{}, err
+		}
+	}
 	return result, tx.Commit(ctx)
 }
 
@@ -152,6 +158,9 @@ func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, inpu
 		input.IsolationPolicy = "shared"
 	}
 	if input.IsolationPolicy != "shared" && input.IsolationPolicy != "dedicated" {
+		return domain.RegisteredAgent{}, ErrInvalid
+	}
+	if input.ConfigSwitchOptIn && (!includeIsolationPolicy || input.IsolationPolicy != "shared" || binding.AggregateID != "") {
 		return domain.RegisteredAgent{}, ErrInvalid
 	}
 	input.HarnessAdapter = domain.NormalizeHarnessAdapter(input.HarnessAdapter)

@@ -1241,6 +1241,12 @@ Agent registration accepts an optional `isolationPolicy`:
   lazily provisioned on its first request.
 - Any other value returns `400 {"error":"invalid isolationPolicy"}`.
 
+For shared registration, `configSwitchOptIn: true` records config switching
+opt-in for the registered binding. Omission or `false` keeps the binding on
+echo. The flag is separate from the measured verify and platform version
+gates. With dedicated registration, `true` returns
+`400 {"error":"configSwitchOptIn requires shared isolationPolicy"}`.
+
 The Agent object includes `isolationPolicy` (`"shared"` or `"dedicated"`) in
 both admin responses and tenant `GET /v1/agents` / `GET /v1/agents/:agentId`
 responses; only admins can set it. It is immutable after registration:

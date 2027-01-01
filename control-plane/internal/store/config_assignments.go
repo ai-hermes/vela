@@ -7,6 +7,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -71,14 +73,22 @@ type AssignmentUpdate struct {
 var ErrAssignmentTransition = errors.New("invalid assignment state transition")
 
 func (s *Store) EnsureActorConfigAssignment(ctx context.Context, key AssignmentKey) (ActorConfigAssignment, error) {
-	_, err := s.pool.Exec(ctx, `INSERT INTO vela.actor_config_assignments (binding_id, actor_uid)
-SELECT id, $2 FROM vela.actor_bindings WHERE id = $1 AND aggregate_id IS NOT NULL
-ON CONFLICT (binding_id, actor_uid) DO NOTHING`, key.BindingID, key.ActorUID)
-	if err != nil {
-		return ActorConfigAssignment{}, fmt.Errorf("ensure actor config assignment: %w", err)
+	if err := ensureActorConfigAssignment(ctx, s.pool, key, false); err != nil {
+		return ActorConfigAssignment{}, err
 	}
 	return s.readActorConfigAssignment(ctx, `SELECT * FROM vela.actor_config_assignments
 WHERE binding_id = $1 AND actor_uid = $2`, key.BindingID, key.ActorUID)
+}
+
+// A shared assignment records explicit opt-in and is inserted only by registration.
+func ensureActorConfigAssignment(ctx context.Context, conn db.DBTX, key AssignmentKey, sharedOptIn bool) error {
+	_, err := conn.Exec(ctx, `INSERT INTO vela.actor_config_assignments (binding_id, actor_uid)
+SELECT id, $2 FROM vela.actor_bindings WHERE id = $1 AND (aggregate_id IS NOT NULL OR ($3 AND actor_uid = $2))
+ON CONFLICT (binding_id, actor_uid) DO NOTHING`, key.BindingID, key.ActorUID, sharedOptIn)
+	if err != nil {
+		return fmt.Errorf("ensure actor config assignment: %w", err)
+	}
+	return nil
 }
 
 // ClaimActorConfigAssignment returns pgx.ErrNoRows if the lease is unavailable.
@@ -131,6 +141,8 @@ func (s *Store) updateActorConfigAssignment(ctx context.Context, lease Assignmen
 
 // TransitionActorConfigAssignment uses the expected state and lease epoch as
 // guards. A false result means the expected state or lease is no longer current.
+// For shared bindings, a non-null switch phase fences the whole assignment,
+// including after the lease expires. Dispatch must take a share lock on this row.
 func (s *Store) TransitionActorConfigAssignment(ctx context.Context, lease AssignmentLease, from, to AssignmentStatus, update AssignmentUpdate) (bool, error) {
 	if !assignmentTransitionAllowed(from, to) || (to == AssignmentReady) != (update.MountedDigests != nil) ||
 		(to == AssignmentBlocked) != (update.BlockedReason != nil) || (to == AssignmentRetryWait) != (update.RetryAt != nil) ||
@@ -140,18 +152,35 @@ func (s *Store) TransitionActorConfigAssignment(ctx context.Context, lease Assig
 	mounted := slices.Clone(update.MountedDigests)
 	slices.Sort(mounted)
 	mounted = slices.Compact(mounted)
-	return s.updateActorConfigAssignment(ctx, lease, `UPDATE vela.actor_config_assignments
+	return s.updateActorConfigAssignment(ctx, lease, `WITH binding AS MATERIALIZED (
+    SELECT b.aggregate_id IS NULL AS shared, b.tenant_id, b.agent_id
+    FROM vela.actor_config_assignments x JOIN vela.actor_bindings b ON b.id = x.binding_id
+    WHERE x.binding_id = $1 AND x.actor_uid = $2
+    FOR UPDATE OF x
+)
+UPDATE vela.actor_config_assignments
 SET status = $6, blocked_reason = $7, retry_at = $8, last_error = $9,
     target_digest = CASE WHEN $10::text IS NULL THEN target_digest ELSE NULLIF($10, '') END,
     mounted_digests = COALESCE($11::text[], mounted_digests),
     composite_digest = CASE WHEN $6 = 'ready' THEN $12 ELSE composite_digest END,
+    switch_phase = CASE WHEN NOT binding.shared THEN switch_phase WHEN $6 = 'applying' THEN 'claimed' END,
     attempts = attempts + CASE WHEN $6 = 'applying' THEN 1 ELSE 0 END,
     lease_owner = CASE WHEN $6 = 'retired' THEN NULL ELSE lease_owner END,
     lease_expires_at = CASE WHEN $6 = 'retired' THEN NULL ELSE lease_expires_at END,
     updated_at = clock_timestamp()
+FROM binding
 WHERE `+assignmentLeaseGuard+` AND status = $5
-  AND ($6 <> 'applying' OR retry_at IS NULL OR retry_at <= clock_timestamp())`,
-		from, to, update.BlockedReason, update.RetryAt, update.LastError, update.TargetDigest, mounted, update.CompositeDigest)
+  AND ($6 <> 'applying' OR retry_at IS NULL OR retry_at <= clock_timestamp())
+  AND (NOT binding.shared OR CASE
+    WHEN $6 = 'applying' THEN EXISTS (
+      SELECT FROM vela.binding_config_gates WHERE binding_id = $1 AND mode = 'verify' AND substrate_version = $13
+    ) AND EXISTS (
+      SELECT FROM vela.agent_config_revisions WHERE tenant_id = binding.tenant_id AND agent_id = binding.agent_id AND status = 'active'
+    )
+    WHEN switch_phase IS NOT NULL THEN NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE binding_id = $1)
+    ELSE true END)`,
+		from, to, update.BlockedReason, update.RetryAt, update.LastError, update.TargetDigest, mounted, update.CompositeDigest,
+		domain.ConfigImageVolumeVersion)
 }
 
 func assignmentTransitionAllowed(from, to AssignmentStatus) bool {
