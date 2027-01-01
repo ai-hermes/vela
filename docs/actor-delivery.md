@@ -350,6 +350,9 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
   保持 `stale` 并暴露原因。
 - **旧 Actor（C2）**。缺少兼容配置卷或 mount 的旧 dedicated/shared Actor 保持 echo，不写
   binding gate，不做在线升级或删除重建。Reconciler 将其视为不具备配置切换资格，跳过重试。
+  Dedicated planner 用 Substrate 元数据复核已有 verify gate，无需唤醒 Actor。确认实际模板不兼容时，
+  在同一事务中撤销被观测的 gate、标记 assignment 为 blocked 并保留 mounted 集合。
+  Actor 或模板读取失败时保留观测，沿用计划重试退避。
   [C1/C2 维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281642927)
 - **同步 suspend**。切换遵循第 4 步的 snapshot 门槛，实测同步 suspend 耗时 0.1–0.4 s。
   配置镜像变化接受冷启动，已完成的 durable snapshot 保留 `/data`。

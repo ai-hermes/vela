@@ -18,13 +18,14 @@ import (
 )
 
 type ConfigReconciler struct {
-	Store     *store.Store
-	Publisher *registry.Publisher
-	Skills    *skills.Materializer
-	Logger    *slog.Logger
-	Profiles  map[string]actor.Profile
-	BaseStale func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error)
-	cursor    uuid.UUID
+	Store         *store.Store
+	Publisher     *registry.Publisher
+	Skills        *skills.Materializer
+	Logger        *slog.Logger
+	Profiles      map[string]actor.Profile
+	CheckTemplate func(context.Context, domain.Binding) (bool, error)
+	BaseStale     func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error)
+	cursor        uuid.UUID
 }
 
 func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
@@ -85,6 +86,14 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	}
 	work, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
+	compatible, err := r.CheckTemplate(work, b)
+	if err != nil {
+		return errors.Join(err, r.Store.SaveConfigPlan(ctx, lease, rev.Digest, nil,
+			store.AssignmentRetryWait, "config template inspection unavailable", version, epoch))
+	}
+	if !compatible {
+		return r.Store.MarkConfigTemplateIneligible(ctx, lease, gate, epoch)
+	}
 	decision, stale, err := r.evaluate(work, b, rev, assignment)
 	if err != nil {
 		return errors.Join(err, r.Store.SaveConfigPlan(ctx, lease, rev.Digest, decision.Desired,
