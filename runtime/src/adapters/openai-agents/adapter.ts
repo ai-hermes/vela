@@ -344,6 +344,23 @@ function outputTextOf(parts: readonly ToolCallContent[]): string {
   return text;
 }
 
+function progressToolFromRecord(record: ToolCallRecord): ProgressTool {
+  return {
+    callId: record.callId,
+    name: record.name,
+    kind: record.kind,
+    parentCallId: record.parentCallId,
+    ...(record.agent === undefined ? {} : { agent: record.agent }),
+    status: record.status,
+    ...(record.isError ? { isError: true as const } : {}),
+    ...(record.output.length === 0 ? {} : { output: outputTextOf(record.output) }),
+    ...(record.durationMs === null ? {} : { elapsedMs: record.durationMs }),
+    arguments: record.arguments,
+    ...(record.details === undefined ? {} : { details: record.details }),
+    ...(record.diagnostics.length === 0 ? {} : { diagnostics: record.diagnostics }),
+  };
+}
+
 interface InterruptionInfo {
   callId: string;
   name: string;
@@ -1001,6 +1018,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     currentAgentName: string | undefined,
     records: readonly ToolCallRecord[],
   ): void {
+    for (const record of records) run.tools.set(record.callId, progressToolFromRecord(record));
     let lastHandoff: ToolCallRecord | undefined;
     for (const record of records) {
       if (record.kind === "handoff") lastHandoff = record;
@@ -1662,6 +1680,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       parentCallId: record.parentCallId,
       ...(record.agent === undefined ? {} : { agent: record.agent }),
       status: record.status,
+      ...(record.isError ? { isError: true as const } : {}),
       output: contentText(captured),
       elapsedMs: record.durationMs ?? undefined,
       arguments: record.arguments,
@@ -3080,10 +3099,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         reportPersistence("readCheckpoint", error);
       }
       const unresolved = unresolvedPending(checkpoint);
+      const tools = (await store.readToolRecords(submissionId)).map(progressToolFromRecord);
       if (unresolved.length > 0) {
-        return new DurableProgressFeed(record, unresolved.map(toWirePending), unresolved);
+        return new DurableProgressFeed(record, unresolved.map(toWirePending), unresolved, "interrupted", tools);
       }
-      return new DurableProgressFeed(record, [], [], "running");
+      return new DurableProgressFeed(record, [], [], "running", tools);
     },
 
     async toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage> {
@@ -3240,22 +3260,27 @@ class DurableProgressFeed implements ProgressFeed {
     private readonly pendingInputs: PendingInput[],
     private readonly pendingEntries: PendingEntry[],
     private readonly state: ProgressSnapshot["state"] = "interrupted",
+    private readonly history: readonly ProgressTool[] = [],
   ) {}
 
   start(listeners: ProgressListeners): void {
-    const tools: ProgressTool[] = this.pendingEntries.map((entry) => ({
-      callId: entry.callId ?? entry.id,
-      name: entry.name,
-      status: "interrupted",
-      arguments: entry.arguments,
-    }));
+    const tools = new Map(this.history.map((tool) => [tool.callId, tool]));
+    for (const entry of this.pendingEntries) {
+      const callId = entry.callId ?? entry.id;
+      tools.set(callId, {
+        callId,
+        name: entry.name,
+        status: "interrupted",
+        arguments: entry.arguments,
+      });
+    }
     listeners.onSnapshot({
       seq: 1,
       submissionId: this.record.submissionId,
       state: this.state,
       thinking: "",
       text: "",
-      tools,
+      tools: [...tools.values()],
       ...(this.pendingInputs.length === 0 ? {} : { pendingInputs: this.pendingInputs }),
       updatedAt: new Date(this.record.updatedAt).toISOString(),
     });

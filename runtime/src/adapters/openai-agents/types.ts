@@ -201,6 +201,7 @@ export interface ProgressTool {
   parentCallId?: string | null;
   agent?: AgentIdentity;
   status: ToolCallStatus;
+  isError?: true;
   output?: string;
   elapsedMs?: number;
   arguments?: ProtocolObject;

@@ -119,6 +119,57 @@ test("verify filters each handoff agent's registrations and audits forced calls 
   assert.equal(denied.diagnostics[0]?.code, "tool_denied");
 });
 
+test("denied tool progress, history, and restored waiting run match D5", async (t) => {
+  const { open, revision, mock } = await fixture(t, ({ index }) => {
+    if (index === 1) return { toolCalls: [{ id: "deny", name: "memory_delete", arguments: { path: "private-denied-argument" } }] };
+    if (index === 2) return { toolCalls: [{ id: "wait", name: "memory_list", arguments: {} }] };
+    return { text: "settled" };
+  });
+  const register = (segment: string) => ({
+    name: `memory_${segment}`, mcp: { server: "memory", segment }, parameters, description: segment,
+    execute: async () => "ran",
+  });
+  const options: OpenAIAdapterOptions = { durablePending: true, localTools: {
+    vela: [register("delete"), register("list")],
+  } };
+  const config = await revision({
+    toolConfig: { allow: ["mcp:memory/*"], deny: ["mcp:memory/delete"] },
+    approvalConfig: { tools: ["mcp:memory/list"] },
+  });
+  const adapter = await open(options);
+  const { submissionId } = await adapter.submit("denied-restore", "start", undefined, config);
+  const snapshots: ProgressSnapshot[] = [];
+  const feed = await adapter.progress(submissionId);
+  feed.start({ onSnapshot: (snapshot) => { snapshots.push(snapshot); }, onEnd() {} });
+  const waiting = await until(adapter, submissionId, (status) => status.status === "interrupted");
+  await feed.stop();
+  const assertDenied = (entry: {
+    status: string; isError?: boolean; arguments?: Record<string, unknown>;
+    diagnostics?: { code?: string }[];
+  } | undefined, label: string) => {
+    assert.ok(entry, `${label} must retain the denied call`);
+    assert.equal(entry.status, "error", label);
+    assert.equal(entry.isError, true, label);
+    assert.deepEqual(entry.arguments, {}, label);
+    assert.equal(entry.diagnostics?.[0]?.code, "tool_denied", label);
+  };
+  assertDenied(snapshots.flatMap(({ tools }) => tools).find(({ callId }) => callId === "deny"), "live progress");
+  assertDenied((await adapter.toolCalls(submissionId, 100)).tools.find(({ callId }) => callId === "deny"), "persisted result");
+  await adapter.close();
+
+  const restored = await open(options);
+  const restoredFrames: ProgressSnapshot[] = [];
+  const restoredFeed = await restored.progress(submissionId);
+  restoredFeed.start({ onSnapshot: (snapshot) => { restoredFrames.push(snapshot); }, onEnd() {} });
+  await restoredFeed.stop();
+  assertDenied(restoredFrames[0]?.tools.find(({ callId }) => callId === "deny"), "restored progress");
+  const pending = waiting.pendingInputs![0]!;
+  await restored.input(submissionId, { idempotencyKey: pending.id, target: pending.id, kind: "approve", payload: {} });
+  assert.equal((await until(restored, submissionId, terminal)).answer, "settled");
+  assertDenied((await restored.toolCalls(submissionId, 100)).tools.find(({ callId }) => callId === "deny"), "restored history");
+  assert.doesNotMatch(JSON.stringify(restoredFrames), /private-denied-argument/);
+});
+
 test("verify pins the approval union across sleep, restart, and targeted input replay", async (t) => {
   let executed = 0;
   const { open, revision, configDir, mock } = await fixture(t, ({ index }) => {
