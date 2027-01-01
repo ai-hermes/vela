@@ -21,7 +21,7 @@ import {
 } from "../src/pending.js";
 import { pendingArgumentsMaxBytes, type PendingInput } from "../src/protocol.js";
 import { createMockModelServer, type ModelTurn, type MockModelServer } from "./openai-agents-mock.js";
-import { EMPTY_CONFIG, PROMPT_CONFIG } from "./fixtures/submission-config.js";
+import { EMPTY_CONFIG } from "./fixtures/submission-config.js";
 
 const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
 const schema = `vela_pending_pi_${randomUUID().replaceAll("-", "")}`;
@@ -739,25 +739,27 @@ test("pending ownership with followUp and prepare-sleep/wake stability", { timeo
 test("Pi resumes and runs input children using their original verified config bytes", { timeout: 40000 }, async () => {
   let finishParent!: () => void;
   const parentAnswer = new Promise<void>((resolve) => { finishParent = resolve; });
+  const revisionBytes = '{"instructions":" Rules ","prompt":"你好"}';
+  const configured = { bytes: revisionBytes, digest: `sha256:${createHash("sha256").update(revisionBytes).digest("hex")}` };
   const mock = await scriptedMock([
     { toolCalls: [{ id: "config_wait", name: "call_agent", arguments: { agent: "analyst", prompt: "wait" } }] },
     async () => { await parentAnswer; return { text: "parent" }; },
-    { text: "empty" }, { text: "child" }, { text: "plain" }, { text: "plain child" },
+    { text: "empty" }, { text: "child" }, { text: "plain" }, { text: "plain child" }, { text: "space" },
   ]);
   const harnessId = "config-wake";
   const configDir = tempWorkspace();
-  const mount = async ({ bytes, digest }: typeof PROMPT_CONFIG) => {
+  const mount = async ({ bytes, digest }: typeof EMPTY_CONFIG) => {
     const file = join(configDir, "revisions", digest.replace(":", "-"), "config.json");
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, bytes);
     return file;
   };
-  const mounted = await mount(PROMPT_CONFIG);
+  const mounted = await mount(configured);
   await mount(EMPTY_CONFIG);
   const env = { VELA_PI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir };
   let actor = await launch(harnessId, mock.url, env);
   try {
-    const config = { revisionId: "old", digest: PROMPT_CONFIG.digest };
+    const config = { revisionId: "pinned", digest: configured.digest };
     const parent = await actor.api("/submissions", { requestId: "parent", prompt: "parent", config }, 202);
     const path = `/submissions/${parent.submissionId}`;
     const pending = (await actor.waitPending(parent.submissionId)).pendingInputs[0];
@@ -796,15 +798,81 @@ test("Pi resumes and runs input children using their original verified config by
     assert.deepEqual((await actor.waitDone(child.createdSubmissionId)).config, config);
     assert.deepEqual((await actor.waitDone(empty.submissionId)).config, emptyConfig);
     assert.equal("config" in await actor.waitDone(plainChild.createdSubmissionId), false);
+    const spaceBytes = '{"instructions":" ","prompt":""}';
+    const spaceDigest = `sha256:${createHash("sha256").update(spaceBytes).digest("hex")}`;
+    await mount({ bytes: spaceBytes, digest: spaceDigest });
+    const space = await actor.api("/submissions", {
+      requestId: "space", prompt: "user", config: { revisionId: "space", digest: spaceDigest },
+    }, 202);
+    await actor.waitDone(space.submissionId);
     const configPrompt = (call: (typeof mock.calls)[number]) => {
-      const messages = call.body.messages as { role: string; content: unknown }[];
-      return JSON.stringify(messages.filter((message) => message.role === "system"));
+      const messages = call.body.messages as { role: string; content: string }[];
+      return messages.find(({ role }) => role === "system")?.content ?? "";
     };
-    assert.deepEqual(mock.calls.map((call) => configPrompt(call).includes("你好")),
-      [true, true, false, true, false, false]);
+    const pinned = "<vela-config>\n Rules \n\n你好\n</vela-config>";
+    assert.deepEqual(mock.calls.map((call) => configPrompt(call).match(/<vela-config>.*?<\/vela-config>/s)?.[0]),
+      [pinned, pinned, undefined, pinned, undefined, undefined, "<vela-config>\n \n</vela-config>"]);
+    assert.deepEqual((mock.calls[0]!.body.messages as { role: string; content: unknown }[])
+      .filter(({ role }) => role === "user"), [{ role: "user", content: "parent" }]);
     assert.match(JSON.stringify(mock.calls[2]?.body.messages), /late-steer/);
   } finally {
     finishParent();
+    await actor.stop();
+  }
+});
+
+test("Pi recovers a pre-upgrade snapshot and pins text and tool policy for its new child", async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "old_config", name: "call_agent", arguments: { agent: "analyst", prompt: "wait" } }] },
+    { text: "resumed" },
+    { text: "child" },
+  ]);
+  const harnessId = "config-pre-upgrade";
+  const configDir = tempWorkspace();
+  const bytes = '{"instructions":"rules","prompt":"context","toolConfig":{"deny":["bash"]}}';
+  const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  const mounted = join(configDir, "revisions", digest.replace(":", "-"), "config.json");
+  await mkdir(dirname(mounted), { recursive: true });
+  await writeFile(mounted, bytes);
+  const env = { VELA_PI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir };
+  let actor = await launch(harnessId, mock.url, env);
+  try {
+    const config = { revisionId: "old", digest };
+    const { submissionId } = await actor.api("/submissions", { requestId: "old", prompt: "user", config }, 202);
+    const { pendingInputs: [pending] } = await actor.waitPending(submissionId);
+    await actor.stop();
+    const result = await db.query(`
+      UPDATE "${schema}".document_revisions r SET content = r.content - 'applicationVersion' - 'toolPolicy'
+      FROM "${schema}".documents d
+      WHERE r.harness_id = d.harness_id AND r.document_id = d.id
+        AND d.harness_id = $1 AND d.kind = 'vela.submission-config' AND d.key_value = $2
+    `, [harnessId, String(submissionId)]);
+    assert.equal(result.rowCount, 1);
+    rmSync(mounted);
+
+    actor = await launch(harnessId, mock.url, env);
+    assert.deepEqual((await actor.waitPending(submissionId)).config, config);
+    const child = await actor.api(`/submissions/${submissionId}/input`, {
+      idempotencyKey: "child", kind: "message", payload: { text: "child", mode: "followUp" },
+    }, 202);
+    await actor.api(`/submissions/${submissionId}/input`, {
+      idempotencyKey: "resolved", kind: "result", target: pending.id, payload: { output: "ready" },
+    }, 202);
+    assert.deepEqual((await actor.waitDone(submissionId)).config, config);
+    assert.deepEqual((await actor.waitDone(child.createdSubmissionId)).config, config);
+    const systemText = (index: number) => {
+      const messages = mock.calls[index]!.body.messages as { role: string; content: string }[];
+      return messages.find(({ role }) => role === "system")?.content ?? "";
+    };
+    const offersBash = (index: number) => {
+      const tools = mock.calls[index]!.body.tools as { function: { name: string } }[];
+      return tools.some((tool) => tool.function.name === "bash");
+    };
+    assert.match(systemText(1), /<vela-config>\ncontext\n\nrules\n<\/vela-config>/);
+    assert.equal(offersBash(1), true);
+    assert.match(systemText(2), /<vela-config>\nrules\n\ncontext\n<\/vela-config>/);
+    assert.equal(offersBash(2), false);
+  } finally {
     await actor.stop();
   }
 });

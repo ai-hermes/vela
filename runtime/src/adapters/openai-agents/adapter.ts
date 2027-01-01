@@ -79,6 +79,7 @@ import {
   paginateByStartedAt,
 } from "../../tool-audit.js";
 import { deriveToolContext, hasToolRuntimeIdentity, withStoredToolContext, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
+import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, configSystemText, loadConfigBytes } from "../../submission-config.js";
 import {
   applyTracingPolicy,
   ConfigError,
@@ -87,7 +88,6 @@ import {
   resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
-import { CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
 import { canonicalName, pinToolPolicy, toolDecision, validToolIdentity, type ToolIdentity } from "./tool-policy.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
@@ -1178,7 +1178,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
   function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
     const cfg = config!;
-    const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
+    const { configBytesBase64, configApplicationVersion } = run.submission;
+    const systemText = configApplicationVersion === CONFIG_APPLICATION_VERSION && configBytesBase64 !== undefined
+      ? configSystemText(configBytesBase64, configApplicationVersion)
+      : undefined;
+    const instructions = systemText === undefined ? cfg.instructions : `${cfg.instructions}\n\n${systemText}`;
+    const topology = agentTopologyFor(instructions, cfg.handoffDemo);
     const agents = new Map<string, Agent>();
     for (const spec of topology.agents) {
       run.toolRestrictions.set(spec.name, new Map());
@@ -2770,7 +2775,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           answer: null,
           error: null,
           ...(configRef === undefined ? {} : { config: configRef }),
-          ...(configBytesBase64 === undefined ? {} : { configBytesBase64 }),
+          ...(configBytesBase64 === undefined ? {} : {
+            configBytesBase64, configApplicationVersion: CONFIG_APPLICATION_VERSION,
+          }),
           ...(toolPolicy === undefined ? {} : { toolPolicy }),
           ...checked.identity,
           ...(pricingSnapshot === undefined ? {} : { pricingSnapshot }),
@@ -2933,6 +2940,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         tenantId: _tenantId,
         agentId: _agentId,
         configBytesBase64: _configBytesBase64,
+        configApplicationVersion: _configApplicationVersion,
         toolPolicy: _toolPolicy,
         pricingSnapshot: _pricingSnapshot,
         ...publicRecord

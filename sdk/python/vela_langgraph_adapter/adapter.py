@@ -64,7 +64,7 @@ from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import MAX_AUTOMATIC_RERUNS, RunCancelled, RunShutdown, build_agent_graph, saved_tool_plan
 from .artifacts import ArtifactPublisher
-from .submission_config import load_config_snapshot
+from .submission_config import CONFIG_APPLICATION_VERSION, config_system_texts, load_config_snapshot
 from .tool_context import has_tool_runtime_identity, make_tool_context
 from .tool_policy import MCP_NAME, PROVIDER_NAME, InvalidToolPolicy, ToolPolicy, resolve_tool_policy
 from .tools import (
@@ -541,6 +541,7 @@ class LangGraphAdapter(HarnessAdapter):
             }
             if config_bytes is not None:
                 record["configBytesBase64"] = base64.b64encode(config_bytes).decode("ascii")
+                record["configApplicationVersion"] = CONFIG_APPLICATION_VERSION
                 try:
                     record["toolPolicy"] = resolve_tool_policy(
                         config_bytes, self._tool_registry, self._config.approval_tools,
@@ -1473,14 +1474,15 @@ class LangGraphAdapter(HarnessAdapter):
                     raise RuntimeError("adapter is not open")
                 identity = self._tool_identity_locked(run)
                 config_snapshot = record.get("configBytesBase64")
+                config_version = record.get("configApplicationVersion")
                 policy = record.get("toolPolicy")
-            config_bytes = (
-                base64.b64decode(config_snapshot, validate=True)
+            system_texts = (
+                config_system_texts(base64.b64decode(config_snapshot, validate=True), config_version)
                 if config_snapshot is not None
-                else None
+                else []
             )
             graph = build_agent_graph(
-                self._config, saver, self, run, tool_identity=identity, config_bytes=config_bytes,
+                self._config, saver, self, run, tool_identity=identity, system_texts=system_texts,
                 policy=policy,
             )
             config = {"configurable": {"thread_id": str(run.submission_id)}}

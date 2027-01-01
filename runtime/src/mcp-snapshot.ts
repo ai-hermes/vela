@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { CONFIG_DIGEST, loadConfigBytes } from "./adapters/pi-durable/submission-config.js";
 import { HttpError } from "./harness/adapter.js";
 import {
   MCP_DEFAULT_TIMEOUT_MS, MCP_MAX_SERVERS, MCP_MAX_TIMEOUT_MS, normalizeMcpToolSegment,
 } from "./mcp.js";
+import { CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
 
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;

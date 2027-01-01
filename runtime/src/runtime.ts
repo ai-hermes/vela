@@ -76,10 +76,11 @@ import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity.js";
 import {
-  CONFIG_DIGEST, decodeConfig, loadConfigBytes, runConfig, SubmissionConfigDoc, submissionConfigExtension,
+  runConfig, SubmissionConfigDoc, submissionConfigExtension,
 } from "./adapters/pi-durable/submission-config.js";
 import { createPiToolPolicyExtension, isPolicyRefusal } from "./adapters/pi-durable/tool-policy-extension.js";
 import { snapshotToolPolicy } from "./adapters/pi-durable/tool-policy.js";
+import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, decodeConfig, loadConfigBytes } from "./submission-config.js";
 import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
@@ -1017,7 +1018,7 @@ export class AgentRuntime {
         await tx.doc(SubmissionConfigDoc, String(id), {
           ...config,
           steer: false,
-          ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
+          ...(bytesBase64 === undefined ? {} : { bytesBase64, applicationVersion: CONFIG_APPLICATION_VERSION }),
           ...(toolPolicy === undefined ? {} : { toolPolicy }),
         });
         if (identity !== undefined) {
@@ -1365,8 +1366,18 @@ export class AgentRuntime {
         const inherited = steer
           ? await runConfig(live.run?.inputs ?? [], (id) => tx.doc(SubmissionConfigDoc, String(id), {}))
           : await tx.doc(SubmissionConfigDoc, String(submissionId), {});
-        const { revisionId, digest: configDigest, bytesBase64, toolPolicy } = inherited ?? {};
+        const { revisionId, digest: configDigest } = inherited ?? {};
         const ref = revisionId && configDigest ? { revisionId, digest: configDigest } : undefined;
+        const bytesBase64 = inherited?.bytesBase64 ?? (
+          !steer && ref ? await this.configBytes(ref.digest) : undefined
+        );
+        // A steer stays in the active run. A separate child is a fresh admission.
+        const applicationVersion = steer ? inherited?.applicationVersion : CONFIG_APPLICATION_VERSION;
+        const toolPolicy = inherited?.toolPolicy ?? (
+          !steer && bytesBase64 !== undefined
+            ? snapshotToolPolicy(decodeConfig(Buffer.from(bytesBase64, "base64")), this.options.approvalTools ?? [])
+            : undefined
+        );
         const admitted = await conversation.admit(tx, {
           type: "input",
           content: payload.text,
@@ -1379,6 +1390,7 @@ export class AgentRuntime {
           ...ref,
           steer,
           ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
+          ...(bytesBase64 === undefined || applicationVersion === undefined ? {} : { applicationVersion }),
           ...(toolPolicy === undefined ? {} : { toolPolicy }),
         });
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);

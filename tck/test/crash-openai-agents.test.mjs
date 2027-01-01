@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
@@ -54,17 +56,25 @@ function assertCounts(probe, [model, tool, mutation], phase) {
 for (const { cut, atKill, afterRestart, orphan } of cases) {
   test(`OpenAI Agents SIGKILL at ${cut} and restart in place`, { skip, timeout: 90000 }, async (t) => {
     const probe = await createCrashProbe(cut);
+    const configDir = await mkdtemp(join(tmpdir(), "vela-tck-crash-config-"));
     let runtime;
     t.after(async () => {
       try {
         await runtime?.stop();
       } finally {
         await probe.close();
+        await rm(configDir, { recursive: true, force: true });
       }
     });
 
+    const bytes = '{"instructions":"crash revision rules","prompt":"crash revision context"}';
+    const hex = createHash("sha256").update(bytes).digest("hex");
+    const revisionDir = join(configDir, "revisions", `sha256-${hex}`);
+    const config = { revisionId: "crash-config", digest: `sha256:${hex}` };
+    await mkdir(revisionDir, { recursive: true });
+    await writeFile(join(revisionDir, "config.json"), bytes);
     runtime = await startRuntime("openai-agents", {
-      env: crashEnvironment(probe),
+      env: { ...crashEnvironment(probe), VELA_OPENAI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir },
       script: probe.model(({ body }) => {
         const results = body.messages.filter((message) => message.role === "tool");
         if (results.length === 0) return toolTurn;
@@ -76,6 +86,7 @@ for (const { cut, atKill, afterRestart, orphan } of cases) {
       requestId: "crash-write-request",
       aggregateId,
       prompt: "Write the test file.",
+      config,
     });
     assert.equal(submitted.status, 202, submitted.text);
     const { submissionId } = submitted.body;
@@ -111,10 +122,12 @@ for (const { cut, atKill, afterRestart, orphan } of cases) {
     const workspaceFile = join(runtime.workspaceRoot, aggregateId, filename);
     assert.equal(await readIfPresent(workspaceFile), atKill[2] ? contents : undefined);
 
+    await rm(revisionDir, { recursive: true });
     await runtime.restart();
     assert.notEqual(runtime.child, killedChild);
     const record = await runtime.client.waitForTerminal(submissionId);
     assert.equal(record.submissionId, submissionId);
+    assert.deepEqual(record.config, config);
     if (orphan) {
       assert.equal(record.status, "unanswered");
       assert.match(record.reason, /^interrupted: .*no original result slot/);
@@ -126,6 +139,12 @@ for (const { cut, atKill, afterRestart, orphan } of cases) {
       assert.deepEqual(tools.map(({ callId, status }) => ({ callId, status })), [{ callId, status: "done" }]);
     }
     assertCounts(probe, afterRestart, "independent counts across both processes");
+    for (const { body } of runtime.mock.calls) {
+      assert.match(body.messages.find(({ role }) => role === "system")?.content ?? "",
+        /\n\ncrash revision rules\n\ncrash revision context$/);
+      assert.deepEqual(body.messages.find(({ role }) => role === "user")?.content,
+        [{ type: "text", text: "Write the test file." }]);
+    }
     assert.equal(await readIfPresent(workspaceFile), afterRestart[2] ? contents : undefined);
   });
 }

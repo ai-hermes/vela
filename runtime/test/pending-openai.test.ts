@@ -2128,7 +2128,7 @@ test("prepareSleep ignores historical done submissions and accepts pure waiting"
   }
 });
 
-test("verified config bytes survive sleep and restart with no mounted revision", async (t) => {
+test("OpenAI Agents keeps revision instructions across wake with a replaced mount", async (t) => {
   const mock = await createMockModelServer((call) =>
     call.index === 1
       ? { toolCalls: [{ id: "call_config", name: "bash", arguments: { command: "echo config" } }] }
@@ -2148,11 +2148,9 @@ test("verified config bytes survive sleep and restart with no mounted revision",
     instructions,
   });
   const first = createOpenAIHarnessAdapter(options);
-  const restarted = createOpenAIHarnessAdapter(options);
   const store = new ConversationStore(workspaceRoot, stateRoot, "default");
   t.after(async () => {
     await first.close();
-    await restarted.close();
     await mock.close();
     await rm(root, { recursive: true, force: true });
   });
@@ -2164,35 +2162,91 @@ test("verified config bytes survive sleep and restart with no mounted revision",
   const waiting = await waitPending(first, submissionId);
   const snapshot = Buffer.from(bytes).toString("base64");
   assert.equal((await store.findBySubmissionId(submissionId))?.configBytesBase64, snapshot);
+  assert.equal((await store.findBySubmissionId(submissionId))?.configApplicationVersion, 1);
   assert.deepEqual(waiting.config, ref);
   assert.equal((await first.prepareSleep()).state, "sleeping");
-  await first.close();
-  await rm(configDir, { recursive: true });
+  await writeFile(join(revision, "config.json"), '{"instructions":"replacement"}');
 
-  await restarted.open();
-  assert.equal((await restarted.prepareSleep()).state, "sleeping");
-  assert.equal((await restarted.wake()).state, "ready");
-  const recovered = await waitPending(restarted, submissionId);
+  assert.equal((await first.wake()).state, "ready");
+  const recovered = await waitPending(first, submissionId);
   assert.deepEqual(recovered.config, ref);
   assert.deepEqual(recovered.pendingInputs, waiting.pendingInputs);
-  await restarted.input(submissionId, {
+  await first.input(submissionId, {
     kind: "approve",
     idempotencyKey: "verified-approve",
     target: recovered.pendingInputs![0]!.id,
     payload: {},
   });
-  const done = await waitTerminal(restarted, submissionId);
+  const done = await waitTerminal(first, submissionId);
   assert.equal(done.status, "done", done.error ?? undefined);
   assert.deepEqual(done.config, ref);
   assert.equal((await store.findBySubmissionId(submissionId))?.configBytesBase64, snapshot);
   assert.equal(mock.calls.length, 2);
   for (const call of mock.calls) {
     const messages = call.body.messages as Array<{ role: string; content: unknown }>;
-    assert.ok(messages.some(({ role, content }) => role === "system" && content === instructions));
+    assert.deepEqual(messages.filter(({ role }) => role === "system"), [
+      { role: "system", content: `${instructions}\n\nrevision instructions\n\nrevision prompt` },
+    ]);
     assert.deepEqual(messages.find(({ role }) => role === "user")?.content, [
       { type: "text", text: "submitted user prompt" },
     ]);
-    assert.doesNotMatch(JSON.stringify(messages), /revision instructions|revision prompt/);
+  }
+});
+
+test("OpenAI Agents restores old verify, echo-only and unpinned runs with deployment instructions", async (t) => {
+  const mock = await createMockModelServer((call) =>
+    call.index <= 3
+      ? { toolCalls: [{ id: `legacy_${call.index}`, name: "bash", arguments: { command: "echo config" } }] }
+      : { text: "resumed" },
+  );
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-old-config-"));
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  const configDir = join(root, "missing");
+  const bytes = '{"prompt":"unused legacy revision"}';
+  const config = { revisionId: "old", digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
+  const instructions = "deployment instructions";
+  const options = adapterOptions(mock, workspaceRoot, stateRoot, {
+    instructions, env: { VELA_OPENAI_CONFIG_REVISION: "echo" },
+  });
+  const first = createOpenAIHarnessAdapter(options);
+  const reopened = createOpenAIHarnessAdapter({
+    ...options, env: { VELA_OPENAI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir },
+  });
+  t.after(async () => {
+    await first.close();
+    await reopened.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await first.open();
+  const submissions = [];
+  for (const aggregateId of ["verify", "echo", "plain"]) {
+    const ref = aggregateId === "plain" ? undefined : config;
+    const { submissionId } = await first.submit(aggregateId, aggregateId, aggregateId, ref);
+    const waiting = await waitPending(first, submissionId);
+    submissions.push({ submissionId, ref, target: waiting.pendingInputs![0]!.id });
+  }
+  await first.close();
+  const store = new ConversationStore(workspaceRoot, stateRoot, "verify");
+  const record = await store.findBySubmissionId(submissions[0]!.submissionId);
+  assert.ok(record);
+  // Pre-upgrade verify had the canonical bytes but used the same instructions as echo.
+  await store.upsertSubmission({ ...record, configBytesBase64: Buffer.from(bytes).toString("base64") });
+
+  await reopened.open();
+  for (const { submissionId, ref, target } of submissions) {
+    assert.deepEqual((await waitPending(reopened, submissionId)).config, ref);
+    await reopened.input(submissionId, { kind: "approve", idempotencyKey: "ok", target, payload: {} });
+    const done = await waitTerminal(reopened, submissionId);
+    assert.equal(done.status, "done", done.error ?? undefined);
+    assert.deepEqual(done.config, ref);
+  }
+  assert.equal(mock.calls.length, 6);
+  for (const call of mock.calls) {
+    const messages = call.body.messages as Array<{ role: string; content: unknown }>;
+    assert.deepEqual(messages.filter(({ role }) => role === "system"), [{ role: "system", content: instructions }]);
   }
 });
 
