@@ -77,7 +77,8 @@
 现有 `POST /v1/events` 是租户外部事件等待入口，`progress` SSE 是不可重放快照，
 两条链路继续保留其原有语义。
 
-首版只收录 `AUDITED_TOOLS` 中的已注册工具
+LangGraph server 与 TypeScript runtime 均默认关闭工具审计。设置
+`VELA_TOOL_AUDIT_ENABLED=1` 后，两者均写入工具审计 journal，只收录 `AUDITED_TOOLS` 中的已注册工具
 （`read`、`write`、`edit`、`bash`、`codemode`、`tool_search` 和仅供
 测试或演示的 `echo`）。MCP 即使出现在现有工具历史中也不进入首版 journal。
 [runtime/src/tool-audit.ts:82](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/tool-audit.ts#L82-L90) · [runtime/src/tool-audit.ts:711](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/tool-audit.ts#L711-L712)
@@ -86,7 +87,7 @@
 | --- | --- | --- |
 | `pi-durable` | 纳入 | 不纳入 |
 | `openai-agents` | 纳入 | 不纳入 |
-| `langgraph` | 不纳入 | 不纳入 |
+| `langgraph` | 纳入 | 不纳入 |
 
 ## 控制面事件与持久化
 
@@ -106,6 +107,29 @@ stdout 审计。建议从部署级默认关闭开始，仅对启用后的操作�
   存储重试只持久化一次。
 - **租户配额与 revision。** `tenant_quota.update`、`config_revision.activate`
   使用操作自身的持久变更点，保留成功和可归属的失败结果。
+- **拒绝 revision。** `config_revision.reject` 在管理员 POST `…/config-revisions/:revisionId/reject`
+  调用 `RejectConfigRevision` 将 `draft` 或 `pending_approval` 改为 `rejected` 时记成功。
+  内部证据保留 `agentId`、`revisionId`、`beforeStatus`、`afterStatus` 和
+  `reason_length`。成功和可归属的失败均记录拒绝理由的 UTF-8 字节数，未填或为空时记 `0`。
+- **归档 revision。** `config_revision.archive` 在管理员 POST `…/config-revisions/:revisionId/archive`
+  调用 `ArchiveConfigRevision` 将非归档版本改为 `archived` 时记成功。内部证据保留
+  `agentId`、`revisionId`、`beforeStatus` 和 `afterStatus`。激活时自动归档旧版本
+  属于同一次切换，不另记管理员归档尝试。路由与状态见 [revision 生命周期 §3](agent-config-revisions.md#3-生命周期审批主体与事务)。
+- **Agent 运行预算。** `agent.run_budget.update` 在管理员 POST `…/config-revisions/:revisionId/activate`
+  （`ActivateConfigRevision`，含恢复后的激活）或上述显式归档 active 版本时，
+  在同一事务内比较切换前后 active 版本的 `config.runBudget`，仅生效预算改变时记成功。
+  内部证据保留 `agentId`、操作目标 `revisionId`、`beforeRunBudget`、`afterRunBudget`。
+  无 active 版本或未启用预算记为 `null`。按 [运行预算 #186](run-budget.md) 补齐
+  `minOutputTokens`（1）和 `onExhausted`（`fail`），未设限的 `maxTokens`、
+  `maxCostNanoUsd` 省略。创建草稿、恢复复制、租户提交时收紧上限和运行中续批
+  均不改变 Agent 生效预算。预算值仅供内部查验。成功时另存租户可见的 `changeType`
+  和 `changedFields`，按上述规范化结果比较，字段名按 `maxTokens`、`maxCostNanoUsd`、
+  `minOutputTokens`、`onExhausted` 的顺序列出。
+  - `null` → 对象记 `enabled`，对象 → `null` 记 `disabled`。两种情况均列出对象侧
+    的全部生效字段，包含补齐的默认字段，省略未设限的维度。例如从 `null` 切换到
+    `{"maxTokens":100}` 或反向切换，均列出 `["maxTokens","minOutputTokens","onExhausted"]`。
+  - 两侧均为对象且不同时记 `changed`，只列出新增、移除或值改变的字段。
+    两侧相同（含均为 `null` 或仅显式写出默认值）时不记预算变更事件。
 - **Policy 决策。** `request.policy` 记录 allow、deny、pending 及 hook 失败。
   异步 `policy.decision.resolve` 记录对应的最终决议。记录决策及其结果，
   包含无业务状态变更的 deny 和 fail-closed 路径。
@@ -144,11 +168,20 @@ HTTP `404`，或其他存储错误导致 HTTP `503` 时，均记为 `failure`。
 
 链行保存完整的安全审计证据。对可归属的管理操作，`attrs` 保留管理员
 principal（`admin_principal`）、限长且清洗过的 `reason`，以及存在时的 `key_id`。
+`config_revision.reject` 是 `reason` 规则的例外，拒绝理由只记 `reason_length`，
+原文和清洗后的文本均不写入审计证据。
 这些字段及 `occurredAt` 都纳入行哈希。清洗原因时去除控制字符，遮蔽可识别
 的凭据，无法安全保留的内容用固定脱敏值代替。原始工具参数或结果、路径、hook 正文、token、
 API key 明文和错误正文不进入证据。现有 stdout 记录管理员与原因，
 并用 key ID 关联凭据操作。
 [control-plane/internal/api/emergency.go:67](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/emergency.go#L67-L68) · [control-plane/internal/provision/emergency.go:359](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/provision/emergency.go#L353-L359) · [control-plane/internal/api/registry.go:77](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/registry.go#L77)
+
+上述拒绝、归档和运行预算变更均记入所属租户链，`actor` 固定为 `admin`，
+凭据身份仅按上文写入内部 `admin_principal`。成功事件通过 `enqueueAdminAudit`
+随业务事务写入 outbox。可归属的失败尝试用 `RecordAdminAuditFailure` 在独立事务
+按对应事件名记 `failure`，保留已核实的标识和可用的变更前证据，拒绝操作另记
+`reason_length`。失败时不填变更后值、`changeType` 或 `changedFields`。预算变更失败仅在能确认本次切换尝试改变预算时记录。
+不得写入完整配置、未清洗的理由、凭据、本地路径或错误正文。
 
 ## 租户可见字段与分页
 
@@ -165,6 +198,8 @@ API key 明文和错误正文不进入证据。现有 stdout 记录管理员与�
 | `tenant.suspend`、`tenant.resume` | `affectedRequests`、`changed` |
 | `aggregate.emergency_stop`、紧急 `aggregate.reset` | `agentId`、`aggregateId`、`action`（`stop`、`retry`、`force_reset`、`orphan_cleanup`）、`affectedRequests` |
 | `tenant_quota.update` | `changedFields`（实际变更的 `maxConcurrent`、`rpm`、`dailyTokens` 字段名数组） |
+| `config_revision.reject`、`config_revision.archive` | `agentId`、`revisionId` |
+| `agent.run_budget.update` | `agentId`、`revisionId`、`changeType`（`enabled`、`disabled`、`changed`）、`changedFields`（实际变更的 `maxTokens`、`maxCostNanoUsd`、`minOutputTokens`、`onExhausted` 字段名数组） |
 | `config_revision.activate` | `agentId`、`revisionId` |
 | `config_revision.restore` | `agentId`、`revisionId`（生成副本时）、`restoredFrom` |
 | `request.policy`、`policy.decision.resolve` | `requestId`（控制面 UUID）、`policyDecisionId`、`decision`（`allow`、`deny`、`pending`） |
@@ -252,8 +287,9 @@ Runtime TCK 经 HTTP 验证 Runtime Protocol。租户列表、数据库约束、
 
 ## Decisions
 
-- **已决定 D1 · 工具覆盖与容量。** 采用可确认的独立 journal。首版覆盖
-  pi-durable 和 openai-agents 的 `AUDITED_TOOLS`。容量耗尽时维持工具可用，
+- **已决定 D1 · 工具覆盖与容量。** 采用可确认的独立 journal。设置
+  `VELA_TOOL_AUDIT_ENABLED=1` 后，覆盖 `pi-durable`、`openai-agents` 和
+  `langgraph` 的 `AUDITED_TOOLS`。容量耗尽时维持工具可用，
   记录 `tool.audit_gap` 并告警，不做背压。
 - **已决定 D2 · 租户可见范围。** 租户按字段白名单投影，`actor` 只给类别。
   持久行保留完整的安全 attrs 并纳入哈希。
