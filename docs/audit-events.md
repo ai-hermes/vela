@@ -166,6 +166,7 @@ API key 明文和错误正文不进入证据。现有 stdout 记录管理员与�
 | `aggregate.emergency_stop`、紧急 `aggregate.reset` | `agentId`、`aggregateId`、`action`（`stop`、`retry`、`force_reset`、`orphan_cleanup`）、`affectedRequests` |
 | `tenant_quota.update` | `changedFields`（实际变更的 `maxConcurrent`、`rpm`、`dailyTokens` 字段名数组） |
 | `config_revision.activate` | `agentId`、`revisionId` |
+| `config_revision.restore` | `agentId`、`revisionId`（生成副本时）、`restoredFrom` |
 | `request.policy`、`policy.decision.resolve` | `requestId`（控制面 UUID）、`policyDecisionId`、`decision`（`allow`、`deny`、`pending`） |
 | `tool.settled` | `requestId`（控制面 UUID）、`callId`、`name`（已注册工具名）、`endedAt`（RFC 3339 或 `null`）、`status`（v2 §12 枚举） |
 | `tool.audit_gap` | `requestId`（控制面 UUID）、`reasonCode`（`unsupported`、`source_lost`、`not_collected`、`source_changed`、`journal_gap`、`capacity_exhausted`） |

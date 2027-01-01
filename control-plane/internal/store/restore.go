@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 
@@ -14,7 +13,7 @@ import (
 )
 
 // RestoreConfigRevision returns the copy and whether this request created it.
-func (s *Store) RestoreConfigRevision(ctx context.Context, tenant string, agent uuid.UUID, source, principal string, key uuid.UUID) (domain.ConfigRevision, bool, error) {
+func (s *Store) RestoreConfigRevision(ctx context.Context, tenant string, agent uuid.UUID, source, principal string, key uuid.UUID) (result domain.ConfigRevision, inserted bool, restoreErr error) {
 	var zero domain.ConfigRevision
 	if strings.TrimSpace(principal) == "" {
 		return zero, false, domain.ErrApprovalPrincipal
@@ -23,7 +22,14 @@ func (s *Store) RestoreConfigRevision(ctx context.Context, tenant string, agent 
 	if err != nil {
 		return zero, false, err
 	}
-	defer tx.Rollback(ctx)
+	const event = "config_revision.restore"
+	var scoped bool
+	defer func() {
+		_ = tx.Rollback(ctx)
+		if scoped && restoreErr != nil {
+			s.RecordAdminAuditFailure(ctx, tenant, event, principal, map[string]any{"agentId": agent, "restoredFrom": source})
+		}
+	}()
 	q := s.queries.WithTx(tx)
 	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenant, ID: agent}); err != nil {
 		return zero, false, err
@@ -32,6 +38,7 @@ func (s *Store) RestoreConfigRevision(ctx context.Context, tenant string, agent 
 	if err != nil {
 		return zero, false, err
 	}
+	scoped = true
 	var id, from, creator string
 	err = tx.QueryRow(ctx, `
 		SELECT revision_id, restored_from_revision_id, created_by FROM vela.agent_config_revisions
@@ -86,16 +93,9 @@ func (s *Store) RestoreConfigRevision(ctx context.Context, tenant string, agent 
 	if err != nil {
 		return zero, false, err
 	}
-	if created {
-		attrs, err := json.Marshal(map[string]string{
-			"agentId": agent.String(), "revisionId": id, "restoredFrom": source,
-		})
-		if err != nil {
-			return zero, false, err
-		}
-		if err := EnqueueAuditEvent(ctx, tx, "config_revision.restore:"+revision.ID.String(), AuditEvent{
-			TenantID: &tenant, Event: "config_revision.restore", Result: audit.ResultSuccess, Actor: principal, Attrs: attrs,
-		}); err != nil {
+	if created && s.businessAudit {
+		if err := s.enqueueAdminAudit(ctx, tx, tenant, event, audit.ResultSuccess, principal,
+			map[string]any{"agentId": agent, "revisionId": id, "restoredFrom": source}); err != nil {
 			return zero, false, err
 		}
 	}

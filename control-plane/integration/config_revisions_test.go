@@ -930,8 +930,9 @@ func TestAgentConfigRevisionPaginationAndBatchAliases(t *testing.T) {
 }
 
 func TestRestoreConfigRevision(t *testing.T) {
-	ctx, db, conn := setupNotifyTest(t)
-	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
+	server := httptest.NewServer(api.API{Store: db, AdminToken: adminToken, Prober: fakeProber{}, AuditEventsEnabled: true}.Router())
+	defer server.Close()
 	id := register(t, server.URL, "integration", "restore-agent").Agent.ID
 	child := register(t, server.URL, "integration", "restore-child").Agent.ID
 	path := revisionPath("integration", id)
@@ -1008,12 +1009,39 @@ func TestRestoreConfigRevision(t *testing.T) {
 	if got := multitenantDo(t, "POST", server.URL+source+"/restore", headers, nil); got.status != 200 || got.headers.Get("Location") != loc {
 		t.Fatalf("cookie replay: %d %s", got.status, got.body)
 	}
-	var events int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.audit_outbox
-		WHERE event='config_revision.restore' AND tenant_id='integration' AND actor=$1
-		AND attrs=jsonb_build_object('agentId',$2::text,'revisionId',$3::text,'restoredFrom','src')`,
-		r.CreatedBy, id.String(), r.RevisionID).Scan(&events); err != nil || events != 1 {
-		t.Fatalf("restore audit events=%d err=%v", events, err)
+	if _, err := db.AppendPendingAuditEvents(ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Items []struct {
+			Event, Actor, Result string
+			Attrs                map[string]string
+		}
+	}
+	call(t, server.URL, "GET", "/v1/audit-events", testAPIToken, nil, 200, &page)
+	var successes, failures int
+	for _, e := range page.Items {
+		if e.Event != "config_revision.restore" {
+			continue
+		}
+		if e.Actor != "admin" || e.Attrs["agentId"] != id.String() {
+			t.Fatalf("invalid restore actor or agent: %+v", e)
+		}
+		if e.Result == "success" {
+			successes++
+			if len(e.Attrs) != 3 || e.Attrs["revisionId"] != r.RevisionID || e.Attrs["restoredFrom"] != "src" {
+				t.Fatalf("restore projection: %+v", e)
+			}
+		} else if e.Result == "failure" {
+			failures++
+			if len(e.Attrs) != 2 || (e.Attrs["restoredFrom"] != "src" && e.Attrs["restoredFrom"] != r.RevisionID) {
+				t.Fatalf("failure projection: %+v", e)
+			}
+		}
+	}
+	// Two ineligible states and two key conflicts. Missing sources stay private.
+	if successes != 1 || failures != 4 {
+		t.Fatalf("restore successes=%d failures=%d", successes, failures)
 	}
 	// A second key racing on the same archived source creates one additional copy.
 	newKey := uuid.New()
