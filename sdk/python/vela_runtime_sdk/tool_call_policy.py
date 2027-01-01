@@ -34,28 +34,29 @@ _SELECTOR = re.compile(rf"(?:{_TOOL_SEGMENT}|mcp:{_SERVER_LABEL}/(?:{_TOOL_SEGME
 
 @dataclass(frozen=True)
 class ToolCallPolicy:
-    """The D7/D12/D13 pin. ``selectors=None`` represents explicit matchAll."""
+    """The D7/D12 instruction. ``selectors=None`` represents explicit matchAll."""
 
-    hook_id: str
-    generation: int
+    hook_id: str | None
+    generation: int | None
     selectors: tuple[str, ...] | None
 
     @classmethod
-    def from_dict(cls, value: Any) -> ToolCallPolicy:
+    def from_dict(cls, value: Any, *, allow_legacy: bool = True) -> ToolCallPolicy:
+        """Restore a stored instruction, including the legacy D13 metadata."""
         if not isinstance(value, dict):
             raise HttpError(400, "toolCallPolicy must be an object")
-        if value.keys() not in (
-            {"hookId", "generation", "selectors"},
-            {"hookId", "generation", "matchAll"},
-        ):
-            raise HttpError(
-                400, "toolCallPolicy requires hookId, generation and either selectors or matchAll",
-            )
-        hook_id, generation = value["hookId"], value["generation"]
-        if not isinstance(hook_id, str) or not _HOOK_ID.fullmatch(hook_id):
-            raise HttpError(400, "toolCallPolicy.hookId must be a UUID")
-        if type(generation) is not int or generation < 1:
-            raise HttpError(400, "toolCallPolicy.generation must be a positive integer")
+        hook_id = generation = None
+        keys = set(value)
+        legacy_keys = {"hookId", "generation"}
+        if allow_legacy and legacy_keys <= keys:
+            hook_id, generation = value["hookId"], value["generation"]
+            if not isinstance(hook_id, str) or not _HOOK_ID.fullmatch(hook_id):
+                raise HttpError(400, "toolCallPolicy.hookId must be a UUID")
+            if type(generation) is not int or generation < 1:
+                raise HttpError(400, "toolCallPolicy.generation must be a positive integer")
+            keys -= legacy_keys
+        if keys not in ({"selectors"}, {"matchAll"}):
+            raise HttpError(400, "toolCallPolicy requires either selectors or matchAll")
         if "matchAll" in value:
             if value["matchAll"] is not True:
                 raise HttpError(400, "toolCallPolicy.matchAll must be true")
@@ -74,7 +75,9 @@ class ToolCallPolicy:
         return cls(hook_id, generation, tuple(selectors))
 
     def to_dict(self) -> ProtocolObject:
-        value: ProtocolObject = {"hookId": self.hook_id, "generation": self.generation}
+        value: ProtocolObject = {}
+        if self.hook_id is not None:
+            value.update(hookId=self.hook_id, generation=self.generation)
         if self.selectors is None:
             value["matchAll"] = True
         else:
@@ -94,10 +97,10 @@ class ToolCallPolicy:
 
 
 def parse_tool_call_policy(submission: Mapping[str, Any]) -> ToolCallPolicy | None:
-    """Parse an optional top-level pin from the raw submission JSON."""
+    """Parse the optional selector instruction from fresh admission JSON."""
     if "toolCallPolicy" not in submission:
         return None
-    return ToolCallPolicy.from_dict(submission["toolCallPolicy"])
+    return ToolCallPolicy.from_dict(submission["toolCallPolicy"], allow_legacy=False)
 
 
 def inherit_tool_call_policy(parent: Mapping[str, Any], child: ProtocolObject) -> None:
