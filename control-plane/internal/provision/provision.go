@@ -769,7 +769,9 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	if err := p.observeConfigGate(ctx, ateClient, resumed, binding, probed.ConfigGate, "suspended", owner, epoch); err != nil {
-		return uuid.Nil, fmt.Errorf("%w: observe actor config gate: %w", ErrProvisionFailed, err)
+		wrapped := fmt.Errorf("observe actor config gate: %w", err)
+		markFailed(wrapped)
+		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	if err := p.Store.CommitAggregateResume(ctx, tenantID, agentID, aggregateID, owner, bindingID, epoch); err != nil {
 		wrapped := fmt.Errorf("commit aggregate resume: %w", err)
