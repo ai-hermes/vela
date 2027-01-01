@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -82,29 +83,61 @@ type PublishedBundle struct {
 
 func digest(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 
+type imageDescriptor struct {
+	MediaType string `json:"mediaType"`
+	Digest    string `json:"digest"`
+	Size      int64  `json:"size"`
+}
+
+func (p *Pusher) bundleRepository(tenantPath string) string {
+	return p.prefix + "/" + tenantPath + "/config-bundles"
+}
+
 func (p *Pusher) Push(ctx context.Context, bundle configbundle.Bundle) (PublishedBundle, error) {
-	repository := p.prefix + "/" + bundle.TenantPath() + "/config-bundles"
+	repository := p.bundleRepository(bundle.TenantPath())
 	if _, err := domain.ParseSkillImage(p.origin.Host + "/" + repository + "@" + bundle.DiffID); err != nil ||
 		len(bundle.Layer) == 0 || digest(bundle.Layer) != bundle.DiffID {
 		return PublishedBundle{}, &PushError{Kind: PushPermanent, step: "bundle validation"}
 	}
-	// The revision layer is data-only. The uncompressed layer digest is its diffID.
-	imageConfig := fmt.Appendf(nil, `{"architecture":"unknown","os":"linux","rootfs":{"type":"layers","diff_ids":[%q]}}`, bundle.DiffID)
-	configDigest := digest(imageConfig)
-	manifest := fmt.Appendf(nil, `{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":%q,"digest":%q,"size":%d},"layers":[{"mediaType":%q,"digest":%q,"size":%d}]}`,
-		imageManifestType, imageConfigType, configDigest, len(imageConfig), layerType, bundle.DiffID, len(bundle.Layer))
 	base := p.origin.String() + "/v2/" + repository
-	if err := p.pushBlob(ctx, base, configDigest, imageConfig); err != nil {
+	imageConfig, err := p.pushImageConfig(ctx, base, []string{bundle.DiffID})
+	if err != nil {
 		return PublishedBundle{}, err
 	}
 	if err := p.pushBlob(ctx, base, bundle.DiffID, bundle.Layer); err != nil {
 		return PublishedBundle{}, err
 	}
-	manifestDigest := digest(manifest)
-	if _, err := p.request(ctx, http.MethodPut, base+"/manifests/"+manifestDigest, imageManifestType, manifestDigest, manifest, http.StatusCreated); err != nil {
+	layers := []imageDescriptor{{MediaType: layerType, Digest: bundle.DiffID, Size: int64(len(bundle.Layer))}}
+	manifestDigest, err := p.pushImageManifest(ctx, base, imageConfig, layers)
+	if err != nil {
 		return PublishedBundle{}, err
 	}
 	return PublishedBundle{p.origin.Host + "/" + repository, bundle.DiffID, manifestDigest, int64(len(bundle.Layer))}, nil
+}
+
+func (p *Pusher) pushImageConfig(ctx context.Context, base string, diffIDs []string) (imageDescriptor, error) {
+	encodedIDs, err := json.Marshal(diffIDs)
+	if err != nil {
+		return imageDescriptor{}, err
+	}
+	imageConfig := fmt.Appendf(nil, `{"architecture":"unknown","os":"linux","rootfs":{"type":"layers","diff_ids":%s}}`, encodedIDs)
+	config := imageDescriptor{MediaType: imageConfigType, Digest: digest(imageConfig), Size: int64(len(imageConfig))}
+	return config, p.pushBlob(ctx, base, config.Digest, imageConfig)
+}
+
+func (p *Pusher) pushImageManifest(ctx context.Context, base string, config imageDescriptor, layers []imageDescriptor) (string, error) {
+	manifest, err := json.Marshal(struct {
+		SchemaVersion int               `json:"schemaVersion"`
+		MediaType     string            `json:"mediaType"`
+		Config        imageDescriptor   `json:"config"`
+		Layers        []imageDescriptor `json:"layers"`
+	}{SchemaVersion: 2, MediaType: imageManifestType, Config: config, Layers: layers})
+	if err != nil {
+		return "", err
+	}
+	manifestDigest := digest(manifest)
+	_, err = p.request(ctx, http.MethodPut, base+"/manifests/"+manifestDigest, imageManifestType, manifestDigest, manifest, http.StatusCreated)
+	return manifestDigest, err
 }
 
 func (p *Pusher) pushBlob(ctx context.Context, base, blobDigest string, blob []byte) error {
