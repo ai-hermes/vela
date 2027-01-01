@@ -22,7 +22,7 @@ test.describe('admin console', () => {
     await page.locator('#register-agent-submit').click();
     await expect(page.getByText('请输入 Agent name')).toBeVisible();
 
-    const rows = page.locator('tbody tr').filter({ has: page.getByRole('button', { name: '查看 API keys' }) });
+    const rows = page.locator('tbody tr').filter({ has: page.getByRole('button', { name: '查看租户' }) });
     const count = await rows.count();
     if (count > 0) {
       const keysLoaded = page.waitForResponse(
@@ -31,7 +31,7 @@ test.describe('admin console', () => {
           response.request().method() === 'GET' &&
           response.status() === 200,
       );
-      await rows.first().getByRole('button', { name: '查看 API keys' }).click();
+      await rows.first().getByRole('button', { name: '查看租户' }).click();
       await keysLoaded;
       await expect(page.getByRole('heading', { name: /API keys/ })).toBeVisible();
     } else {
@@ -43,7 +43,7 @@ test.describe('admin console', () => {
     test.skip(!allowMutations, 'E2E_ALLOW_MUTATIONS=1 is required for mutation tests');
     await loginAdminViaPage(page);
 
-    const rows = page.locator('tbody tr').filter({ has: page.getByRole('button', { name: '查看 API keys' }) });
+    const rows = page.locator('tbody tr').filter({ has: page.getByRole('button', { name: '查看租户' }) });
     test.skip((await rows.count()) === 0, 'no tenant available for API key mutation test');
     const keysLoaded = page.waitForResponse(
       (response) =>
@@ -51,7 +51,7 @@ test.describe('admin console', () => {
         response.request().method() === 'GET' &&
         response.status() === 200,
     );
-    await rows.first().getByRole('button', { name: '查看 API keys' }).click();
+    await rows.first().getByRole('button', { name: '查看租户' }).click();
     await keysLoaded;
 
     const issued = page.waitForResponse(
