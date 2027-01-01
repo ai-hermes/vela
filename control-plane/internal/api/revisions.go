@@ -20,14 +20,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+type revisionBudgetFailureRecorder interface {
+	RecordRunBudgetFailure(context.Context, string, uuid.UUID, string, string, json.RawMessage)
+}
+
 type configRevisionStore interface {
 	CreateConfigRevision(context.Context, string, uuid.UUID, string, json.RawMessage, string, bool) (domain.ConfigRevision, error)
 	GetConfigRevision(context.Context, string, uuid.UUID, string) (domain.ConfigRevision, error)
 	GetActiveConfigRevision(context.Context, string, uuid.UUID) (domain.ConfigRevision, error)
 	ListConfigRevisions(context.Context, string, uuid.UUID, domain.ConfigRevisionFilter, int) ([]domain.ConfigRevision, error)
 	ActivateConfigRevision(context.Context, string, uuid.UUID, string, string, *domain.ConfigMaterialization) (domain.ConfigRevision, error)
-	RejectConfigRevision(context.Context, string, uuid.UUID, string, string) (domain.ConfigRevision, error)
-	ArchiveConfigRevision(context.Context, string, uuid.UUID, string) (domain.ConfigRevision, error)
+	RejectConfigRevision(context.Context, string, uuid.UUID, string, string, ...string) (domain.ConfigRevision, error)
+	ArchiveConfigRevision(context.Context, string, uuid.UUID, string, ...string) (domain.ConfigRevision, error)
 	ListSubagentAliases(context.Context, string, uuid.UUID, string) ([]domain.SubagentAlias, error)
 }
 
@@ -344,6 +348,11 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	recordFailure := func() {
 		a.recordAdminAuditFailure(c, tenantID, "config_revision.activate", approver,
 			map[string]any{"agentId": agentID, "revisionId": revisionID})
+		if a.AuditEventsEnabled {
+			if recorder, ok := a.Store.(revisionBudgetFailureRecorder); ok {
+				recorder.RecordRunBudgetFailure(c.Request.Context(), tenantID, agentID, revisionID, approver, current.Config)
+			}
+		}
 	}
 	bundleFailure := func(err error) {
 		recordFailure()
@@ -511,7 +520,8 @@ func (a API) rejectConfigRevision(c *gin.Context) {
 		}
 	}
 	tenantID := c.Param("tenantId")
-	revision, err := store.RejectConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, input.Reason)
+	principal := adminPrincipal(c)
+	revision, err := store.RejectConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, input.Reason, principal)
 	if !a.writeConfigRevisionError(c, err) {
 		audit.Log(a.logger(), "config_revision.reject", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
@@ -539,7 +549,8 @@ func (a API) archiveConfigRevision(c *gin.Context) {
 		return
 	}
 	tenantID := c.Param("tenantId")
-	revision, err := store.ArchiveConfigRevision(c.Request.Context(), tenantID, agentID, revisionID)
+	principal := adminPrincipal(c)
+	revision, err := store.ArchiveConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, principal)
 	if !a.writeConfigRevisionError(c, err) {
 		audit.Log(a.logger(), "config_revision.archive", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
