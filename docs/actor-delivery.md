@@ -100,8 +100,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - **新 admission 的配置快照**。verify 通过后，adapter 从同一份已校验的 `config.json` 读取该 run 的
   配置，并把 `config` 引用随 submission 持久化。重启和重放使用首次 admission 的引用，不读取当前
   active。
-- **echo**。只记录和回显。`verify` 必须先通过读取、比较、409、重复 `requestId`、重启和 TCK 全部
-  实测，再在独立 PR 声明。
+- **echo**。只记录和回显。内置 adapter 的能力声明与运行模式一致，生产启用 `verify` 的验证门槛见
+  §3.6。
 
 ## 3. 逐项设计
 
@@ -345,11 +345,13 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
 - **所需能力**。在 `SUSPENDED` Actor 上，`UpdateActor` 只允许替换已有 config image volume 的
   `reference`。模板的其余字段保持不变，包括 mounts、卷名和类型、durable volumes 和 snapshot
   位置，且 Actor UID 保持不变。禁止删除旧模板后借 `errActorTemplateNotFound` 跳过卷检查。
-- **首次挂载**。新 Actor 由已含 config volume/mount 的派生模板创建。有 active revision 且通过
-  门控时，dedicated 首次 provision 使用该模板（创建入口见 `control-plane/internal/provision/provision.go:625`）。
-  已存在但没有兼容卷和 mount 的 Actor 无法通过这项能力原地启用配置物化。它继续使用已有模式；
-  shared opt-in 也要求 Actor 已从具备兼容挂载的模板创建。base 漂移需要改变其它字段时同样不能
-  走这条切换路径，assignment 保持 `stale` 并暴露原因。
+- **首次挂载**。新 dedicated Actor 先用普通模板创建，再 resume/probe。只有 probe 实测
+  `configRevision: "verify"` 才进入配置挂载流程，沿用 P3c2 的换卷路径。其他 probe 结果走 echo
+  路径，不写 binding gate。gate 证据来自本次 probe。shared opt-in 和没有兼容挂载的旧 Actor
+  同样先以 probe 取得实测结果。
+  [首次挂载决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281066394)
+  Q2 的换卷只允许替换已有卷引用。普通模板或旧 Actor 缺少兼容的卷和 mount 时，首次挂载仍需明确
+  如何满足该前置条件。base 漂移需要改变其它字段时，assignment 保持 `stale` 并暴露原因。
 - **同步 suspend**。切换遵循第 4 步的 snapshot 门槛，实测同步 suspend 耗时 0.1–0.4 s。
   配置镜像变化接受冷启动，已完成的 durable snapshot 保留 `/data`。
 - **异常 resume 恢复触发（R5-7）**。若 `ResumeActor` 返回异常或 probe 连续失败，在现有操作预算内
@@ -588,8 +590,10 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
   P10 adapter 持久化使用。旧 runtime 继续走 env/none，不声称支持 `submissionIdentity`。
 - 第三方 runtime 对 `tenantId`/`agentId` 和配置目录保持 additive 兼容。未实现 `verify` 或
   `submissionIdentity` 时不得声明对应能力。
-- `echo` → `verify` 只在读取、SHA-256、409、重复 `requestId`、重启/挂起恢复和 TCK 全部通过后翻转。
-  `verify` 只比较 digest。重复 `requestId` 命中时直接返回原 submission，不读 mount 比较。
+- 三个内置 adapter 默认声明 `echo`。将各自的 `VELA_*_CONFIG_REVISION` 设为 `verify` 时，
+  `/capabilities` 声明 `verify`，与实际准入模式一致。生产部署启用和 v2 §8 矩阵更新须等 P8 实验室
+  验证与 TCK 通过。重复 `requestId` 命中时直接返回原 submission，不读 mount 比较。
+  [能力声明决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281066394)
 - **Pi 顺序**。`runtime/src/runtime.ts:938-948` 把 dedup lookup 和 `conversation.admit` 放在同一 commit
   内。P5 必须先新增或扩展独立的 dedup lookup，命中即返回。未命中才校验 digest，最后执行 insert。
   不能简单把 verify 放在现有 `conversation.admit` 之前，否则重复 `requestId` 会先被校验或改变幂等

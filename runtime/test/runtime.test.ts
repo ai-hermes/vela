@@ -710,7 +710,7 @@ test("Pi verify rejects config before admission and keeps readiness healthy", { 
     }, 409), { error: "config mismatch" });
     assert.deepEqual(await admissionRowCounts(harnessId), baseline);
     assert.equal((await actor.api("/readyz")).state, "ready");
-    assert.equal((await actor.api("/capabilities")).features.configRevision, "echo");
+    assert.equal((await actor.api("/capabilities")).features.configRevision, "verify");
 
     await writeFile(file, EMPTY_CONFIG.bytes);
     const first = await actor.api("/submissions", request, 202);

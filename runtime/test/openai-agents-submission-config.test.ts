@@ -53,6 +53,7 @@ async function startServer(t: TestContext, mode?: "echo" | "verify") {
 
 test("default echo accepts an opaque digest, and dedup precedes config validation", async (t) => {
   const { api } = await startServer(t);
+  assert.equal((await api("/capabilities", 200)).features.configRevision, "echo");
   const config = { revisionId: "echo", digest: "arbitrary digest" };
   const request = { requestId: "echo", prompt: "hi" };
   const accepted = await api("/submissions", 202, { ...request, config });
@@ -144,7 +145,7 @@ test("verify hashes exact bytes, validates before opening the mount, and only re
   const fourth = await api("/submissions", 202, { ...request, requestId: "without-config" });
   await mock.waitForCalls(4);
   assert.equal(configReads.length, readsBeforeAdmission + 3);
-  assert.equal((await api("/capabilities", 200)).features.configRevision, "echo");
+  assert.equal((await api("/capabilities", 200)).features.configRevision, "verify");
 
   await fs.rm(configDir, { recursive: true });
   assert.deepEqual(await submit(skillRef, 202), first);

@@ -775,11 +775,14 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             self.assertNotIn("config", request("GET", f'/submissions/{admitted["submissionId"]}')[1])
             read.assert_not_called()
         self.assertEqual(request("GET", "/submissions/1")[1]["config"], ref)
-        self.assertEqual(adapter.capabilities().features["configRevision"], "echo")
+        status, capabilities = request("GET", "/capabilities")
+        self.assertEqual(status, 200)
+        self.assertEqual(capabilities["features"]["configRevision"], "verify")
 
     def test_config_echo_preserves_opaque_digest(self) -> None:
         adapter = self.make_adapter()
         self.addCleanup(adapter.close)
+        self.assertEqual(adapter.capabilities().features["configRevision"], "echo")
         config = {"revisionId": "rev_echo", "digest": " opaque/digest "}
         request = parse_submit_request(
             {"requestId": "echo", "prompt": "hello", "config": config},

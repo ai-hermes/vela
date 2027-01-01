@@ -7,7 +7,7 @@ import { configDigest, createConfigMount } from "../lib/config-mount.mjs";
 import { newAggregate, unique } from "../lib/flow.mjs";
 import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
 
-// The bundled adapters expose verify for testing before advertising it by default.
+// The bundled adapters opt in to verify for this test.
 const VERIFY_ENV = {
   "pi-durable": "VELA_PI_CONFIG_REVISION",
   "openai-agents": "VELA_OPENAI_CONFIG_REVISION",
@@ -83,7 +83,9 @@ for (const adapter of configuredTargets()) {
       const caps = await client.raw("GET", "/capabilities");
       assert.equal(caps.status, 200, caps.text);
       const { features } = assertCapabilities(caps.body, runtime.harness);
-      if (features.configRevision !== "verify" && (runtime.external || !verifyEnv)) {
+      if (!runtime.external && verifyEnv) {
+        assert.equal(features.configRevision, "verify", `${verifyEnv}=verify must be advertised`);
+      } else if (features.configRevision !== "verify") {
         t.skip("runtime does not advertise configRevision: verify");
         return;
       }

@@ -249,7 +249,7 @@ class LangGraphAdapter(HarnessAdapter):
             "suspend": True,
             "durableResume": self._durable_resume,
             "runUsage": "final",
-            "configRevision": "echo",
+            "configRevision": self._config.config_revision_mode,
             "submissionIdentity": self._durable_resume,
             "artifacts": True,
         }
