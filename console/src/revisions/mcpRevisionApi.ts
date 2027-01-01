@@ -55,11 +55,14 @@ export type RestoreResult =
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const memoryKeys = new Map<string, string>();
 
-async function restoreKey(path: string, csrfToken: string): Promise<string> {
+async function restoreSlot(path: string, csrfToken: string): Promise<string> {
   // Persist only the idempotency key, with the admin session fingerprint as its namespace.
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(csrfToken));
   const session = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-  const slot = `vela:restore:${session}:${path}`;
+  return `vela:restore:${session}:${path}`;
+}
+
+function restoreKey(slot: string): string {
   const cached = memoryKeys.get(slot);
   if (cached) return cached;
 
@@ -75,6 +78,15 @@ async function restoreKey(path: string, csrfToken: string): Promise<string> {
   return key;
 }
 
+function forgetRestoreKey(slot: string): void {
+  memoryKeys.delete(slot);
+  try {
+    sessionStorage.removeItem(slot);
+  } catch {
+    // Ignore storage failures; the in-memory key is already discarded.
+  }
+}
+
 export async function restoreMcpRevision(source: RestoreSource): Promise<RestoreResult> {
   const csrfToken = getCSRFToken('admin');
   if (!csrfToken) throw new ApiError(401, 'Admin session required');
@@ -82,7 +94,8 @@ export async function restoreMcpRevision(source: RestoreSource): Promise<Restore
   const { tenantId, agentId, revisionId } = source;
   const revisionsPath = `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/config-revisions`;
   const path = `${revisionsPath}/${encodeURIComponent(revisionId)}/restore`;
-  const key = await restoreKey(path, csrfToken);
+  const slot = await restoreSlot(path, csrfToken);
+  const key = restoreKey(slot);
   if (getCSRFToken('admin') !== csrfToken) throw new ApiError(401, 'Admin session changed');
 
   const response = await fetch(`${API_BASE}${path}`, {
@@ -96,6 +109,10 @@ export async function restoreMcpRevision(source: RestoreSource): Promise<Restore
   });
 
   if (response.status === 503) {
+    // The current control plane returns 503 {"error":"operation unavailable"} without
+    // Location, and baseline restore always yields pending_approval. This Location
+    // branch is unreachable today; it is kept for the materialization-failure contract
+    // that returns a committed copy with Location (docs/revision-mcp-restore.md §2.3).
     const prefix = `${revisionsPath}/`;
     const location = response.headers.get('Location') ?? '';
     const copyCreated = location.startsWith(prefix) && /^rev_[0-9a-f]{32}$/.test(location.slice(prefix.length));
@@ -111,6 +128,11 @@ export async function restoreMcpRevision(source: RestoreSource): Promise<Restore
   const { status } = revision;
   if (status !== 'active' && status !== 'pending_approval' && status !== 'rejected' && status !== 'archived') {
     throw new Error('Unexpected restored revision status');
+  }
+  if (status === 'rejected' || status === 'archived') {
+    // A rejected or archived copy can never activate again; replaying the same key
+    // would only return it forever. A new key is a new operation (spec §2.1).
+    forgetRestoreKey(slot);
   }
   return { kind: 'revision', revisionId: revision.revisionId, status };
 }

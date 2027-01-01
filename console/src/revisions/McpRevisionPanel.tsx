@@ -92,7 +92,9 @@ function RestoreControl({ revision, onRestored }: {
   const current = outcome?.sessionToken === sessionToken ? outcome : undefined;
   const result = current?.result;
   const pending = result?.kind === 'revision' && result.status === 'pending_approval';
-  const complete = result?.kind === 'revision' && !pending;
+  // Rejected or archived copies are terminal for their idempotency key; the API
+  // discards that key so Restore can start a fresh operation.
+  const complete = result?.kind === 'revision' && result.status === 'active';
 
   async function restore() {
     if (reason || !sessionToken || requestInFlight.current || complete) return;
