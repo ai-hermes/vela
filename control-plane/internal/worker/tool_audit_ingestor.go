@@ -13,31 +13,11 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
-	"github.com/google/uuid"
 )
 
-// ToolAuditSource identifies a submission through control-plane records.
-type ToolAuditSource struct {
-	RequestID, BindingID uuid.UUID
-	TenantID             string
-	SubmissionID         int64
-}
-
-type ToolAuditCursor struct {
-	actor.ToolAuditProgress
-	Revision           int64
-	AckedSeq           int64 // Last confirmed remote ACK. GET uses the locally committed prefix.
-	LastImportedSeq    int64
-	WriteFailuresTotal uint64
-	ReachedFinal       bool
-	HasGap             bool
-	CloseReason        actor.ToolAuditGapReason
-}
-
-type ToolAuditOutboxEntry struct {
-	SourceID string
-	Event    store.AuditEvent
-}
+type ToolAuditSource = store.ToolAuditSource
+type ToolAuditCursor = store.ToolAuditCursor
+type ToolAuditOutboxEntry = store.ToolAuditOutboxEntry
 
 type ToolAuditStore interface {
 	// LoadToolAuditCursor returns a zero cursor for a previously unseen source.
@@ -61,6 +41,15 @@ type ToolAuditIngestor struct {
 	Runtime       ToolAuditRuntime
 	Logger        *slog.Logger
 	WriteFailures func(stage string, delta int64)
+}
+
+func (i *ToolAuditIngestor) closeUnsupported(ctx context.Context, source ToolAuditSource) error {
+	cursor, err := i.Store.LoadToolAuditCursor(ctx, source)
+	if err != nil || cursor.CloseReason != "" || cursor.JournalID != "" {
+		return err
+	}
+	_, err = i.commitPage(ctx, source, &cursor, actor.ToolAuditPage{}, actor.ToolAuditDecision{GapReason: "unsupported"})
+	return err
 }
 
 // Ingest processes up to maxPages GET attempts. A later call retries any pending
@@ -209,6 +198,9 @@ func (i *ToolAuditIngestor) commitPage(ctx context.Context, source ToolAuditSour
 func (i *ToolAuditIngestor) commit(ctx context.Context, source ToolAuditSource, cursor ToolAuditCursor, entries []ToolAuditOutboxEntry) (bool, error) {
 	committed, err := i.Store.CommitToolAudit(ctx, source, cursor, entries)
 	if err != nil {
+		if i.WriteFailures != nil && len(entries) > 0 && ctx.Err() == nil {
+			i.WriteFailures("control_outbox", 1)
+		}
 		return false, fmt.Errorf("commit tool audit cursor and outbox: %w", err)
 	}
 	return committed, nil

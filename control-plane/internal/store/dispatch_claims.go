@@ -128,7 +128,11 @@ func (s *Store) UpdateClaimedDispatch(ctx context.Context, c DispatchClaim, subm
     RETURNING r.id
 ), released AS (
     DELETE FROM vela.dispatch_claims WHERE request_id IN (SELECT id FROM changed) AND $5 > 0
-) SELECT EXISTS (SELECT FROM changed)`, c.RequestID, c.BindingID, c.Owner, c.Epoch, submissionID).Scan(&updated)
+), audit_source AS (
+    INSERT INTO vela.tool_audit_collection (request_id, binding_id, submission_id)
+    SELECT id, $2, $5 FROM changed WHERE $5 > 0 AND $6
+    ON CONFLICT (request_id) DO NOTHING
+) SELECT EXISTS (SELECT FROM changed)`, c.RequestID, c.BindingID, c.Owner, c.Epoch, submissionID, s.toolAudit).Scan(&updated)
 	return
 }
 

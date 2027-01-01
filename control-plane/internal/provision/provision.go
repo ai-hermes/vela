@@ -93,6 +93,7 @@ type Provisioner struct {
 	// snapshots. Zero uses the request-harvest.md §3.3 defaults.
 	ToolSnapshotMaxRecords int
 	ToolSnapshotMaxBytes   int64
+	DrainToolAudit         func(context.Context, uuid.UUID)
 
 	MaxAggregatesPerAgent int
 	RetryBase             time.Duration
@@ -1259,6 +1260,13 @@ func (p *Provisioner) suspendActiveBinding(
 			return bindings.CheckAggregateLease(ctx, l)
 		})
 		cancelSnapshots()
+	}
+	if p.DrainToolAudit != nil {
+		drain, done := context.WithTimeout(actor.WithLeaseCheck(ctx, func(ctx context.Context) error {
+			return bindings.CheckAggregateLease(ctx, l)
+		}), prepareTimeout)
+		p.DrainToolAudit(drain, binding.ID)
+		done()
 	}
 	prepareCtx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	if err := bindings.CheckAggregateLease(prepareCtx, l); err != nil {
