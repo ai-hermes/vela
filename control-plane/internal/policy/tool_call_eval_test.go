@@ -28,7 +28,7 @@ func (s *toolCallTestStore) TransactToolCall(_ context.Context, _ string, key To
 		previous = &saved
 	}
 	incoming, err := update(s.hook, s.secret, previous)
-	if err == nil && incoming != nil {
+	if err == nil && incoming != nil && incoming.Decision != "pending" {
 		s.saved[key] = *incoming
 	}
 	return err
@@ -64,7 +64,7 @@ func toolCallTestClient(reply string, check func(*http.Request)) *http.Client {
 func TestEvaluateToolCallIsolatesWaits(t *testing.T) {
 	store, evaluation := newToolCallTest(t)
 	hook := store.hook
-	for _, outcome := range []string{"allow", "deny", "require_approval"} {
+	for _, outcome := range []string{"allow", "deny"} {
 		t.Run(outcome, func(t *testing.T) {
 			store.hook, evaluation.Key.WaitID, evaluation.Target = hook, uuid.New(), "pending_"+outcome
 			requests := 0
@@ -191,5 +191,28 @@ func TestToolCallDecisionRejectsUnexpectedFields(t *testing.T) {
 		if result, err := parseToolCallDecision([]byte(raw), false); err == nil {
 			t.Errorf("accepted %s as %+v", raw, result)
 		}
+	}
+}
+
+func TestToolCallRequireApprovalSettlesAsDeny(t *testing.T) {
+	ctx := context.Background()
+	raw := `{"decision":"require_approval","reason":"untrusted"}`
+	if decision, err := parseToolCallDecision([]byte(raw), true); decision != nil || EvalErrorKind(err) != "invalid_response" {
+		t.Fatalf("parser got %+v, %v", decision, err)
+	}
+	want := ToolCallDecision{Decision: "deny", Reason: "policy_invalid_response"}
+	store, evaluation := newToolCallTest(t)
+	client := toolCallTestClient(raw, func(*http.Request) {})
+	got, err := EvaluateToolCall(ctx, store, client, evaluation, nil, nil)
+	if err != nil || got == nil || *got != want {
+		t.Fatalf("webhook got %+v, %v", got, err)
+	}
+	evaluation.Key.WaitID = uuid.New()
+	now := time.Now()
+	timestamp := fmt.Sprint(now.Unix())
+	sig := SignCallback(store.secret, timestamp, evaluation.Key.WaitID.String(), []byte(raw))
+	got, err = ResolveToolCallCallback(ctx, store, evaluation, timestamp, sig, now, []byte(raw))
+	if err != nil || got == nil || *got != want {
+		t.Fatalf("callback got %+v, %v", got, err)
 	}
 }

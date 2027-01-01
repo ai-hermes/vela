@@ -206,6 +206,10 @@ hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和�
 | `pending` | 创建与调用 wait 关联的 `policy_decision`，保持工具挂起，复用已签名的回调与租户作用域。只有最终 allow/deny 决议才按上面投递；未决时不投递 `/input`。 |
 | 超时或不可用 | 出站超时、网络、无效响应和未决回调过期均作拒绝，固定低基数原因（如 `policy_timeout`）。主动拒绝在截止前可投递时沿用 reject；§4.2 通用 wait 到期仍用内部 `kind:"error", code:"expired"`，hook pending 将它转换为拒绝结果。取消、终态或 target 消失时按既有 void/收敛规则处理。 |
 
+`tool.call` webhook 只接受 `allow`、`deny` 或 `pending`，已签名的回调只能给出终局的 `allow` 或 `deny`。
+`require_approval` 在 webhook 响应和回调中均视为无效响应，按 `deny` 结算，固定原因 `policy_invalid_response`。
+由 hook 单独发起人工审批的映射另行提案。
+
 以同一个持久决策生成稳定 `/input` key（如 `tc:<wait-uuid>:<stage>`）及固定规范化 payload。
 写决策与投递队列同事务。回调、超时与人工流程按 wait 状态条件更新；过期后到达的 allow
 不能覆盖拒绝。网络丢失后重发原 key、target 和 payload。v2 §4.2 返回原 `202` 收据，

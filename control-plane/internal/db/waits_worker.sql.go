@@ -160,6 +160,7 @@ const dueOpenWaits = `-- name: DueOpenWaits :many
 SELECT id, tenant_id, agent_id, request_uuid, child_request_id, kind, name, pending_id
 FROM vela.request_waits
 WHERE state = 'open' AND deadline_at <= clock_timestamp()
+  AND NOT (subject_type = 'policy_decision' AND kind = 'tool.call')
 ORDER BY deadline_at, id
 LIMIT $1
 `
