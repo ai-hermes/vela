@@ -59,6 +59,7 @@ type Store interface {
 	GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	CommitAggregateBinding(context.Context, domain.Binding, domain.AggregateLease, string) (uuid.UUID, error)
+	ObserveConfigGateUnderLease(context.Context, domain.Binding, domain.BindingConfigGate, domain.AggregateLease) error
 	CheckAggregateResumeLease(context.Context, string, uuid.UUID, string, string, uuid.UUID, int64) error
 	CommitAggregateResume(context.Context, string, uuid.UUID, string, string, uuid.UUID, int64) error
 	FailAggregateBinding(context.Context, domain.AggregateLease, string, time.Duration, time.Duration) error
@@ -618,7 +619,7 @@ func registrationFor(binding domain.Binding, harnessAdapter string) domain.Regis
 	return domain.Registration{
 		ClusterID: binding.ClusterID, Atespace: binding.Atespace,
 		ActorName: binding.ActorName, CredentialRef: binding.CredentialRef,
-		HarnessAdapter: harnessAdapter, AggregateID: binding.AggregateID,
+		HarnessAdapter: harnessAdapter,
 	}
 }
 
@@ -677,11 +678,15 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 	if probed.HarnessID == "" {
 		return uuid.Nil, "", errors.New("probed actor returned empty harness id")
 	}
+	gate, err := configGateForActor(ctx, ateClient, resumed, probed.ConfigGate)
+	if err != nil {
+		return uuid.Nil, "", err
+	}
 	binding := domain.Binding{
 		ID: uuid.New(), TenantID: tenantID, AgentID: agentID,
 		AggregateID: aggregateID, ClusterID: agentBinding.ClusterID,
 		Atespace: agentBinding.Atespace, ActorName: actorName,
-		ActorUID: probed.ActorUID, HarnessID: probed.HarnessID, ConfigGate: probed.ConfigGate,
+		ActorUID: probed.ActorUID, HarnessID: probed.HarnessID, ConfigGate: gate,
 		CredentialRef: agentBinding.CredentialRef,
 	}
 	bindingID, err := p.Store.CommitAggregateBinding(ctx, binding, l, egressHash)
@@ -762,6 +767,9 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 			probed.ActorUID, probed.HarnessID, binding.ActorUID, binding.HarnessID)
 		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+	}
+	if err := p.observeConfigGate(ctx, ateClient, resumed, binding, probed.ConfigGate, "suspended", owner, epoch); err != nil {
+		return uuid.Nil, fmt.Errorf("%w: observe actor config gate: %w", ErrProvisionFailed, err)
 	}
 	if err := p.Store.CommitAggregateResume(ctx, tenantID, agentID, aggregateID, owner, bindingID, epoch); err != nil {
 		wrapped := fmt.Errorf("commit aggregate resume: %w", err)
@@ -970,6 +978,9 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	}
 	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
 		return fmt.Errorf("%w: probed actor identity does not match pinned binding", ErrProvisionFailed)
+	}
+	if err := p.observeConfigGate(opCtx, ateClient, resumed, binding, probed.ConfigGate, "config_switching", l.Owner, l.Epoch); err != nil {
+		return fmt.Errorf("observe config gate after recovery: %w", err)
 	}
 	if err := s.FinishRecoverySwitch(opCtx, l, own); err != nil {
 		return err

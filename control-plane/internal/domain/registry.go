@@ -77,7 +77,6 @@ type Binding struct {
 }
 
 type Registration struct {
-	AggregateID     string `json:"-"`
 	Name            string `json:"name"`
 	ClusterID       string `json:"clusterId"`
 	Atespace        string `json:"atespace"`

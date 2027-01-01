@@ -116,7 +116,7 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 			}
 			return true, nil
 		}}
-	for _, tc := range []struct{ mode, version string }{{"", fork}, {"false", fork}, {"echo", fork}, {"verify", "v1.1.0"}, {"verify", fork}} {
+	for _, tc := range []struct{ mode, version string }{{"verify", "v1.1.0"}, {"", fork}, {"false", fork}, {"echo", fork}, {"verify", fork}} {
 		check(db.ObserveBindingConfigGate(ctx, b, domain.BindingConfigGate{Mode: tc.mode, SubstrateVersion: tc.version, MeasuredAt: time.Now()}))
 		gate, err := db.GetBindingConfigGate(ctx, id)
 		check(err)

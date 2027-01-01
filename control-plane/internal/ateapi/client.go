@@ -28,11 +28,13 @@ var (
 
 // Actor is the control-plane view of an ate-api Actor.
 type Actor struct {
-	Atespace   string
-	Name       string
-	UID        string
-	State      string
-	WorkerName string
+	Atespace         string
+	Name             string
+	UID              string
+	State            string
+	WorkerName       string
+	TemplateAtespace string
+	TemplateName     string
 }
 
 // EgressPolicy is the control-plane view of an Actor's default egress policy.
@@ -149,7 +151,9 @@ func actorFromProto(actor *ateapipb.Actor, atespace, name string) (Actor, error)
 	return Actor{
 		Atespace: metadata.GetAtespace(), Name: metadata.GetName(),
 		UID: metadata.GetUid(), State: state,
-		WorkerName: actor.GetStatus().GetWorkerAssignment().GetWorker().GetName(),
+		WorkerName:       actor.GetStatus().GetWorkerAssignment().GetWorker().GetName(),
+		TemplateAtespace: actor.GetActorTemplate().GetAtespace(),
+		TemplateName:     actor.GetActorTemplate().GetName(),
 	}, nil
 }
 

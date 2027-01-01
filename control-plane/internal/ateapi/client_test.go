@@ -204,8 +204,9 @@ func TestCreateActorAlreadyExistsFallsBackToGetActor(t *testing.T) {
 	fake := &fakeControl{
 		createActorErr: status.Error(codes.AlreadyExists, "exists"),
 		getActor: &ateapipb.Actor{
-			Metadata: &ateapipb.ResourceMetadata{Atespace: "space", Name: "agg-name", Uid: "uid-existing"},
-			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+			Metadata:      &ateapipb.ResourceMetadata{Atespace: "space", Name: "agg-name", Uid: "uid-existing"},
+			ActorTemplate: &ateapipb.ObjectRef{Atespace: "space", Name: "existing-template"},
+			Status:        &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
 		},
 	}
 	client := startFake(t, fake)
@@ -215,6 +216,9 @@ func TestCreateActorAlreadyExistsFallsBackToGetActor(t *testing.T) {
 	}
 	if actor.UID != "uid-existing" || actor.State != "ACTOR_STATE_SUSPENDED" {
 		t.Fatalf("unexpected actor: %+v", actor)
+	}
+	if actor.TemplateAtespace != "space" || actor.TemplateName != "existing-template" {
+		t.Fatalf("unexpected existing Actor template: %+v", actor)
 	}
 	if len(fake.createdRequests) != 1 {
 		t.Fatalf("create requests = %d", len(fake.createdRequests))

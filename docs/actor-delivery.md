@@ -344,7 +344,8 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
   位置，且 Actor UID 保持不变。禁止删除旧模板后借 `errActorTemplateNotFound` 跳过卷检查。
 - **首次挂载（C1）**。新 dedicated Actor 用 §3.2 的占位卷模板创建，再 resume/probe。
   只有 probe 实测 `configRevision: "verify"` 才进入 P3c2 的换卷路径，仅替换配置卷的
-  `reference`。其他 probe 结果走 echo 路径，不写 binding gate。gate 证据来自本次 probe。
+  `reference`。写 gate 前核对 Substrate 返回的实际 Actor 模板和运行时容器的配置卷及挂载路径，
+  并确认版本通过 Q2 门控。其他 probe 结果走 echo 路径。已有 gate 在更新的观测确认不具备资格时失效。
   shared opt-in 同样先检查兼容卷，再取得实测结果。base 漂移需要改变其它字段时，assignment
   保持 `stale` 并暴露原因。
 - **旧 Actor（C2）**。缺少兼容配置卷或 mount 的旧 dedicated/shared Actor 保持 echo，不写
