@@ -5,6 +5,7 @@ import re
 import tempfile
 import threading
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,11 @@ if HAVE_LANGGRAPH:
     from vela_langgraph_adapter.graph import RunShutdown
     from vela_langgraph_adapter.tool_audit_bridge import AuditedLangGraphAdapter
     from vela_langgraph_adapter.tools import ToolExecutionResult
+
+
+def journal_call_id(identity: str) -> str:
+    """Journal call ID shape shared with the TypeScript runtime (``call_<sha256>``)."""
+    return "call_" + sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def tool(call_id, name="read", **arguments):
@@ -90,7 +96,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         self.assertEqual(first, self.request("GET", path + "?limit=1").json())
         event, = first["events"]
         self.assertEqual(event, {
-            "seq": "1", "name": "read", "callId": "first",
+            "seq": "1", "name": "read", "callId": journal_call_id("first"),
             "endedAt": self.adapter.tool_calls(sid, 50).tools[0]["endedAt"],
             "status": "done", "result": "success",
         })
@@ -100,7 +106,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
             self.assertEqual((ack.status, ack.json()), (200, {"ackedThrough": "1"}))
         self.assertEqual(self.request("GET", path).status, 409)
         second, = self.request("GET", path + "?after=1").json()["events"]
-        self.assertEqual((second["seq"], second["callId"], second["result"]), ("2", "second", "failure"))
+        self.assertEqual((second["seq"], second["callId"], second["result"]), ("2", journal_call_id("second"), "failure"))
 
     def test_approval_restart_and_wake_preserve_unacked_suffix(self):
         self.model.set_script([
@@ -113,7 +119,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         self.adapter.prepare_sleep()
         journal = self.adapter.tool_audit_journal
         parked = journal.read(sid)
-        self.assertEqual([event["callId"] for event in parked["events"]], ["first", "second"])
+        self.assertEqual([event["callId"] for event in parked["events"]], [journal_call_id("first"), journal_call_id("second")])
         self.assertEqual(parked["highWatermark"], "2")
         self.assertIsNone(parked["finalSeq"])
         journal.ack(sid, parked["journalId"], 1)
@@ -133,7 +139,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         self.assertEqual((final["highWatermark"], final["finalSeq"]), ("3", "3"))
         self.assertEqual(final["events"][0], suffix["events"][0])
         denied = final["events"][1]
-        self.assertEqual((denied["callId"], denied["status"], denied["result"]), ("approval", "blocked", "denied"))
+        self.assertEqual((denied["callId"], denied["status"], denied["result"]), (journal_call_id("approval"), "blocked", "denied"))
         self.assertNotIn("private", json.dumps(final))
 
     def test_cancelling_parked_approval_is_final(self):
@@ -148,7 +154,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         final = journal.read(sid)
         self.assertEqual(final["finalSeq"], "1")
         self.assertEqual(final["events"], [{
-            "seq": "1", "callId": "approval", "name": "write", "status": "interrupted",
+            "seq": "1", "callId": journal_call_id("approval"), "name": "write", "status": "interrupted",
             "result": "failure", "endedAt": None,
         }])
 
@@ -203,7 +209,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         self.assertEqual(recovered["writeFailures"], before["writeFailures"])
         self.assertEqual((recovered["highWatermark"], recovered["finalSeq"]), ("2", "2"))
         self.assertEqual(recovered["events"][0], before["events"][0])
-        self.assertEqual([event["callId"] for event in recovered["events"]], ["first", "second"])
+        self.assertEqual([event["callId"] for event in recovered["events"]], [journal_call_id("first"), journal_call_id("second")])
 
     def test_replay_uses_committed_execution_even_when_tool_history_write_was_interrupted(self):
         self.model.set_script([turn(tool("provider id", path="missing.txt")), {"text": "done"}])
@@ -217,7 +223,7 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         self.assertEqual(wait_terminal(restarted, sid).answer, "done")
         final = restarted.tool_audit_journal.read(sid)
         event, = final["events"]
-        self.assertTrue(re.fullmatch(r"lg-sha256:[a-f0-9]{64}", event["callId"]))
+        self.assertTrue(re.fullmatch(r"call_[a-f0-9]{64}", event["callId"]))
         self.assertEqual((event["seq"], final["finalSeq"]), ("1", "1"))
 
     def test_provider_call_id_reused_by_distinct_invocations(self):
@@ -231,8 +237,9 @@ class LangGraphToolAuditTests(EnvelopeTestBase):
         journal = self.adapter.tool_audit_journal
         final = journal.read(sid)
         first, second = final["events"]
-        self.assertEqual((first["callId"], first["seq"], second["seq"]), ("reused", "1", "2"))
-        self.assertTrue(re.fullmatch(r"lg-sha256:[a-f0-9]{64}", second["callId"]))
+        self.assertEqual((first["callId"], first["seq"], second["seq"]), (journal_call_id("reused"), "1", "2"))
+        self.assertNotEqual(first["callId"], second["callId"])
+        self.assertTrue(re.fullmatch(r"call_[a-f0-9]{64}", second["callId"]))
         journal.ack(sid, final["journalId"], 2)
         self.adapter.close()
         restarted = self.reopen()
