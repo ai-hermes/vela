@@ -88,10 +88,10 @@ func TestToolCallControlPlaneDelivery(t *testing.T) {
 		{"invalid require_approval", "write", "require_approval", "reject", "policy_invalid_response", 1, 0},
 		{"outbound timeout", "write", "allow", "reject", "policy_timeout", 1, 200 * time.Millisecond},
 	} {
+		if tc.name == "filter miss" {
+			seedToolCallHook(t, ctx, db, stub, ring)
+		}
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "filter miss" {
-				seedToolCallHook(t, ctx, db, stub, ring)
-			}
 			_, id := makeWait(t, tc.name, tc.tool)
 			before := stub.callCount()
 			stub.configure(http.StatusOK, tc.reply, "", "", tc.sleep)
@@ -171,6 +171,46 @@ func TestToolCallControlPlaneDelivery(t *testing.T) {
 			}
 		})
 	}
+	t.Run("pending timeout settles both waits", func(t *testing.T) {
+		_, id := makeWait(t, "pending-timeout", "write")
+		stub.configure(http.StatusOK, "pending", "", "", 0)
+		if err := evaluator.Once(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, policyWaitID, err := db.LookupToolCallCallback(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag, err := conn.Exec(ctx, `
+UPDATE vela.request_waits SET deadline_at = statement_timestamp()
+WHERE id IN ($1, $2) AND state = 'open'`, id, policyWaitID)
+		if err != nil || tag.RowsAffected() != 2 {
+			t.Fatalf("expected two open waits before timeout, updated %d: %v", tag.RowsAffected(), err)
+		}
+		if err := (&worker.WaitTimeoutScanner{Store: db}).Once(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		var state, kind, source, decision, reason string
+		var cleared bool
+		err = conn.QueryRow(ctx, `
+SELECT w.state, COALESCE(w.resolution_kind, ''), COALESCE(w.resolution_source, ''),
+       COALESCE(e.decision, ''), e.reason, w.cleared_at IS NOT NULL
+FROM vela.tool_call_evaluations e
+JOIN vela.request_waits w ON w.id = e.policy_wait_id
+WHERE e.wait_id = $1 AND w.id = $2`, id, policyWaitID).
+			Scan(&state, &kind, &source, &decision, &reason, &cleared)
+		if err != nil {
+			t.Fatalf("load evaluation and linked policy wait after timeout: %v", err)
+		}
+		if state != "accepted" || kind != "deny" || source != "timeout" || !cleared {
+			t.Fatalf("policy wait after timeout: state=%s kind=%s source=%s cleared=%v", state, kind, source, cleared)
+		}
+		if decision != "deny" || reason != "policy_timeout" {
+			t.Fatalf("evaluation after timeout: decision=%s reason=%s", decision, reason)
+		}
+		checkDelivery(t, id, "error", "code", "expired")
+	})
 	t.Run("lost delivery", func(t *testing.T) {
 		_, id := makeWait(t, "lost delivery", "write")
 		stub.configure(http.StatusOK, "allow", "", "", 0)
