@@ -105,6 +105,28 @@ submission、工具历史和 workspace 文件。已清理内容的 content 路�
 `artifacts[]`。`MemoryStateStore` 下 metadata 仅存在于当前进程，
 跨进程恢复与 replay 验证使用 `VELA_STATE_DIR` + `FileStateStore`。
 
+### 2.2 静态工具策略（#185）
+
+内部 `VELA_LANGGRAPH_CONFIG_REVISION=verify` 准入通过 `resolve_tool_policy` 解析已验证
+`config.json` 的 `toolConfig`/`approvalConfig`，把 `allowed` 映射与 `approvals` 列表随
+submission 持久化。恢复、重启及 `/input` 产生的独立 submission 使用自己的快照或继承规则；
+之后删除配置目录、切换 revision 或修改 `VELA_APPROVAL_TOOLS` 不改变已准入 run。`echo`、缺省
+配置或没有配置块时保持既有工具与 `VELA_APPROVAL_TOOLS` 行为；未知字段忽略，非法或历史遗留的
+已知规则按 fail-closed 将 `allowed` 置空。空 `allow` 与缺省 `allow` 区分，`deny` 优先，匹配同时
+接受 canonical `mcp:<server>/<tool>`、本地/注册名与 provider 别名；审批集为
+`approvalConfig.tools` 与准入时 `VELA_APPROVAL_TOOLS` 的并集。
+
+- **清单**：`build_agent_graph` 在 `llm.bind_tools(...)` 前按固定策略过滤
+  `build_tool_definitions` 的工具，本地工具与 MCP 使用同一 `allowed` 映射。
+- **执行**：`tools_node` 在构造 `interrupt()` 和执行前拒绝被排除工具，含强行调用；返回原
+  `tool_call_id` 的 `ToolMessage`，内容为 JSON `tool_denied`，工具历史记录空参数对象、
+  `diagnostics` 与 revision 引用，不执行实现。需要审批的工具仍登记 `tool_approval` pending；
+  `VELA_DURABLE_PENDING` 关闭或审批能力不可用时以 `approval_required` fail-closed 拒绝。
+- **能力与验证**：不声明 `features.toolPolicy`（待 P8 实测后声明），`configRevision` 默认仍为
+  `echo`。`sdk/python/tests/test_tool_policy.py` 覆盖 MCP 别名/冲突拒绝、清单过滤与强行调用
+  `tool_denied`、审批并集跨重启及删除配置目录、空/非法/缺省策略与缺审批能力、协议工具先审批
+  再恢复。
+
 ## 3. 挂起 / 持久化 / 重启
 
 - **配置引用**。内部测试可设置 `VELA_LANGGRAPH_CONFIG_REVISION=verify`。新准入在查重后校验

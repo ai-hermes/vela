@@ -137,7 +137,32 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
   `allow` 与 `deny` 时拒绝创建。通配符和精确名称覆盖同一工具时允许保存，执行时 `deny` 优先。
 - 后续执行语义只允许收紧平台策略，有效集合为 `平台基线 ∩ allow − deny`，`approvalConfig.tools`
   与 `VELA_APPROVAL_TOOLS` 取并集。该环境变量在过渡期继续生效，计划在迁移到 revision 策略后废弃。
-  当前控制面仅存储配置和执行创建校验，策略的下发和执行由后续工作实现。
+  控制面负责创建校验与规范化，并在 `configRevision:"verify"` 路径把 revision 精确字节作为准入
+  快照下发；策略执行由各 adapter 完成。
+
+#### 2.1.1 运行时应用（#185）
+
+- 策略随 revision `config` 的精确字节进入 `configRevision:"verify"` 准入快照，并在提交时固定；
+  执行、恢复、正常 wake 和 `/input` 创建的独立 submission 使用自己的快照或继承规则，之后删除
+  配置、切换 revision 或修改 `VELA_APPROVAL_TOOLS` 不改变已准入 run。回滚 revision 只影响之后
+  的新 submission。`echo`、缺省 `config` 或没有已验证快照的旧 submission 保持原有工具行为及
+  `VELA_APPROVAL_TOOLS`。
+- 有效工具集为 `平台基线 ∩ allow − deny`，`deny` 优先。被拒绝的工具从模型清单移除；模型强行
+  调用时以原 call ID 返回结构化 `tool_denied` 工具错误，不执行实现，工具历史记录空参数对象和
+  受控诊断。`approvalConfig.tools ∪ VELA_APPROVAL_TOOLS` 命中时要求审批，缺少可用审批能力时以
+  `approval_required` fail-closed 拒绝。旧 revision 中按当前规则不合法的已知字段在 verify 路径
+  按 fail-closed 禁用该 submission 的工具；未知字段继续保留并参与 digest，runtime 忽略它们。
+- 三个 adapter 的实现与测试：
+
+| Adapter | 实现与验证 |
+| --- | --- |
+| Pi durable | `runtime/src/adapters/pi-durable/tool-policy.ts`、`tool-policy-extension.ts` 在 run 配置边界固定策略，过滤 Agent 工具清单与 `beforeTool` 闸门，拒绝/缺审批以 `tool_denied`/`approval_required` 落工具历史；`runtime/test/pi-tool-policy.test.ts` |
+| OpenAI Agents | `runtime/src/adapters/openai-agents/tool-policy.ts` 在准入固定策略，`adapter.ts` 按 Agent 过滤工具并在强行调用边界输出 `tool_denied`；`runtime/test/openai-tool-policy.test.ts`；详见 [`runtime-adapter-openai-agents.md`](runtime-adapter-openai-agents.md#013-静态工具策略185) |
+| LangGraph | `sdk/python/vela_langgraph_adapter/tool_policy.py` 对准入字节解析并与 dispatch registry 求交，`graph.py` 过滤 `bind_tools` 并在 `tools_node` 拒绝；`sdk/python/tests/test_tool_policy.py`；详见 [`runtime-adapter-langgraph.md`](runtime-adapter-langgraph.md#22-静态工具策略185) |
+
+设计决定与跨 adapter 的工具身份、别名及 fail-closed 规则见
+[`tool-policy.md`](tool-policy.md)。`features.toolPolicy` 待 P8 实测后声明；此前各 adapter 仍按
+内部开关使用 verify 路径，默认能力声明保持 `configRevision:"echo"`。
 
 ### 2.2 运行时应用语义
 

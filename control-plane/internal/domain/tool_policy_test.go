@@ -95,6 +95,36 @@ func TestNormalizeAgentConfigToolPolicyBounds(t *testing.T) {
 	}
 }
 
+func TestNormalizeAgentConfigToolPolicyPreservesUnknownFields(t *testing.T) {
+	raw := json.RawMessage(`{
+		"toolConfig": {"Allow": ["read file"], "future": {"allow": null, "deny": 4}},
+		"approvalConfig": {"Future": [null, true], "tools": ["mcp:memory/write"]}
+	}`)
+	want := `{"approvalConfig":{"Future":[null,true],"tools":["mcp:memory/write"]},"toolConfig":{"Allow":["read file"],"future":{"allow":null,"deny":4}}}`
+	normalized, err := NormalizeAgentConfig(raw, uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(normalized.Canonical) != want {
+		t.Fatalf("canonical config = %s, want %s", normalized.Canonical, want)
+	}
+	if normalized.Digest != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(want))) {
+		t.Fatalf("digest = %s", normalized.Digest)
+	}
+
+	base, err := NormalizeAgentConfig(json.RawMessage(`{"toolConfig":{"future":{"allow":null,"deny":4}}}`), uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := NormalizeAgentConfig(json.RawMessage(`{"toolConfig":{"future":{"allow":null,"deny":5}}}`), uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Digest == changed.Digest {
+		t.Fatalf("unknown field change did not change digest: %s", base.Digest)
+	}
+}
+
 func assertInvalidToolPolicy(t *testing.T, config, path string) {
 	t.Helper()
 	_, err := NormalizeAgentConfig(json.RawMessage(config), uuid.Nil)
