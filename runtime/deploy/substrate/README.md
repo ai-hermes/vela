@@ -110,6 +110,34 @@ Keep the token file mode 600 and never print it. Do **not** use the shared
 `ate-client` ServiceAccount token in production; use an individual user token
 (`--token-file`) in production so the grant is attributable and revocable.
 
+## Build the config placeholder image
+
+From the repository root, set the image repository to a registry the
+Substrate worker can pull from and select the WorkerPool's Linux platform.
+This image supplies an empty filesystem for the `vela-config` volume shared
+by the Node and LangGraph ActorTemplates.
+
+```sh
+placeholder_repository=registry.example.com/vela/config-placeholder
+worker_platform=linux/amd64
+metadata_file="$(mktemp)"
+
+docker buildx build --platform "$worker_platform" \
+  --build-arg SOURCE_DATE_EPOCH=0 --provenance=false --sbom=false \
+  --output type=image,push=true,oci-mediatypes=true \
+  --metadata-file "$metadata_file" \
+  -t "${placeholder_repository}:empty-v1" runtime/deploy/substrate/config-placeholder
+
+placeholder_digest="$(jq -er '."containerimage.digest"' "$metadata_file")"
+printf '%s@%s\n' "$placeholder_repository" "$placeholder_digest"
+rm "$metadata_file"
+```
+
+Fill `<CONFIG_PLACEHOLDER_IMAGE>` with the repository path and
+`<CONFIG_PLACEHOLDER_IMAGE_DIGEST>` with the reported digest including its
+`sha256:` prefix. The printed reference is the resulting value of
+`volumes[].image.reference` for `vela-config`.
+
 ## Runtime side
 
 Run these commands from the Vela repository root after the cluster and
@@ -164,9 +192,9 @@ Substrate are installed.
    `profiles.json`'s `actorTemplate`/`adapterTemplates` (the example file is
    named `runtime`).
 
-   Set the `vela-config` volume reference using `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>`
-   for the platform-published empty OCI image that the worker can pull. Later
-   config switches reuse the `/run/vela/config` mount.
+   Set the `vela-config` volume reference using the
+   [published placeholder image and digest](#build-the-config-placeholder-image).
+   Later config switches reuse the `/run/vela/config` mount.
 
    ```bash
    kubectl-ate --context kind-substrate --token-file /root/.ate/token \

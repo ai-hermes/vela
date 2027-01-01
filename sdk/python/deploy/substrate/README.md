@@ -41,9 +41,9 @@ Copy [`actor-template.json`](actor-template.json) to an operator-only file
 outside the checkout with mode `0600`. In that copy, set the atespace and
 WorkerPool selector to match your installation, give the template a unique
 name, and set the `image` to the repository with the pushed `@sha256:…` digest.
-Set the `vela-config` volume reference using `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>`
-for the platform-published empty OCI image that the worker can pull. Later
-config switches reuse the `/run/vela/config` mount.
+Use the shared [placeholder image build and publish instructions](../../../../runtime/deploy/substrate/README.md#build-the-config-placeholder-image)
+to fill the `vela-config` image repository and digest. Later config switches
+reuse the `/run/vela/config` mount.
 Set `VELA_API_TOKEN` to the runtime bearer token (at least 16 characters)
 resolved by the control plane's `credentialRef`. Set `VELA_LLM_BASE_URL` to
 your OpenAI-compatible HTTPS API base URL, for example

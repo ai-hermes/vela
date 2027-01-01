@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 type configGateAte struct {
 	provision.AteAPI
 	template *pb.ActorTemplate
+	readErr  error
 	reads    int
 }
 
@@ -34,7 +36,7 @@ func (a *configGateAte) GetActorTemplate(_ context.Context, space, name string) 
 	if space != "test" || name != "actual-template" {
 		return nil, fmt.Errorf("looked up %s/%s instead of the Actor's template", space, name)
 	}
-	return a.template, nil
+	return a.template, a.readErr
 }
 
 type configGateProber struct {
@@ -146,5 +148,44 @@ func TestConfigGateWriteRejectsStaleAggregateLease(t *testing.T) {
 	persisted, err = env.db.GetBindingConfigGate(env.ctx, binding.ID)
 	if err != nil || persisted.Mode != "" || !persisted.MeasuredAt.After(gate.MeasuredAt) {
 		t.Fatalf("out-of-order observation restored gate=%+v err=%v", persisted, err)
+	}
+}
+
+func TestDedicatedResumeConfigGateFailureReleasesLease(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	ctx := env.ctx
+	agent := env.registerDedicated(t, "gate-resume")
+	bindingID, err := env.provisioner.EnsureAggregateBinding(ctx, "integration", agent.Agent.ID, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := env.db.SuspendAggregateBinding(ctx, "integration", agent.Agent.ID, "default", bindingID); err != nil || rows != 1 {
+		t.Fatalf("suspend aggregate: rows=%d err=%v", rows, err)
+	}
+
+	failure := errors.New("template read unavailable")
+	ate := &configGateAte{AteAPI: env.ate, template: &pb.ActorTemplate{}, readErr: failure}
+	env.provisioner.Ate = ate
+	env.provisioner.Prober = configGateProber{env.provisioner.Prober, "verify", domain.ConfigImageVolumeVersion}
+
+	err = env.provisioner.ResumeAggregate(ctx, "integration", agent.Agent.ID, "default")
+	if !errors.Is(err, provision.ErrProvisionFailed) || !errors.Is(err, failure) {
+		t.Fatalf("resume error = %v", err)
+	}
+	record := env.aggregateRecord(t, agent.Agent.ID, "default")
+	if record.State != "suspended" || record.LeaseOwner != nil || record.LeaseExpiresAt != nil {
+		t.Fatalf("failed resume retained the lease: %+v", record)
+	}
+	if record.LastError == nil || !strings.Contains(*record.LastError, failure.Error()) {
+		t.Fatalf("resume failure was not recorded: %+v", record.LastError)
+	}
+
+	ate.readErr = nil
+	if err := env.provisioner.ResumeAggregate(ctx, "integration", agent.Agent.ID, "default"); err != nil {
+		t.Fatalf("retry resume after fixing template lookup: %v", err)
+	}
+	record = env.aggregateRecord(t, agent.Agent.ID, "default")
+	if record.State != "active" || record.ActiveBindingID == nil || *record.ActiveBindingID != bindingID || ate.reads != 2 {
+		t.Fatalf("retry did not resume the same binding: record=%+v template reads=%d", record, ate.reads)
 	}
 }
