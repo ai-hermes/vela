@@ -27,10 +27,17 @@ WHERE r.id = $1;
 -- name: MarkAdmitted :execrows
 UPDATE vela.agent_requests
 SET status = 'admitted', actor_submission_id = $2, last_error = NULL,
+    admitted_at = COALESCE(admitted_at, clock_timestamp()),
     updated_at = clock_timestamp()
 WHERE id = $1
   AND status IN ('queued', 'admitted')
+  AND $2 > 0
   AND (actor_submission_id IS NULL OR actor_submission_id = $2);
+
+-- name: RecordSyncCancelAccepted :exec
+UPDATE vela.agent_requests
+SET cancel_accepted_at = COALESCE(cancel_accepted_at, clock_timestamp())
+WHERE id = $1 AND binding_id = $2 AND actor_submission_id = $3;
 
 -- name: MarkDispatchError :exec
 UPDATE vela.agent_requests
