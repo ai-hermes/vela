@@ -23,7 +23,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills
+          materialized_at, materialized_skills, restored_from_revision_id
 `
 
 type ActivateConfigRevisionParams struct {
@@ -73,7 +73,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval', 'active', 'rejected')
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills
+          materialized_at, materialized_skills, restored_from_revision_id
 `
 
 type ArchiveConfigRevisionParams struct {
@@ -108,7 +108,7 @@ func (q *Queries) CountTenantAgentsByIDs(ctx context.Context, arg CountTenantAge
 const getActiveConfigRevision = `-- name: GetActiveConfigRevision :one
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND status = 'active'
 `
@@ -126,7 +126,7 @@ func (q *Queries) GetActiveConfigRevision(ctx context.Context, arg GetActiveConf
 const getConfigRevision = `-- name: GetConfigRevision :one
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 `
@@ -145,7 +145,7 @@ func (q *Queries) GetConfigRevision(ctx context.Context, arg GetConfigRevisionPa
 const getConfigRevisionForUpdate = `-- name: GetConfigRevisionForUpdate :one
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 FOR UPDATE
@@ -187,7 +187,7 @@ INSERT INTO vela.agent_config_revisions
 VALUES ($1, $2, $3, $4, $5, convert_from($6::bytea, 'UTF8')::jsonb, $6::bytea, $7)
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills
+          materialized_at, materialized_skills, restored_from_revision_id
 `
 
 type InsertConfigRevisionParams struct {
@@ -241,7 +241,7 @@ func (q *Queries) InsertSubagentAlias(ctx context.Context, arg InsertSubagentAli
 const listConfigRevisions = `-- name: ListConfigRevisions :many
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2
   AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::uuid))
@@ -370,7 +370,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills
+          materialized_at, materialized_skills, restored_from_revision_id
 `
 
 type RejectConfigRevisionParams struct {
@@ -434,6 +434,7 @@ func scanConfigRevision(row configRevisionScanner) (VelaAgentConfigRevision, err
 		&i.ArchivedAt,
 		&i.MaterializedAt,
 		&i.MaterializedSkills,
+		&i.RestoredFrom,
 	)
 	return i, err
 }

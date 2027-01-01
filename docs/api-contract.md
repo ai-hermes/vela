@@ -1447,6 +1447,7 @@ GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/
 POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/activate
 POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/reject
 POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/archive
+POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/restore
 ```
 
 Create request:
@@ -1555,6 +1556,16 @@ Create request:
 - `POST .../archive`: archives any non-archived revision; archiving an `active` revision
   leaves the Agent without an active revision. Illegal transitions return `409`.
   Revisions cannot be deleted (no API route; DB trigger rejects DELETE).
+- `POST .../restore` accepts an empty body or `{}` and requires a lowercase UUIDv4
+  `Idempotency-Key`. Invalid input returns 400. Missing or out-of-scope sources return
+  404. Only previously activated, archived sources qualify (otherwise 409).
+  The new revision copies canonical bytes, digest and aliases, and exposes its direct
+  source as `restoredFrom`. Without a trusted policy exemption it starts in
+  `pending_approval` and requires a different admin to activate it. The current active
+  revision stays unchanged. Creation returns 201 and replay returns 200 with the
+  current copy. Both include `{"revision":ConfigRevision}` and the admin GET path in
+  `Location`. Reusing a key within one tenant and Agent for another source or admin
+  returns 409. See [restore §2](revision-mcp-restore.md#2-不可变-restore-管理-api).
 - `GET .../config-revisions/active` returns the active revision or `404` when none exists.
 - `pending_approval` is resolved by the admin `activate`/`reject` endpoints in this batch
   only; no `request_waits` row is created (`config_revision` wait is deferred, Q18) and the

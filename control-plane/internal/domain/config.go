@@ -47,6 +47,8 @@ var (
 	ErrInvalidRevisionID          = errors.New("invalid revisionId")
 	ErrInvalidAlias               = errors.New("invalid subagent alias")
 	ErrConfigConflict             = errors.New("config revision conflicts with an existing revision")
+	ErrRestoreSource              = errors.New("config revision is not restorable")
+	ErrRestoreConflict            = errors.New("idempotency key conflict")
 	ErrConfigTransition           = errors.New("invalid config revision status transition")
 	ErrNoActiveConfigRevision     = errors.New("agent has no active config revision")
 	ErrAliasNotFound              = errors.New("subagent alias not found")
@@ -147,6 +149,7 @@ type ConfigBundleReference struct {
 }
 
 type ConfigRevision struct {
+	RestoredFrom       string              `json:"restoredFrom,omitempty"`
 	ID                 uuid.UUID           `json:"-"`
 	TenantID           string              `json:"tenantId"`
 	AgentID            uuid.UUID           `json:"agentId"`

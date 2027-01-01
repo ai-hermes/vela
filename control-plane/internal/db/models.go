@@ -44,6 +44,7 @@ type VelaAgentConfigAlias struct {
 }
 
 type VelaAgentConfigRevision struct {
+	RestoredFrom       pgtype.Text        `json:"restored_from_revision_id"`
 	ID                 uuid.UUID          `json:"id"`
 	TenantID           string             `json:"tenant_id"`
 	AgentID            uuid.UUID          `json:"agent_id"`

@@ -4,7 +4,7 @@ INSERT INTO vela.agent_config_revisions
 VALUES ($1, $2, $3, $4, $5, convert_from($6::bytea, 'UTF8')::jsonb, $6::bytea, $7)
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills;
+          materialized_at, materialized_skills, restored_from_revision_id;
 
 -- name: InsertSubagentAlias :exec
 INSERT INTO vela.agent_config_aliases
@@ -14,14 +14,14 @@ VALUES ($1, $2, $3, $4, $5);
 -- name: GetConfigRevision :one
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3;
 
 -- name: GetConfigRevisionForUpdate :one
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 FOR UPDATE;
@@ -29,14 +29,14 @@ FOR UPDATE;
 -- name: GetActiveConfigRevision :one
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND status = 'active';
 
 -- name: ListConfigRevisions :many
 SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_at, materialized_skills
+       materialized_at, materialized_skills, restored_from_revision_id
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2
   AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::uuid))
@@ -78,7 +78,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills;
+          materialized_at, materialized_skills, restored_from_revision_id;
 
 -- name: RejectConfigRevision :one
 UPDATE vela.agent_config_revisions
@@ -90,7 +90,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills;
+          materialized_at, materialized_skills, restored_from_revision_id;
 
 -- name: ArchiveConfigRevision :one
 UPDATE vela.agent_config_revisions
@@ -101,7 +101,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval', 'active', 'rejected')
 RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_at, materialized_skills;
+          materialized_at, materialized_skills, restored_from_revision_id;
 
 -- name: ResolveActiveSubagentAlias :one
 SELECT a.target_agent_id
