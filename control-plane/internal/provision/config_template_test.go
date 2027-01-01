@@ -1,25 +1,41 @@
 package provision
 
 import (
+	"errors"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 const testConfigBundleImage = "registry.test/tenant/bundle@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
-func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
-	base := &pb.ActorTemplate{
-		Metadata:           &pb.ResourceMetadata{Atespace: "ants", Name: strings.Repeat("a", 63), Uid: "uid", Version: 1},
-		Containers:         []*pb.Container{{Name: "runtime"}},
-		Volumes:            []*pb.Volume{{Name: "system", SystemInfo: &pb.SystemInfoVolumeSource{}}},
-		GoldenEgressPolicy: &pb.EgressPolicyTemplate{},
+const nodeTemplate = "../../../runtime/deploy/substrate/actor-template.json"
+
+func readConfigTemplate(t *testing.T, file string) *pb.ActorTemplate {
+	t.Helper()
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var template pb.ActorTemplate
+	if err := protojson.Unmarshal(data, &template); err != nil {
+		t.Fatal(err)
+	}
+	return &template
+}
+
+func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
+	base := readConfigTemplate(t, nodeTemplate)
+	base.Metadata.Name = strings.Repeat("a", 63)
+	base.Metadata.Uid, base.Metadata.Version = "uid", 1
 	system := base.Volumes[0].SystemInfo
 	unknown := protowire.AppendString(protowire.AppendTag(nil, 99, protowire.BytesType), "future field")
 	system.ProtoReflect().SetUnknown(unknown)
@@ -52,11 +68,58 @@ func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 		created.GetGoldenEgressPolicy() != nil {
 		t.Fatalf("golden snapshots must be disabled and golden egress cleared: %v", created)
 	}
-	runtime := created.Containers[0]
-	mount, env := runtime.VolumeMounts[0], runtime.Env[0]
-	if mount.GetName() != ateapi.ConfigVolumeName || mount.GetMountPath() != "/run/vela/config" || env.GetName() != "VELA_CONFIG_DIR" ||
-		env.GetValue() != mount.GetMountPath() || mount.GetName() != created.Volumes[1].GetName() ||
-		created.Volumes[1].GetImage().GetReference() != testConfigBundleImage || len(base.Volumes) != 1 {
-		t.Fatalf("invalid config volume, mount or env: %v, %v", mount, env)
+}
+
+func TestStockConfigTemplatesOnlyReplacePlaceholderReference(t *testing.T) {
+	for _, file := range []string{nodeTemplate, "../../../sdk/python/deploy/substrate/actor-template.json"} {
+		t.Run(file, func(t *testing.T) {
+			base := readConfigTemplate(t, file)
+			base.Metadata.Uid, base.Metadata.Version = "uid", 1
+			const placeholder = "<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>"
+			runtime := base.GetContainers()[0]
+			usesConfigDir := slices.ContainsFunc(runtime.GetEnv(), func(env *pb.EnvVar) bool {
+				return env.GetName() == "VELA_CONFIG_DIR" && env.GetValue() == "/run/vela/config"
+			})
+			if len(base.GetVolumes()) != 2 || len(runtime.GetVolumeMounts()) != 2 ||
+				!usesConfigDir ||
+				runtime.GetVolumeMounts()[1].GetName() != ateapi.ConfigVolumeName ||
+				runtime.GetVolumeMounts()[1].GetMountPath() != "/run/vela/config" ||
+				base.GetVolumes()[1].GetName() != ateapi.ConfigVolumeName ||
+				base.GetVolumes()[1].GetImage().GetReference() != placeholder {
+				t.Fatal("expected one stock config image volume and mount")
+			}
+			derived, err := deriveConfigTemplate(base, runtime.GetName(), testConfigBundleImage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if base.GetVolumes()[1].GetImage().GetReference() != placeholder {
+				t.Fatal("derivation mutated the base template")
+			}
+			expected := proto.CloneOf(base)
+			expected.Volumes[1].Image.Reference = testConfigBundleImage
+			if !ateapi.SameTemplateSpec(expected, derived) {
+				t.Fatal("derivation changed more than the config image reference")
+			}
+		})
+	}
+}
+
+func TestIneligibleConfigTemplates(t *testing.T) {
+	for name, change := range map[string]func(*pb.ActorTemplate){
+		"legacy volume absent": func(base *pb.ActorTemplate) { base.Volumes = base.Volumes[:1] },
+		"mount absent": func(base *pb.ActorTemplate) {
+			base.Containers[0].VolumeMounts = base.Containers[0].VolumeMounts[:1]
+		},
+		"mount path mismatch": func(base *pb.ActorTemplate) {
+			base.Containers[0].VolumeMounts[1].MountPath = "/wrong"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := readConfigTemplate(t, nodeTemplate)
+			change(base)
+			if _, err := deriveConfigTemplate(base, "runtime", testConfigBundleImage); !errors.Is(err, ErrConfigTemplateIneligible) {
+				t.Fatalf("derive incompatible template: %v", err)
+			}
+		})
 	}
 }

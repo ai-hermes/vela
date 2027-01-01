@@ -34,7 +34,9 @@ func TestConfigTemplateSelection(t *testing.T) {
 	}
 
 	meta := &pb.ResourceMetadata{Atespace: "ants", Name: "base", Uid: "base-uid", Version: 1}
-	client := &templateFake{enabled: true, base: &pb.ActorTemplate{Metadata: meta, Containers: []*pb.Container{{Name: "runtime"}}}}
+	base := readConfigTemplate(t, nodeTemplate)
+	base.Metadata = meta
+	client := &templateFake{enabled: true, base: base}
 	name, stamp, err := ResolveConfigTemplate(context.Background(), client, "ants", "base", "runtime", testConfigBundleImage, true)
 	if err != nil || !proto.Equal(stamp, meta) || name == meta.Name || name != client.created.GetMetadata().GetName() {
 		t.Fatalf("opt-in resolution: name %q, stamp %v, error %v", name, stamp, err)

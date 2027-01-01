@@ -11,13 +11,17 @@
         { "name": "VELA_TENANT_ID", "value": "<TENANT_ID>" },
         { "name": "VELA_AGENT_ID", "value": "<AGENT_ID>" },
         { "name": "VELA_ACTOR_METADATA_DIR", "value": "/run/ate" },
+        { "name": "VELA_CONFIG_DIR", "value": "/run/vela/config" },
         { "name": "VELA_HARNESS_PREFIX", "value": "substrate-langgraph" },
         { "name": "VELA_LLM_BASE_URL", "value": "<MODEL_BASE_URL>" },
         { "name": "VELA_LLM_MODEL", "value": "<MODEL_ID>" },
         { "name": "VELA_LLM_API_KEY", "value": "<MODEL_API_KEY>" },
         { "name": "SSL_CERT_FILE", "value": "/run/ate/egress-trust-bundle/trust-bundle.pem" }
       ],
-      "volumeMounts": [{ "mountPath": "/run/ate", "name": "system-info" }],
+      "volumeMounts": [
+        { "mountPath": "/run/ate", "name": "system-info" },
+        { "mountPath": "/run/vela/config", "name": "vela-config" }
+      ],
       "wakeupProbe": {
         "httpGet": { "path": "/readyz", "port": 8787 },
         "timeoutSeconds": 60
@@ -51,6 +55,10 @@
           }
         ]
       }
+    },
+    {
+      "name": "vela-config",
+      "image": { "reference": "<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>" }
     }
   ]
 }
