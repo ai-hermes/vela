@@ -68,6 +68,7 @@ var FileNames = []string{
 	"053_tool_audit_collection.sql",
 	"054_policy_hook_tool_filter.sql",
 	"055_request_tool_call_pins.sql",
+	"056_tool_call_evaluations.sql",
 }
 
-const Version = 55
+const Version = 56

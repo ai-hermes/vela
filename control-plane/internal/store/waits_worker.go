@@ -258,6 +258,11 @@ func (s *Store) expireOneDueWait(ctx context.Context, row db.DueOpenWaitRow, pay
 	if err != nil {
 		return domain.ExpiredWait{}, false, fmt.Errorf("expire wait %s: %w", row.ID, err)
 	}
+	if row.Kind == "approval" {
+		if err := saveToolCallReceipt(ctx, tx, row.ID, "deny", "policy_timeout", "timeout"); err != nil {
+			return domain.ExpiredWait{}, false, fmt.Errorf("save tool.call timeout decision: %w", err)
+		}
+	}
 	if row.RequestUUID.Valid {
 		if _, err := q.TouchRequestUpdatedAt(ctx, row.RequestUUID.UUID); err != nil {
 			return domain.ExpiredWait{}, false, fmt.Errorf("touch request for expired wait %s: %w", row.ID, err)

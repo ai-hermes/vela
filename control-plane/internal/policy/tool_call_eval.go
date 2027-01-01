@@ -19,6 +19,8 @@ const maxToolCallReasonBytes = 512
 
 var ErrToolCallDecisionConflict = errors.New("conflicting tool.call decision")
 
+var errToolCallRequireApproval = &EvalError{Kind: "invalid_response"}
+
 type ToolCallDecisionKey struct {
 	RequestID  uuid.UUID
 	WaitID     uuid.UUID // Durable ID of the unique request/binding/submission/pending wait.
@@ -47,8 +49,9 @@ type ToolCallEvaluation struct {
 type ToolCallEvaluationStore interface {
 	// TransactToolCall supplies the current tenant-scoped hook, its decrypted
 	// secret, and the first durable decision, each absent if unavailable. A
-	// nil result is read-only. Check generation, wait state, and deadline
-	// atomically with the first decision write.
+	// nil result is read-only. A pending result records that callbacks may
+	// resolve the wait. Check generation, wait state, and deadline atomically
+	// with the first final decision write.
 	TransactToolCall(ctx context.Context, tenantID string, key ToolCallDecisionKey,
 		update func(hook *ToolCallHook, secret []byte, saved *ToolCallDecision) (*ToolCallDecision, error)) error
 }
@@ -168,9 +171,6 @@ func ResolveToolCallCallback(ctx context.Context, store ToolCallEvaluationStore,
 func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCallEvaluation,
 	raw []byte, callback *toolCallCallback,
 ) (*ToolCallDecision, error) {
-	if len(raw) > maxHookResponseBytes {
-		return nil, &EvalError{Kind: "invalid_response"}
-	}
 	var result *ToolCallDecision
 	err := store.TransactToolCall(ctx, e.TenantID, e.Key, func(hook *ToolCallHook, secret []byte, saved *ToolCallDecision) (*ToolCallDecision, error) {
 		if err := e.validateHook(hook); err != nil {
@@ -182,17 +182,22 @@ func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCa
 		}
 		incoming, err := parseToolCallDecision(raw, callback == nil)
 		if err != nil {
-			return nil, err
+			if callback != nil && err != errToolCallRequireApproval {
+				return nil, err
+			}
+			incoming = &ToolCallDecision{Decision: "deny", Reason: "policy_invalid_response"}
 		}
 		if saved != nil {
-			if incoming != nil && *incoming != *saved {
+			if incoming != nil && incoming.Decision != "pending" && *incoming != *saved {
 				return nil, ErrToolCallDecisionConflict
 			}
 			copy := *saved
 			result = &copy
 			return nil, nil
 		}
-		result = incoming
+		if incoming.Decision != "pending" {
+			result = incoming
+		}
 		return incoming, nil
 	})
 	if err != nil {
@@ -203,8 +208,11 @@ func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCa
 
 func parseToolCallDecision(raw []byte, allowPending bool) (*ToolCallDecision, error) {
 	invalid := &EvalError{Kind: "invalid_response"}
+	if len(raw) > maxHookResponseBytes || !utf8.Valid(raw) {
+		return nil, invalid
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	if first, err := decoder.Token(); err != nil || first != json.Delim('{') || !utf8.Valid(raw) {
+	if first, err := decoder.Token(); err != nil || first != json.Delim('{') {
 		return nil, invalid
 	}
 	fields := make(map[string]string, 2)
@@ -228,7 +236,9 @@ func parseToolCallDecision(raw []byte, allowPending bool) (*ToolCallDecision, er
 	}
 	decision, reason := fields["decision"], fields["reason"]
 	switch decision {
-	case "allow", "deny", "require_approval":
+	case "require_approval":
+		return nil, errToolCallRequireApproval
+	case "allow", "deny":
 		// A webhook can echo credentials or other arbitrary text. Persist
 		// only fixed reason codes, falling back to a generic code.
 		switch reason {
@@ -239,10 +249,10 @@ func parseToolCallDecision(raw []byte, allowPending bool) (*ToolCallDecision, er
 		return &ToolCallDecision{Decision: decision, Reason: reason}, nil
 	case "pending":
 		if allowPending && reason == "" {
-			return nil, nil
+			return &ToolCallDecision{Decision: "pending"}, nil
 		}
 	}
-	return nil, &EvalError{Kind: "invalid_decision"}
+	return nil, invalid
 }
 
 func sendToolCall(ctx context.Context, client *http.Client, hook ToolCallHook, secret []byte, event toolCallEvent) ([]byte, error) {

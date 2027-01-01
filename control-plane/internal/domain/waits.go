@@ -48,6 +48,11 @@ type OpenedWait struct {
 	Name      string
 }
 
+type ToolCallCandidate struct {
+	RequestID uuid.UUID
+	PendingID string
+}
+
 // ObservationResult reports whether an observation was applied and which
 // waits it opened.
 type ObservationResult struct {
