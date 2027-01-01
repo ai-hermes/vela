@@ -22,6 +22,10 @@ test('tool recovery is read-only until enabled and submits only recovery decisio
     admin: null,
   } }));
   await page.route('**/api/v1/requests/recovery', (route) => route.fulfill({ json: { request } }));
+  await page.route('**/api/v1/agents', (route) => route.fulfill({ json: { agents: [] } }));
+  await page.route('**/api/v1/callback-deliveries?**', (route) =>
+    route.fulfill({ json: { items: [], nextCursor: null } }),
+  );
   await page.route('**/api/v1/requests/recovery/capabilities', (route) => route.fulfill({ json: {
     capabilities: { features: { approvals } },
   } }));
