@@ -70,6 +70,7 @@ export interface CapabilitiesFeatures {
   artifacts?: boolean;
   configRevision?: false | "echo" | "verify";
   submissionIdentity?: boolean;
+  toolAuditJournal?: boolean;
 }
 
 /** v2 §3.3: `cooperative` = accepted and best-effort; `abort` = model call is guaranteed interrupted. */

@@ -122,6 +122,7 @@ import {
   retainedResult, scanRecovery, sdkResult, toolPolicy, type RecoveryAction,
 } from "./recovery.js";
 import { createLocalTools, LOCAL_TOOL_NAMES } from "./tools.js";
+import type { ToolAuditSettlement } from "../../tool-audit-journal.js";
 import {
   createArtifactPublishTool,
   PUBLISH_ARTIFACT_TOOL_NAME,
@@ -663,6 +664,50 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   const activeSubmissions = new Map<number, string>();
   const submissionLocks = new Map<number, Promise<unknown>>();
   const toolExecutionLocks = new KeyedLock();
+  const auditReplays = new KeyedLock();
+  const toolAudit = options.toolAudit;
+  const auditNames = new Set<string>(LOCAL_TOOL_NAMES);
+
+  function auditSettlement(captured: CapturedToolCall): ToolAuditSettlement {
+    return {
+      name: captured.name, status: captured.auditStatus ?? captured.status,
+      isError: captured.isError, endedAt: captured.endedAt,
+    };
+  }
+
+  async function syncToolAudit(submissionId: number): Promise<void> {
+    if (!toolAudit) return;
+    await auditReplays.run(String(submissionId), async () => {
+      const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+      if (conversationId === undefined) return;
+      const store = conversationStore(conversationId);
+      const record = await store.findBySubmissionId(submissionId);
+      if (!record) return;
+      const terminal = isTerminalStatus(record.status) || (record.status === "interrupted" && !durablePendingActive());
+      const settlements = new Map((await store.readToolAuditSettlements(submissionId)).map((item) => [item.identity, item]));
+      let history: ToolCallRecord[] | undefined;
+      for (const execution of await store.readToolExecutions(submissionId)) {
+        if (!auditNames.has(execution.name) || settlements.has(execution.callIdentity)) continue;
+        if (execution.status === "done" || execution.status === "error") {
+          settlements.set(execution.callIdentity, { ...auditSettlement(execution.result), identity: execution.callIdentity });
+          continue;
+        }
+        if (terminal) {
+          history ??= await store.readToolRecords(submissionId);
+          const prior = retainedResult(history, execution.agentName, execution.callId, execution.name,
+            execution.arguments, execution.startedAt);
+          settlements.set(execution.callIdentity, {
+            identity: execution.callIdentity, name: execution.name,
+            status: prior?.status ?? "interrupted", isError: prior?.isError ?? true, endedAt: prior?.endedAt ?? null,
+          });
+        }
+      }
+      for (const item of [...settlements.values()].sort((a, b) => (a.endedAt ?? Infinity) - (b.endedAt ?? Infinity))) {
+        await toolAudit.replay(submissionId, item.identity, item, true);
+      }
+      if (terminal) await toolAudit.finalize(submissionId);
+    });
+  }
 
   const durablePendingActive = (): boolean => config?.durablePending === true;
 
@@ -1070,15 +1115,17 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       },
       async settle(captured, callIdentity = captured.callId) {
         const { status } = captured;
+        let durable = false;
         if (status === "done" || status === "error") {
           try {
             await store.settleToolExecution(submissionId, callIdentity, { ...captured, status });
+            durable = true;
           } catch (error) {
             // Keep the existing retained result path available after the body has run.
             reportPersistence("settleToolExecution", error);
           }
         }
-        await sink.settle(captured);
+        await settleToolCall(run, captured, agentName, callIdentity, durable);
       },
     };
     const local = createLocalTools({
@@ -1114,6 +1161,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
               name: base.name,
               arguments: args,
               status: "error",
+              auditStatus: "blocked",
               isError: true,
               error: message,
               output: [{ type: "text", text }],
@@ -1556,9 +1604,29 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     run: LiveRun,
     captured: CapturedToolCall,
     agentName?: string,
+    callIdentity?: string,
+    durableExecution = false,
   ): Promise<void> {
     run.livePending.delete(captured.callId);
     const resolvedName = agentName ?? run.toolAgents.get(captured.callId) ?? run.currentAgent;
+    if (toolAudit && auditNames.has(captured.name)) {
+      const { submissionId } = run.submission;
+      try {
+        if (!durableExecution && (captured.status === "done" || captured.status === "error" || captured.status === "blocked")) {
+          const store = conversationStore(run.submission.conversationId);
+          const prior = !callIdentity && (await store.readToolExecutions(submissionId)).find((execution) =>
+            execution.callId === captured.callId && execution.name === captured.name && execution.startedAt === captured.startedAt);
+          if (!prior) {
+            await store.saveToolAuditSettlement(submissionId, {
+              ...auditSettlement(captured), identity: callIdentity ?? JSON.stringify([resolvedName, captured.name, captured.callId]),
+            });
+          }
+        }
+        await syncToolAudit(submissionId);
+      } catch {
+        console.warn(JSON.stringify({ event: "tool-audit-replay-pending", submissionId }));
+      }
+    }
     const identity = captured.agent ?? identityForAgent(run, resolvedName);
     // Decision M: non-nested model tools keep v1 parentCallId semantics (null); the producing
     // agent is expressed only by `agent`, while handoff records chain to the previous handoff.
@@ -1671,6 +1739,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       name,
       arguments: args,
       status: "error",
+      ...(policy ? { auditStatus: "blocked" as const } : {}),
       isError: true,
       error: message,
       ...(policy ? { diagnostics: [{ severity: "error", code, message }] } : {}),
@@ -2642,6 +2711,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   }
 
   return {
+    syncToolAudit,
     capabilities(): Capabilities {
       return {
         protocolVersion: PROTOCOL_VERSION,
@@ -2670,6 +2740,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           configRevision: "echo",
           submissionIdentity: true,
           artifacts: true,
+          ...(toolAudit ? { toolAuditJournal: true } : {}),
           ...(pendingEnabled
             ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true }
             : {}),

@@ -61,10 +61,12 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   readonly harnessId: string;
   readonly input?: (submissionId: number, request: InputRequest) => Promise<{ inputId: string }>;
   private readonly runtime: AgentRuntime;
+  private readonly toolAuditEnabled: boolean;
 
   constructor(options: AdapterFactoryOptions) {
     const env = options.env ?? process.env;
     this.harnessId = options.harnessId;
+    this.toolAuditEnabled = options.toolAudit !== undefined;
     const durablePending = parseDurablePending(env.VELA_DURABLE_PENDING);
     const mcpServers = parseMcpServersConfig(env);
     const retentionDays = artifactRetentionDays(env);
@@ -92,6 +94,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       artifactRetentionDays: retentionDays,
       configVerificationDir: configMode === "verify" ? configDir : undefined,
       runBudgetPricing: env.VELA_RUN_BUDGET_PRICING === "1" ? { configDir } : undefined,
+      toolAudit: options.toolAudit,
     });
     if (durablePending) {
       this.input = async (submissionId, request) => {
@@ -102,10 +105,17 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   }
 
   capabilities(): ProtocolCapabilities {
-    return buildCapabilities(PROTOCOL_HARNESS, {
+    const capabilities = buildCapabilities(PROTOCOL_HARNESS, {
       durablePending: this.input !== undefined,
       artifacts: true,
     });
+    if (this.toolAuditEnabled) capabilities.features.toolAuditJournal = true;
+    return capabilities;
+  }
+
+  async syncToolAudit(submissionId: number): Promise<void> {
+    try { await this.runtime.syncToolAudit(submissionId); }
+    catch (error) { translate(error); }
   }
 
   async open(): Promise<AdapterHealth> {

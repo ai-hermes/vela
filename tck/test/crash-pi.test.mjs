@@ -68,7 +68,7 @@ for (const { cut, atKill, afterRestart, decision } of cases) {
     runtime = await startRuntime("pi-durable", {
       schema,
       databaseUrl,
-      env: crashEnvironment(probe),
+      env: { ...crashEnvironment(probe), VELA_TOOL_AUDIT_ENABLED: "1" },
       script: probe.model((call) => {
         if (!toolMessagesText(call)) return { toolCalls: [toolCall] };
         return { text: answer };
@@ -115,12 +115,20 @@ for (const { cut, atKill, afterRestart, decision } of cases) {
     assert.notEqual(runtime.child, killedChild);
     assert.ok(runtime.health.epoch > epoch);
     const { client } = runtime;
+    const journalPath = `/submissions/${submissionId}/tool-audit`;
+    const auditPage = async () => {
+      const response = await client.raw("GET", journalPath);
+      assert.equal(response.status, 200, response.text);
+      return response.body;
+    };
     if (decision) {
       const { pendingInputs } = await client.waitForPending(submissionId);
       assert.deepEqual(pendingInputs.map(({ id, kind, callId }) => ({ id, kind, callId })), [
         { id: `tr_${callId}`, kind: "tool_recovery", callId },
       ]);
       assertCounts(probe, atKill, "waiting for recovery decision before any replay");
+      const parked = await auditPage();
+      assert.deepEqual([parked.events, parked.highWatermark, parked.finalSeq], [[], "0", null]);
       const response = await client.raw("POST", `/submissions/${submissionId}/input`, {
         body: {
           idempotencyKey: unique(decision), target: pendingInputs[0].id, kind: decision,
@@ -135,6 +143,10 @@ for (const { cut, atKill, afterRestart, decision } of cases) {
     assert.equal(done.submissionId, submissionId);
     assert.equal(done.status, "done", JSON.stringify(done));
     assertAnswerContains(done, answer);
+    const settled = await auditPage();
+    assert.equal(settled.finalSeq, "1");
+    assert.deepEqual(settled.events.map(({ seq, name, result }) => [seq, name, result]),
+      [["1", "write", decision === "reject" ? "failure" : "success"]]);
     const result = runtime.mock.calls.at(-1).body.messages.filter((message) => message.role === "tool");
     assert.deepEqual(result.map((message) => message.tool_call_id), [callId]);
     assert.match(toolMessagesText({ body: { messages: result } }),

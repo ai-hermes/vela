@@ -22,6 +22,7 @@ const outcomes = {
   interrupted: "failure", unavailable: "failure",
 } as const;
 type FinalStatus = keyof typeof outcomes;
+export type ToolAuditSettlement = Pick<ToolCallRecord, "name" | "status" | "isError" | "endedAt">;
 type Event = {
   seq: string;
   callId: string;
@@ -196,7 +197,7 @@ export class ToolAuditJournal {
   }
 
   /** Replay a durable settlement with the same identity. A rejection leaves it eligible for retry. */
-  async settle(id: number, identity: string, tool: Pick<ToolCallRecord, "name" | "status" | "isError" | "endedAt">,
+  async settle(id: number, identity: string, tool: ToolAuditSettlement,
     irrevocable = false): Promise<void> {
     const { name, status, isError } = tool;
     const endedAt = Number.isSafeInteger(tool.endedAt) ? tool.endedAt : null;
@@ -235,6 +236,15 @@ export class ToolAuditJournal {
         await this.flushFailures(id);
       }
     });
+  }
+
+  async replay(id: number, identity: string, tool: ToolAuditSettlement, irrevocable: boolean): Promise<void> {
+    try {
+      await this.settle(id, identity, tool, irrevocable);
+    } catch {
+      // The adapter retains the durable settlement if storage is still unavailable.
+      await this.settle(id, identity, tool, irrevocable);
+    }
   }
 
   private async flushFailures(id: number) {

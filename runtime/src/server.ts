@@ -75,25 +75,21 @@ function harnessIdForActor(identity: ActorIdentity): string {
   return `${harnessPrefix}:${identity.atespace}/${identity.name}`;
 }
 
-function newAdapter(harnessId: string): Promise<HarnessAdapter> {
-  return createAdapterFromEnv({ harnessId, env: process.env, workspaceRoot: workspaceRoot() });
-}
-
 /**
  * Build the adapter once at startup. In Substrate actor mode the harness id derives from the
  * Actor metadata (mounted before the process starts); the adapter is constructed but not opened,
  * so `/capabilities` and `/readyz` stay side-effect free. A `ate-golden` Actor is served by
  * `/readyz` without ever opening a harness.
  */
-const runtime: HarnessAdapter = await (async () => {
-  if (staticHarnessId) return newAdapter(staticHarnessId);
-  return newAdapter(harnessIdForActor(actorIdentity()));
-})();
-
+const harnessId = staticHarnessId || harnessIdForActor(actorIdentity());
 const auditDriver = resolveHarnessAdapterKind() === "pi-durable" ? await createNodePgDriver(databaseConfig()) : undefined;
 const toolAudit = new ToolAuditJournal(auditDriver
-  ? postgresToolAuditStore(auditDriver, createPgSchema({ schema: schemaName() }), runtime.harnessId)
-  : fileToolAuditStore(resolveStateRoot(undefined, process.env), runtime.harnessId));
+  ? postgresToolAuditStore(auditDriver, createPgSchema({ schema: schemaName() }), harnessId)
+  : fileToolAuditStore(resolveStateRoot(undefined, process.env), harnessId), actorMode ? undefined : process.env);
+const runtime: HarnessAdapter = await createAdapterFromEnv({
+  harnessId, env: process.env, workspaceRoot: workspaceRoot(),
+  ...(process.env.VELA_TOOL_AUDIT_ENABLED === "1" ? { toolAudit } : {}),
+});
 
 warnMissingToolRuntimeIdentity();
 
@@ -403,6 +399,7 @@ const server = createServer(async (req, res) => {
           if (after === undefined || !Number.isInteger(limit) || limit < MIN_TOOL_PAGE_LIMIT || limit > MAX_TOOL_PAGE_LIMIT) {
             throw new HttpError(400, "Invalid tool audit query");
           }
+          await readyAdapter().syncToolAudit?.(id);
           result = await toolAudit.page(id, after, limit);
         } else {
           const input: unknown = await body(req);

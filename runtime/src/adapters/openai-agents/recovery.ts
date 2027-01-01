@@ -62,7 +62,11 @@ function capturedResult(record: Started, output: string, error: string | null, e
 }
 
 export function recoveryErrorResult(record: Started, error: RecoveryError, at: number) {
-  return { ...capturedResult(record, recoveryOutput(error), error.message, at), status: "error" as const };
+  return {
+    ...capturedResult(record, recoveryOutput(error), error.message, at),
+    ...(error.code === "interrupted" ? { auditStatus: "interrupted" as const } : {}),
+    status: "error" as const,
+  };
 }
 
 export function sdkResult(state: RunState<unknown, Agent>, agent: string, callId: string, fingerprint: string) {

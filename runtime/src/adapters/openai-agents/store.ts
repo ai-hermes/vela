@@ -37,6 +37,7 @@ import type { RunCheckpoint } from "./pending.js";
 import type {
   SessionStore as SessionStorePort,
   StoredArtifact,
+  StoredToolAuditSettlement,
   ToolExecutionRecord,
   ToolExecutionStart,
   WorkspaceStore as WorkspaceStorePort,
@@ -377,6 +378,24 @@ export class FileSessionStore implements SessionStorePort {
 
   async readToolExecutions(submissionId: number): Promise<ToolExecutionRecord[]> {
     return (await readJsonFile<ToolExecutionRecord[]>(this.toolExecutionsFile(submissionId))) ?? [];
+  }
+
+  private toolAuditSettlementsFile(submissionId: number): string {
+    return join(this.runsDir, `${submissionId}.tool-audit-settlements.json`);
+  }
+
+  async readToolAuditSettlements(submissionId: number): Promise<StoredToolAuditSettlement[]> {
+    return (await readJsonFile<StoredToolAuditSettlement[]>(this.toolAuditSettlementsFile(submissionId))) ?? [];
+  }
+
+  async saveToolAuditSettlement(submissionId: number, settlement: StoredToolAuditSettlement): Promise<void> {
+    const path = this.toolAuditSettlementsFile(submissionId);
+    await this.lock.run(path, async () => {
+      const records = await this.readToolAuditSettlements(submissionId);
+      if (!records.some(({ identity }) => identity === settlement.identity)) {
+        await writeJsonFile(path, [...records, settlement]);
+      }
+    });
   }
 
   async startToolExecution(

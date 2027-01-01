@@ -104,6 +104,8 @@ export interface HarnessAdapter {
   readonly harnessId: string;
   /** Static, harness-level capabilities. Must not open the harness. */
   capabilities(): ProtocolCapabilities;
+  /** Replay durable tool settlements before serving an audit page. */
+  syncToolAudit?(submissionId: number): Promise<void>;
   /** Acquire the harness and return its initial health. */
   open(): Promise<AdapterHealth>;
   /** Release the harness. Never throws for already-closed state. */
@@ -273,6 +275,7 @@ export interface AdapterFactoryOptions {
   workspaceRoot?: string;
   /** Optional database connection the envelope owns; `undefined` means derive from env. */
   connection?: PoolConfig;
+  toolAudit?: import("../tool-audit-journal.js").ToolAuditJournal;
 }
 
 /** Test/injection seam for the dynamic import used by the `openai-agents` adapter. */
@@ -358,6 +361,7 @@ export async function createAdapterFromEnv(
     env,
     workspaceRoot: options.workspaceRoot ?? workspaceRoot(),
     ...(options.connection === undefined ? {} : { connection: options.connection }),
+    ...(options.toolAudit === undefined ? {} : { toolAudit: options.toolAudit }),
   };
 
   if (kind === "pi-durable") {
