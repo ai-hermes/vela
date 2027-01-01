@@ -190,10 +190,27 @@ func exitConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lea
 	}
 	current, err := client.GetActor(cleanup, b.Atespace, b.ActorName)
 	sameActor := err == nil && current.UID == b.ActorUID
-	if retry && (err == nil && !sameActor || errors.Is(err, ateapi.ErrNotFound)) {
+	actorGone := errors.Is(err, ateapi.ErrNotFound) || (err == nil && current.UID != "" && !sameActor)
+	if retry && actorGone {
 		reason, retry = "Actor UID changed or Actor disappeared", false
 	}
 	failure := errors.Join(fmt.Errorf("config switch: %s", reason), cause)
+	state := "active"
+	if !actorGone {
+		if err != nil {
+			return errors.Join(failure, fmt.Errorf("confirm Actor state before releasing fence: %w", err))
+		}
+		if !sameActor || (current.State != "ACTOR_STATE_RUNNING" && current.State != "ACTOR_STATE_SUSPENDED") {
+			return errors.Join(failure, fmt.Errorf("cannot confirm a stable pinned Actor before releasing fence (state %q)", current.State))
+		}
+		// Once the new template is confirmed, a live Actor needs resume/probe before release.
+		if phase == "updated" {
+			return failure
+		}
+		if current.State == "ACTOR_STATE_SUSPENDED" {
+			state = "suspended"
+		}
+	}
 	previous := ""
 	if a.BaseTemplate != nil {
 		previous = *a.BaseTemplate
@@ -204,17 +221,12 @@ func exitConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lea
 	}
 	oldMounted := sameActor && previous != "" && current.TemplateAtespace == b.Atespace && current.TemplateName == previous
 	targetMounted := sameActor && a.DerivedTemplate != nil && current.TemplateAtespace == b.Atespace && current.TemplateName == *a.DerivedTemplate
-	actorGone := errors.Is(err, ateapi.ErrNotFound) || err == nil && !sameActor
 	if phase == "updating" && !oldMounted && !targetMounted && !actorGone {
-		return errors.Join(failure, err)
-	}
-	state := "active"
-	if sameActor && current.State == "ACTOR_STATE_SUSPENDED" {
-		state = "suspended"
+		return failure
 	}
 	snapshotPending := state == "suspended" && (phase == "prepared" || phase == "suspended")
-	if retry && (!sameActor || (current.State != "ACTOR_STATE_RUNNING" && !snapshotPending) || phase == "updating" || phase == "updated") {
-		return errors.Join(failure, err)
+	if retry && ((state != "active" && !snapshotPending) || phase == "updating") {
+		return failure
 	}
 	if !oldMounted {
 		previous = ""

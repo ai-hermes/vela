@@ -29,15 +29,22 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 	}{
 		{"busy", "active", "", store.AssignmentRetryWait, actor.ErrActorBusy},
 		{"template unavailable", "active", "", store.AssignmentRetryWait, ateapi.ErrUnavailable},
+		{"template unauthenticated", "active", "", store.AssignmentRetryWait, ateapi.ErrUnauthenticated},
 		{"template missing", "suspended", "", store.AssignmentStale, ateapi.ErrNotFound},
+		{"transitioning Actor", "config_switching", "claimed", store.AssignmentApplying, ateapi.ErrNotFound},
+		{"cleanup unauthenticated", "config_switching", "claimed", store.AssignmentApplying, ateapi.ErrUnauthenticated},
 		{"UID drift", "active", "", store.AssignmentStale, nil},
 		{"swap disabled", "active", "", store.AssignmentStale, ateapi.ErrImageVolumeSwapDisabled},
 		{"rejected update", "suspended", "", store.AssignmentStale, ateapi.ErrConfigUpdateRejected},
 		{"lost update response", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
 		{"resume timeout", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnavailable},
 		{"probe timeout", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnavailable},
-		{"gate lost", "active", "", store.AssignmentStale, nil},
-		{"harness drift", "active", "", store.AssignmentStale, nil},
+		{"gate lost", "config_switching", "updated", store.AssignmentApplying, nil},
+		{"harness drift", "config_switching", "updated", store.AssignmentApplying, nil},
+		{"updated Actor lookup unauthenticated", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnauthenticated},
+		{"updated cleanup unauthenticated", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnauthenticated},
+		{"updated Actor gone", "active", "", store.AssignmentStale, ateapi.ErrNotFound},
+		{"updated Actor replaced", "active", "", store.AssignmentStale, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newPhase2Env(t, 0)
@@ -98,11 +105,15 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 			switch tc.name {
 			case "busy":
 				env.actorStub.setPrepareStatus(http.StatusConflict)
-			case "template unavailable", "template missing":
+			case "template unavailable", "template unauthenticated", "template missing":
 				fake.templateError = tc.cause
 				if tc.state == "suspended" {
 					fake.actor.State = "ACTOR_STATE_SUSPENDED"
 				}
+			case "transitioning Actor":
+				fake.templateError, fake.actor.State = ateapi.ErrNotFound, "ACTOR_STATE_RESUMING"
+			case "cleanup unauthenticated":
+				fake.templateError, fake.actorError = ateapi.ErrNotFound, tc.cause
 			case "UID drift":
 				fake.actor.UID = "replacement"
 			case "swap disabled":
@@ -121,6 +132,17 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 					probe.binding.ConfigGate = domain.BindingConfigGate{}
 				case "harness drift":
 					probe.binding.HarnessID = "replacement"
+				case "updated Actor lookup unauthenticated", "updated cleanup unauthenticated", "updated Actor gone", "updated Actor replaced":
+					must(env.db.SetConfigSwitchVolumePhase(ctx, lease, "updating"))
+					must(env.db.SetConfigSwitchVolumePhase(ctx, lease, "updated"))
+					fake.actor.State, fake.actor.TemplateName = "ACTOR_STATE_SUSPENDED", template
+					fake.actorError = tc.cause
+					if tc.name == "updated cleanup unauthenticated" {
+						fake.templateError = ateapi.ErrNotFound
+					}
+					if tc.name == "updated Actor replaced" {
+						fake.actor.UID = "replacement"
+					}
 				}
 			}
 			err = p.ApplyConfigSwitch(ctx, env.db, b, lease)
@@ -131,7 +153,7 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 			a, err = env.db.EnsureActorConfigAssignment(ctx, key)
 			must(err)
 			wantMounted := []string{oldRevision}
-			if tc.name == "UID drift" || tc.name == "gate lost" || tc.name == "harness drift" {
+			if tc.name == "UID drift" || tc.name == "updated Actor gone" || tc.name == "updated Actor replaced" {
 				wantMounted = nil
 			}
 			if got.State != tc.state || a.Status != tc.status || (got.LeaseOwner != nil) != (tc.phase != "") ||
@@ -174,17 +196,17 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 
 type configExitATE struct {
 	provision.AteAPI
-	actor                                   ateapi.Actor
-	template                                *pb.ActorTemplate
-	templateError, updateError, resumeError error
-	updates                                 int
-	disabled                                bool
+	actor                                               ateapi.Actor
+	template                                            *pb.ActorTemplate
+	actorError, templateError, updateError, resumeError error
+	updates                                             int
+	disabled                                            bool
 }
 
 func (f *configExitATE) ImageVolumeSwapEnabled() bool { return !f.disabled }
 
 func (f *configExitATE) GetActor(context.Context, string, string) (ateapi.Actor, error) {
-	return f.actor, nil
+	return f.actor, f.actorError
 }
 
 func (f *configExitATE) GetActorTemplate(_ context.Context, space, name string) (*pb.ActorTemplate, error) {

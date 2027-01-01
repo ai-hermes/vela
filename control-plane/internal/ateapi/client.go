@@ -21,6 +21,7 @@ var (
 	ErrPermissionDenied = errors.New("ateapi: permission denied")
 	ErrCapacity         = errors.New("ateapi: capacity exhausted")
 	ErrUnavailable      = errors.New("ateapi: unavailable")
+	ErrUnauthenticated  = fmt.Errorf("%w: unauthenticated", ErrUnavailable)
 	ErrNotFound         = errors.New("ateapi: not found")
 	ErrInvalidArgument  = errors.New("ateapi: invalid argument")
 	ErrUnknown          = errors.New("ateapi: request failed")
@@ -120,8 +121,10 @@ func mapError(err error) error {
 	switch st.Code() {
 	case codes.AlreadyExists:
 		sentinel = ErrAlreadyExists
-	case codes.PermissionDenied, codes.Unauthenticated:
+	case codes.PermissionDenied:
 		sentinel = ErrPermissionDenied
+	case codes.Unauthenticated:
+		sentinel = ErrUnauthenticated
 	case codes.ResourceExhausted:
 		sentinel = ErrCapacity
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Aborted:

@@ -146,7 +146,7 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 	updated, err := c.rpc.UpdateActor(ctx, &pb.UpdateActorRequest{Actor: request})
 	if err != nil {
 		switch status.Code(err) {
-		case codes.InvalidArgument, codes.NotFound, codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition, codes.Unimplemented:
+		case codes.InvalidArgument, codes.NotFound, codes.PermissionDenied, codes.FailedPrecondition, codes.Unimplemented:
 			return Actor{}, errors.Join(ErrConfigUpdateRejected, mapActorGuardError(err))
 		}
 		return Actor{}, mapActorGuardError(err)

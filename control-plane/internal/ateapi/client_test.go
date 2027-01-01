@@ -24,7 +24,7 @@ func TestMapErrorClassification(t *testing.T) {
 	}{
 		{codes.AlreadyExists, ErrAlreadyExists},
 		{codes.PermissionDenied, ErrPermissionDenied},
-		{codes.Unauthenticated, ErrPermissionDenied},
+		{codes.Unauthenticated, ErrUnauthenticated},
 		{codes.ResourceExhausted, ErrCapacity},
 		{codes.Unavailable, ErrUnavailable},
 		{codes.DeadlineExceeded, ErrUnavailable},
