@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
@@ -297,7 +298,16 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	if len(aliases) > 0 {
 		revision.Aliases = aliases
 	}
+	if s.businessAudit {
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, "config_revision.activate", audit.ResultSuccess, approver,
+			map[string]any{"agentId": agentID, "revisionId": revisionID}); err != nil {
+			return domain.ConfigRevision{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
+		if s.businessAudit {
+			s.reportBusinessAuditFailure("config_revision.activate")
+		}
 		return domain.ConfigRevision{}, err
 	}
 	return revision, nil

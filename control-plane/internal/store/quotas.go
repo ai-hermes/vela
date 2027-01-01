@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/jackc/pgx/v5"
@@ -64,6 +65,13 @@ func (s *Store) UpdateTenantQuota(ctx context.Context, tenantID string, patch do
 		return domain.TenantQuota{}, err
 	}
 	q := s.queries.WithTx(tx)
+	var previous db.TenantQuotaOverrideRow
+	if s.businessAudit {
+		previous, err = q.GetTenantQuotaOverrides(ctx, tenantID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return domain.TenantQuota{}, fmt.Errorf("read prior tenant quota: %w", err)
+		}
+	}
 	row, err := q.UpsertTenantQuota(ctx, db.UpsertTenantQuotaParams{
 		TenantID:           tenantID,
 		MaxConcurrentSet:   patch.MaxConcurrent.Set,
@@ -90,7 +98,26 @@ func (s *Store) UpdateTenantQuota(ctx context.Context, tenantID string, patch do
 			DailyTokens: usage.DailyTokens, Day: usage.Day,
 		},
 	}
+	if s.businessAudit {
+		changed := make([]string, 0, 3)
+		if previous.MaxConcurrent != row.MaxConcurrent {
+			changed = append(changed, "maxConcurrent")
+		}
+		if previous.RPM != row.RPM {
+			changed = append(changed, "rpm")
+		}
+		if previous.DailyTokens != row.DailyTokens {
+			changed = append(changed, "dailyTokens")
+		}
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, "tenant_quota.update", audit.ResultSuccess, updatedBy,
+			map[string]any{"changedFields": changed}); err != nil {
+			return domain.TenantQuota{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
+		if s.businessAudit {
+			s.reportBusinessAuditFailure("tenant_quota.update")
+		}
 		return domain.TenantQuota{}, fmt.Errorf("commit tenant quota update for %q: %w", tenantID, err)
 	}
 	return result, nil

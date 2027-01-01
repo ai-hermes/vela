@@ -111,6 +111,7 @@ func (a API) putAdminQuota(c *gin.Context) {
 	}
 	updated, err := quotaStore.UpdateTenantQuota(c.Request.Context(), tenantID, patch, updatedBy)
 	if err != nil {
+		a.recordAdminAuditFailure(c, tenantID, auditEventTenantQuotaUpdate, updatedBy, nil)
 		a.logAudit(c, auditEventTenantQuotaUpdate, audit.ResultFailure, tenantID, "error", audit.Error(err))
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tenant quota unavailable"})
 		return
