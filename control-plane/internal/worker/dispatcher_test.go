@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -368,6 +369,37 @@ func TestDispatcherDoesNotACKTransientLoadFailure(t *testing.T) {
 	}
 }
 
+func TestDispatcherFailsToolCallPinnedRequestBeforeSubmit(t *testing.T) {
+	request := domain.Request{
+		ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+		RequestID: "req", AggregateID: "conversation", Status: "queued",
+	}
+	store := &dispatchStoreStub{
+		request:     request,
+		toolCallPin: &domain.ToolCallRequestPin{HookID: uuid.New(), Generation: 1, Selectors: []string{"write"}},
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{}
+	dispatcher := testDispatcher(store, queue, runtime)
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+	})
+	if !store.failed || store.admitted || runtime.submitCalls != 0 ||
+		store.dispatchCalls != 0 || !slices.Equal(queue.acks, []string{"1-0"}) {
+		t.Fatalf("pinned dispatch: failed=%t admitted=%t submits=%d retries=%d acks=%v",
+			store.failed, store.admitted, runtime.submitCalls, store.dispatchCalls, queue.acks)
+	}
+}
+
+type capabilitiesActorStub struct {
+	actorStub
+	capabilities actor.Capabilities
+}
+
+func (a *capabilitiesActorStub) Capabilities(context.Context) (actor.Capabilities, error) {
+	return a.capabilities, nil
+}
+
 type deduplicatingActor struct {
 	submissions map[string]int64
 	inputs      []actor.SubmitRequest
@@ -413,6 +445,7 @@ type dispatchStoreStub struct {
 	dispatchCalls  int
 	deferCalls     int
 	nextAttemptAt  time.Time
+	toolCallPin    *domain.ToolCallRequestPin
 }
 
 func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error) {
@@ -421,6 +454,10 @@ func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) 
 
 func (*dispatchStoreStub) GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error) {
 	return nil, nil
+}
+
+func (s *dispatchStoreStub) GetRequestToolCallPin(context.Context, uuid.UUID) (*domain.ToolCallRequestPin, error) {
+	return s.toolCallPin, nil
 }
 
 func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {

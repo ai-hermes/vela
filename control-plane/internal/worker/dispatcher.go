@@ -31,6 +31,7 @@ type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 	GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error)
 	GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error)
+	GetRequestToolCallPin(context.Context, uuid.UUID) (*domain.ToolCallRequestPin, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, domain.Request, string, time.Time) (int, error)
@@ -158,6 +159,21 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		return
 	}
 	if request.DispatchNextAttemptAt != nil && d.now().Before(*request.DispatchNextAttemptAt) {
+		return
+	}
+	toolCallPin, err := d.Store.GetRequestToolCallPin(ctx, id)
+	if err != nil {
+		d.recordError(ctx, message, request, "other", fmt.Errorf("read tool.call pin: %w", err))
+		return
+	}
+	if toolCallPin != nil {
+		// The admission wire and wait delivery are required before a pinned
+		// request can reach Submit, regardless of the Actor's capabilities.
+		logger := d.Logger.With("request_id", request.ID)
+		if !d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+			metrics.IncDispatchFailure("admission")
+			d.failUnsupportedToolCallPolicy(ctx, message, request, logger)
+		}
 		return
 	}
 	metrics.IncDispatchAttempt()
@@ -464,6 +480,17 @@ func (d *Dispatcher) failUnsupportedBudget(ctx context.Context, message stream.M
 		return
 	}
 	d.ack(ctx, message.ID, logger, "ack unsupported budget request")
+}
+
+func (d *Dispatcher) failUnsupportedToolCallPolicy(ctx context.Context, message stream.Message, request domain.Request, logger *slog.Logger) {
+	if err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", OnlyQueued: true,
+		Result: json.RawMessage(`{"status":"actor_failed","reason":"tool_call_policy_unsupported"}`),
+	}); err != nil {
+		logger.Error("settle request with unsupported tool.call policy actor", "error", err)
+		return
+	}
+	d.ack(ctx, message.ID, logger, "ack unsupported tool.call policy request")
 }
 
 func (d *Dispatcher) skipEmergencyDispatch(ctx context.Context, request domain.Request, messageID string, logger *slog.Logger) bool {
