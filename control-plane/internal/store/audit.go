@@ -168,7 +168,7 @@ const visibleAuditEvents = ` FROM vela.audit_events
 		AND actor IN ('admin', 'tenant', 'system', 'runtime')
 		AND result IN ('success', 'failure', 'denied')
 		AND (event IN ('tenant.suspend', 'tenant.resume', 'aggregate.emergency_stop',
-			'tenant_quota.update', 'config_revision.activate', 'request.policy',
+			'tenant_quota.update', 'config_revision.activate', 'config_revision.restore', 'request.policy',
 			'policy.decision.resolve', 'tool.settled', 'tool.audit_gap')
 			OR (event = 'aggregate.reset' AND attrs @> '{"forced":true}'))`
 

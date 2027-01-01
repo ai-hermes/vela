@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
@@ -84,5 +86,21 @@ func (s *Store) RestoreConfigRevision(ctx context.Context, tenant string, agent 
 	if err != nil {
 		return zero, false, err
 	}
-	return revision, created, tx.Commit(ctx)
+	if created {
+		attrs, err := json.Marshal(map[string]string{
+			"agentId": agent.String(), "revisionId": id, "restoredFrom": source,
+		})
+		if err != nil {
+			return zero, false, err
+		}
+		if err := EnqueueAuditEvent(ctx, tx, "config_revision.restore:"+revision.ID.String(), AuditEvent{
+			TenantID: &tenant, Event: "config_revision.restore", Result: audit.ResultSuccess, Actor: principal, Attrs: attrs,
+		}); err != nil {
+			return zero, false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return zero, false, err
+	}
+	return revision, created, nil
 }
