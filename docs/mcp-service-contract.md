@@ -10,7 +10,7 @@
 - 为 MCP 服务的精确主机名和端口配置 `https` egress 规则。网关用 `effects.replaceHeaders` 将已有的 `Authorization` 头换成 `Bearer <Actor JWT>`。规则以 `actorJwt.audiences` 指定服务 audience，Memory MCP 用 `vela-memory`。真实 Actor JWT 与反查凭证只在服务侧可信链路中传递。 [bridge](../runtime/src/mcp.ts) · [lab egress 规则](../samples/e2e/egress-rules.json)
 - 服务应先验证唯一的 Bearer 凭证，再处理 MCP 请求。用预配置 issuer 的 OIDC discovery 和 JWKS 验签，受信算法由服务限定。Substrate 签发 ES256，Memory MCP verifier 支持 ES256 和 RS256。校验精确 `iss`、服务 `aud`、必需的 `exp` 和存在时的 `nbf`。按签名密钥轮换刷新 JWKS。
 - 校验 `sub=actor/<atespace>/<name>` 和 `actor.ate.dev={atespace, actorName, actorUID}`，要求 atespace、name 一致且 UID 存在。单独执行 Vela atespace allowlist，例如 lab 的 `vela-runtime`，因为其他 atespace 也可让网关签发相同 audience。Actor 内其他进程可经同一 egress 规则以该 Actor 身份调用服务，租户和 Agent 权限必须由服务端绑定校验给出。 [参考设计 §3](reference-samples.md)
-- Memory MCP 清单用 `MEMORY_OIDC_ISSUER`、`MEMORY_OIDC_AUDIENCE` 和 `MEMORY_ALLOWED_ATESPACES` 配置上述校验，lab 中分别为 `https://idp.ate-system.svc`、`vela-memory` 和 `vela-runtime`。 [Memory MCP 清单](https://github.com/ai-hermes/vela-apps/blob/32efb55618fc8ad49cf6492277600c4d020b4a83/apps/memory-mcp/deploy/kubernetes.yaml)
+- Memory MCP 清单用 `MEMORY_OIDC_ISSUER`、`MEMORY_OIDC_AUDIENCE` 和 `MEMORY_ALLOWED_ATESPACES` 配置上述校验，lab 中分别为 `https://idp.ate-system.svc`、`vela-memory` 和 `vela-runtime`。 [Memory MCP 清单](https://github.com/ai-hermes/vela-apps/blob/dc218805e410cbf0fc256d0ec82325d6d27e8297/apps/memory-mcp/deploy/kubernetes.yaml)
 
 ### 1.2 反查 Actor binding
 
@@ -28,8 +28,8 @@ bridge 在 `tools/call` 将 conversation 映射到提交的 `aggregateId`，再�
 | `dedicated` | 使用反查所得、通过同样 DNS-1123 校验的 `aggregateId`。忽略所有 `X-Vela-Aggregate` 值。reset 换代后用新 Actor UID 重新反查，同一 aggregate 继续访问原分区。 |
 
 - 租户和 Agent 只能来自可信 binding。模型参数、来路不明的身份头或 MCP session ID 均不能赋予身份或改变作用域。bridge 回传协商后的 `MCP-Protocol-Version`，也会回传服务返回的 `Mcp-Session-Id`。服务仍须逐请求绑定经认证的 Actor，并逐次校验工具的 aggregate，避免一个 bridge 会话为多个 aggregate 服务时混用状态。Memory MCP 不签发 MCP session ID。
-- Memory MCP 以 `(tenant, agent, aggregate)` 隔离记忆。`collection` 为作用域内的子命名空间（非空 UTF-8，最多 64 字节），没有独立授权含义。工具读取、修改、删除都受作用域约束，越界不披露数据是否存在。PostgreSQL 实现对 `memory_mcp.memory_entries` 启用并强制 RLS，通过事务本地 `memory.tenant`、`memory.agent`、`memory.aggregate` 核对读取与写入，运行角色须受 RLS 约束。管理接口凭证与 Actor JWT、控制面 admin bearer 分开。日志和工具结果应隐藏凭证，审计记录不得包含记忆内容。 [Memory MCP 存储与管理接口](https://github.com/ai-hermes/vela-apps/blob/32efb55618fc8ad49cf6492277600c4d020b4a83/apps/memory-mcp/README.md)
-- 当工具上下文有稳定幂等键时，bridge 同时发送 `Idempotency-Key` 和 `tools/call.params._meta["io.github.ai-hermes.vela/idempotencyKey"]`。接入方要能解析带该元数据的调用。只有服务在已授权作用域内实际去重时，才可依赖该键约束重试副作用。Memory MCP `0.1.0` 的 `remember` 工具在 `params.arguments.idempotencyKey` 接受自己的幂等参数。兼容性核查见 §3.3。 [运行时恢复语义 X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency)
+- Memory MCP 以 `(tenant, agent, aggregate)` 隔离记忆。`collection` 为作用域内的子命名空间（非空 UTF-8，最多 64 字节），没有独立授权含义。工具读取、修改、删除都受作用域约束，越界不披露数据是否存在。PostgreSQL 实现对 `memory_mcp.memory_entries` 启用并强制 RLS，通过事务本地 `memory.tenant`、`memory.agent`、`memory.aggregate` 核对读取与写入，运行角色须受 RLS 约束。管理接口凭证与 Actor JWT、控制面 admin bearer 分开。日志和工具结果应隐藏凭证，审计记录不得包含记忆内容。 [Memory MCP 存储与管理接口](https://github.com/ai-hermes/vela-apps/blob/dc218805e410cbf0fc256d0ec82325d6d27e8297/apps/memory-mcp/README.md)
+- 当工具上下文有稳定幂等键时，bridge 同时发送 `Idempotency-Key` 和 `tools/call.params._meta["io.github.ai-hermes.vela/idempotencyKey"]`。接入方要能解析带该元数据的调用。只有服务在已授权作用域内实际去重时，才可依赖该键约束重试副作用。Memory MCP `0.1.1` 接受并忽略该 `_meta`；`remember` 工具在 `params.arguments.idempotencyKey` 接受自己的幂等参数。兼容性核查见 §3.3。 [运行时恢复语义 X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency)
 
 ## 二、拒绝语义与证书轮换
 
@@ -46,7 +46,7 @@ bridge 在 `tools/call` 将 conversation 映射到提交的 `aggregateId`，再�
 | Actor 到网关的 TLS 握手失败，或者直接连接服务时服务端证书／部署要求的客户端证书校验失败 | 连接在 HTTP 前失败，客户端得到 TLS 或网络错误，此时无 MCP HTTP 状态码。 |
 | 网关无法通过 TLS 校验连接 MCP 服务，如回源 CA 被移除 | lab Envoy 在回源链路拒绝，Actor 观察到网关 HTTP `503`，请求未到 MCP handler。服务不可达同样会令 bridge 产生工具错误。 |
 
-bridge 对传输失败、非 2xx 或无效响应产生有界的工具错误。`VELA_MCP_TIMEOUT_MS` 默认 5000，上限 60000，响应上限 256 KiB。HTTP `404` 可能触发 MCP 会话重新握手并重试一次，因此身份拒绝按上表映射为 `401`，不可用为 `503`。故障时请求须能收敛到终态，且外部调用不得阻塞 `prepare-sleep`。 [bridge](../runtime/src/mcp.ts) · [Memory MCP handler](https://github.com/ai-hermes/vela-apps/blob/32efb55618fc8ad49cf6492277600c4d020b4a83/apps/memory-mcp/internal/mcp/server.go)
+bridge 对传输失败、非 2xx 或无效响应产生有界的工具错误。`VELA_MCP_TIMEOUT_MS` 默认 5000，上限 60000，响应上限 256 KiB。HTTP `404` 可能触发 MCP 会话重新握手并重试一次，因此身份拒绝按上表映射为 `401`，不可用为 `503`。故障时请求须能收敛到终态，且外部调用不得阻塞 `prepare-sleep`。 [bridge](../runtime/src/mcp.ts) · [Memory MCP handler](https://github.com/ai-hermes/vela-apps/blob/dc218805e410cbf0fc256d0ec82325d6d27e8297/apps/memory-mcp/internal/mcp/server.go)
 
 ### 2.2 TLS 信任链与轮换
 
@@ -56,7 +56,7 @@ bridge 对传输失败、非 2xx 或无效响应产生有界的工具错误。`V
 | 网关 → MCP HTTPS 服务 | 服务证书的 SAN 匹配 egress 主机名。Envoy 用 ClusterTrustBundle 投影生成的 `/run/egress-upstream-ca/ca-bundle.crt` 验证回源。保留系统根证书，私有 CA 以 signer `vela.dev/egress-upstream`、label `vela.dev/egress-upstream: "true"` 纳入投影。配置 `sds-egress-upstream-validation.yaml` 的 `trusted_ca` 和 `watched_directory` 后，Envoy 热加载 bundle。初次安装 SDS 配置需要重启一次。 |
 | MCP 服务 → OIDC／JWKS、控制面或其他可信身份源 | 服务在 HTTPS 上验证依赖端证书。Memory MCP 用 `SSL_CERT_FILE` 指向 `memory-mcp-ca` 内的 `issuer-ca.crt` 以信任私有 IdP CA。现有 lab 清单中的 `MEMORY_CONTROL_PLANE_URL` 使用集群内 HTTP，外部部署跨信任边界发送 admin bearer 时应使用经校验的 HTTPS。若部署要求 mTLS，在 TLS 层验证两端证书。 |
 
-平滑换根时，先让验证方同时信任新旧 CA，再切换对应的服务端证书或 mTLS 客户端证书。用新连接确认新信任链生效并排空旧连接后，移除旧根。轮换时用重新校验的证书和信任材料原子替换 TLS 配置，或逐实例滚动重启、等待就绪并保留健康副本。Memory MCP `0.1.0` 通过 `MEMORY_TLS_CERT`、`MEMORY_TLS_KEY` 在启动时加载服务证书，服务进程的证书／出站根更新应以滚动重启生效。JWKS 签名密钥刷新由 verifier 负责。 [Substrate CA 部署说明](../runtime/deploy/substrate/egress-upstream-ca/README.md) · [Memory MCP 启动逻辑](https://github.com/ai-hermes/vela-apps/blob/32efb55618fc8ad49cf6492277600c4d020b4a83/apps/memory-mcp/cmd/memory-mcp/main.go)
+平滑换根时，先让验证方同时信任新旧 CA，再切换对应的服务端证书或 mTLS 客户端证书。用新连接确认新信任链生效并排空旧连接后，移除旧根。轮换时用重新校验的证书和信任材料原子替换 TLS 配置，或逐实例滚动重启、等待就绪并保留健康副本。Memory MCP `0.1.1` 通过 `MEMORY_TLS_CERT`、`MEMORY_TLS_KEY` 在启动时加载服务证书，服务进程的证书／出站根更新应以滚动重启生效。JWKS 签名密钥刷新由 verifier 负责。 [Substrate CA 部署说明](../runtime/deploy/substrate/egress-upstream-ca/README.md) · [Memory MCP 启动逻辑](https://github.com/ai-hermes/vela-apps/blob/dc218805e410cbf0fc256d0ec82325d6d27e8297/apps/memory-mcp/cmd/memory-mcp/main.go)
 
 lab 的 `ca-hot-reload` 要求 `--apply` 和 `--sample-ca-pem`。从真实 Actor 探测 `https://memory-mcp.vela-runtime.svc.cluster.local/healthz`，按样例 CA 加入、删除、再加入的顺序观测 `200 → 503 → 200`。每轮等投影 bundle 更新和 SDS 收敛，滚动重启上游 `memory-mcp` 并等就绪以迫使 Envoy 新建回源 TLS 连接，全程无需重启 Envoy。该步骤验收 Envoy 的回源 CA 热加载和恢复，探针聚焦回源链路。 [lab CA 验收](../samples/e2e/README.md#11-ca-hot-reload)
 
@@ -66,23 +66,23 @@ lab 的 `ca-hot-reload` 要求 `--apply` 和 `--sample-ca-pem`。从真实 Actor
 
 以下改动用于 [Vela #179](https://github.com/ai-hermes/vela/issues/179)。开始删除前须确认 vela-apps 阶段 1 的发布与 lab 前置验证通过，核查快照见第四节。
 
-状态（2027-01-01）：仓库侧切换（下表全部条目）已完成。§3.2 的真实 lab 验收及 §3.3 的 `_meta` 兼容性仍待完成，由 lab 全量回归跟进。
+状态（2027-01-01）：已完成。仓库侧切换（下表全部条目）已合入，默认镜像升级为修复 §3.3 的 `0.1.1`。lab 全量回归用 `0.1.1` 通过 §3.2 全部验收，`run-lab-e2e.sh` 退出码为 0。 [VELA-139 lab 回归](https://multica.spotty.com.cn/vela/issues/VELA-139)
 
 | 文件 | 切换动作 |
 | --- | --- |
 | `samples/memory-mcp/**` | 删除整个独立 Go 模块及其 Dockerfile、测试和本地部署清单。应用维护与独立 CI 已迁到 vela-apps 的 `apps/memory-mcp/`。 |
 | `.github/workflows/ci.yml` | 移除 `changes.outputs.samples_memory_mcp`、paths-filter 的 `samples_memory_mcp` 项、`SAMPLES_MEMORY_MCP` 和 scope step 输出该值的分支，以及 `samples-memory-mcp` 整个 job。保留 `samples_obo_proxy` 和 `samples-obo-proxy`。 |
-| `samples/e2e/memory-mcp/deploy.yaml`（拟新增） | vendor 固定版本清单。记录来源 `ai-hermes/vela-apps:apps/memory-mcp/deploy/kubernetes.yaml`、完整提交 `32efb55618fc8ad49cf6492277600c4d020b4a83`、版本 `0.1.0`、对应镜像 digest 及本地改动。与 Vela 当前 lab manifest 比对，固定镜像的同时保留 Service、端口、探针、ConfigMap、Secret 和 NetworkPolicy 接线。 |
+| `samples/e2e/memory-mcp/deploy.yaml`（拟新增） | vendor 固定版本清单。记录来源 `ai-hermes/vela-apps:apps/memory-mcp/deploy/kubernetes.yaml`、完整提交 `dc218805e410cbf0fc256d0ec82325d6d27e8297`、版本 `0.1.0`、对应镜像 digest 及本地改动。与 Vela 当前 lab manifest 比对，固定镜像的同时保留 Service、端口、探针、ConfigMap、Secret 和 NetworkPolicy 接线。 |
 | `samples/e2e/run-lab-e2e.sh` | `MEMORY_MANIFEST` 目前是指向 `samples/memory-mcp/deploy/kubernetes.yaml` 的内部路径变量，改指 vendored 文件。`MEMORY_IMAGE` 仍支持环境覆盖，默认用发布的 digest。同步更新 `step_samples_apply` 的 `apply_rendered` 源镜像匹配值，使其等于 vendored 清单中的 `image:`。确认 `--self-test` 仍能读到清单，镜像覆盖在渲染结果中实际生效。 |
 | `samples/e2e/README.md` | 把构建与推送示例改为引用 vela-apps 发布和镜像同步流程。更新开头、§1 的镜像坐标、§3 数据库所有权、§4 的配置清单链接、验收入口及回滚说明。 |
 | `samples/e2e/postgres.yaml` | 将 `memory_mcp` 标明为外部服务自管 schema。保留 `samples-postgres` 的 Deployment、Service、`samples-postgres-secret`、`samples-postgres-data` 和数据库 `samples`，供 `obo-proxy` 的 `OBO_DATABASE_URL` 使用（schema `obo`）。 |
 | 根 `README.md`（当前第 30 行）、`docs/reference-samples.md`、`docs/reference-samples-memory-mcp.md` | 更新样例入口及总览 §7 的 `5.4c` 实现表项。Memory MCP 旧设计页改作跳转，指向 vela-apps 的应用与设计说明，Vela 平台契约链接到本文。同步修正仍链接旧设计页 §7 的 lab 验收引用。 |
 | `samples/obo-proxy/README.md` | 更新镜像章节中「与 memory-mcp 共用 `vela-samples` 命名惯例」的文字，OBO 的镜像坐标继续用 `ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0`。 |
 
-在固定提交处比对，vela-apps 清单与当前 Vela 清单只有 `image:` 坐标不同。切换后的默认镜像可使用以下不可变引用，并确认镜像代理保留同一 digest。 [固定版本清单](https://github.com/ai-hermes/vela-apps/blob/32efb55618fc8ad49cf6492277600c4d020b4a83/apps/memory-mcp/deploy/kubernetes.yaml)
+在固定提交处比对，vela-apps 清单与当前 Vela 清单只有 `image:` 坐标不同。切换后的默认镜像可使用以下不可变引用，并确认镜像代理保留同一 digest。 [固定版本清单](https://github.com/ai-hermes/vela-apps/blob/dc218805e410cbf0fc256d0ec82325d6d27e8297/apps/memory-mcp/deploy/kubernetes.yaml)
 
 ```text
-ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16
+ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:c37519a83cb91ab7e808f735c0b8bae9829a09e6cb88f07fe4b320977dd7085a
 ```
 
 `IMAGE_REGISTRY`／`IMAGE_PREFIX` 通过 `scripts/image_refs.py` 将 GHCR 坐标改写到镜像代理，同时保留 `vela-apps/memory-mcp` 和 tag 或 digest。仍使用旧代理仓库名的 lab 应传实际可拉取的完整 `MEMORY_IMAGE`，并校验内容 digest。 [镜像改写](../scripts/image_refs.py)
@@ -94,9 +94,11 @@ ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a
 - 用同一参数在切换前后运行 `samples/e2e/run-lab-e2e.sh --dry-run`，对照步骤的名称、顺序及 shared／dedicated 分支。预期差异为镜像引用、清单路径与对应的渲染命令。`--self-test` 检查清单等本地输入。dry-run 只用于比对计划。
 - 用新镜像在真实 lab 执行 `memory-health`、`memory-admin-purge`、`memory-actor-request`、`memory-suspend`、`memory-isolation`、`memory-fail-closed`、`ca-hot-reload` 和 `aggregate-context`。保留 OBO 验收。对照 `--evidence-file`、工具历史和 admin usage，确认读写、休眠恢复、分区隔离、服务缩容时的工具错误与终态、CA 的 `200/503/200`。控制面反查不可达的验证应让正缓存过期或使用未缓存的 binding。保留 #179 要求的 CI 通过记录。 [lab runbook](../samples/e2e/README.md)
 
-### 3.3 当前 bridge 与 0.1.0 的兼容性
+### 3.3 bridge `_meta` 兼容性
 
-当前 Vela bridge 在幂等键可用时会注入 `params._meta`。发布版本的 Memory MCP 对 `tools/call.params` 严格解码，结构仅含 `name` 和 `arguments`。本地 handler 探针使用已认证、已绑定且 aggregate 有效的 `recall` 请求，未带元数据时返回 HTTP `200`，加入 bridge 的 `_meta` 和 `Idempotency-Key` 后返回 HTTP `400`、JSON-RPC `-32602`（`invalid params`）。切换前须用实际 runtime／镜像组合验证有幂等键的正常工具调用，并完成 `memory-actor-request`。健康检查和故障检查分别覆盖服务存活与拒绝路径。 [bridge](../runtime/src/mcp.ts) · [发布版本的 handler](https://github.com/ai-hermes/vela-apps/blob/32efb55618fc8ad49cf6492277600c4d020b4a83/apps/memory-mcp/internal/mcp/server.go)
+当前 Vela bridge 在幂等键可用时会注入 `params._meta`。Memory MCP `0.1.0` 对 `tools/call.params` 严格解码，结构仅含 `name` 和 `arguments`，带 bridge 的 `_meta` 和 `Idempotency-Key` 时返回 HTTP `400`、JSON-RPC `-32602`（`invalid params`）。lab 回归在 `0.1.0` 上复现了该问题：`memory-actor-request`、`memory-suspend`、`memory-isolation` 和 `aggregate-context` 失败。
+
+`0.1.1` 已修复：`_meta` 为 JSON object 时接受并忽略，不用于去重；非 object 的 `_meta` 和其他未知字段仍返回 `-32602`。用 `0.1.1` 重跑 lab 后上述步骤全部通过。`memory-fail-closed` 在服务缩容后才出现工具错误，确认为独立通过。 [bridge](../runtime/src/mcp.ts) · [`0.1.1` handler](https://github.com/ai-hermes/vela-apps/blob/dc218805e410cbf0fc256d0ec82325d6d27e8297/apps/memory-mcp/internal/mcp/server.go) · [vela-apps #38](https://github.com/ai-hermes/vela-apps/issues/38) · [#39](https://github.com/ai-hermes/vela-apps/pull/39)
 
 ## 四、迁出前置条件快照
 

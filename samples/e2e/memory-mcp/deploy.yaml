@@ -1,7 +1,7 @@
 # Vendored from ai-hermes/vela-apps:apps/memory-mcp/deploy/kubernetes.yaml
-#   commit:  32efb55618fc8ad49cf6492277600c4d020b4a83
-#   version: 0.1.0
-#   digest:  sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16
+#   commit:  dc218805e410cbf0fc256d0ec82325d6d27e8297
+#   version: 0.1.1
+#   digest:  sha256:c37519a83cb91ab7e808f735c0b8bae9829a09e6cb88f07fe4b320977dd7085a
 #   local changes: this header only. run-lab-e2e.sh renders MEMORY_IMAGE
 #   (digest by default) over the image: line below.
 # Application source, CI and releases live in ai-hermes/vela-apps (apps/memory-mcp).
@@ -76,7 +76,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: memory-mcp
-          image: ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0
+          image: ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.1
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:

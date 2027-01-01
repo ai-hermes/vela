@@ -65,7 +65,7 @@ MEMORY_HOST="${MEMORY_HOST:-memory-mcp.vela-runtime.svc.cluster.local}"
 UPSTREAM_HOST="${UPSTREAM_HOST:-fake-upstream.vela-runtime.svc.cluster.local}"
 IMAGE_REGISTRY="${IMAGE_REGISTRY:-}"
 IMAGE_PREFIX="${IMAGE_PREFIX:-}"
-MEMORY_IMAGE="${MEMORY_IMAGE:-ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16}"
+MEMORY_IMAGE="${MEMORY_IMAGE:-ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:c37519a83cb91ab7e808f735c0b8bae9829a09e6cb88f07fe4b320977dd7085a}"
 OBO_IMAGE="${OBO_IMAGE:-ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0}"
 UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-python:3.12-alpine}"
 CP_TLS_PROXY_IMAGE="${CP_TLS_PROXY_IMAGE:-python:3.12-alpine}"
@@ -791,7 +791,7 @@ step_samples_apply() {
   fi
   detail "applying sample manifests (idempotent; Secrets/TLS must already exist)"
   apply_rendered "$POSTGRES_MANIFEST" "postgres:18-alpine" "$PG_IMAGE" || return 1
-  apply_rendered "$MEMORY_MANIFEST" "ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0" "$MEMORY_IMAGE" || return 1
+  apply_rendered "$MEMORY_MANIFEST" "ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.1" "$MEMORY_IMAGE" || return 1
   # The obo-proxy configmap.example.yaml carries a `control-plane.<domain>`
   # placeholder; applying it verbatim would make obo-proxy fail to reach the
   # control-plane lookup. Only apply when it has been customized (or a real
