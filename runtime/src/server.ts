@@ -42,6 +42,7 @@ import { validateArtifacts, validatePublishedArtifacts } from "./artifacts.js";
 import { resolveStateRoot } from "./adapters/openai-agents/config.js";
 import { databaseConfig, schemaName, workspaceRoot } from "./config.js";
 import { warnMissingToolRuntimeIdentity } from "./tool-context.js";
+import { TOOL_CALL_POLICY_UNSUPPORTED } from "./tool-call-policy.js";
 
 const token = process.env.VELA_API_TOKEN;
 if (!token || token.length < 16) throw new Error("VELA_API_TOKEN must contain at least 16 characters");
@@ -433,7 +434,7 @@ const server = createServer(async (req, res) => {
         }
         const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
-        const { tenantId, agentId, runBudget, config } = input as Record<string, unknown>;
+        const { tenantId, agentId, runBudget, config, toolCallPolicy } = input as Record<string, unknown>;
         const request = {
           requestId: input.requestId,
           prompt: input.prompt,
@@ -441,8 +442,12 @@ const server = createServer(async (req, res) => {
           ...(tenantId === undefined ? {} : { tenantId }),
           ...(agentId === undefined ? {} : { agentId }),
           ...(runBudget === undefined ? {} : { runBudget }),
+          ...(toolCallPolicy === undefined ? {} : { toolCallPolicy }),
         };
         const adapter = readyAdapter();
+        if (toolCallPolicy !== undefined && adapter.deferToolCallPolicyValidation !== true) {
+          throw new HttpError(400, TOOL_CALL_POLICY_UNSUPPORTED);
+        }
         let submission;
         if (typeof adapter.submitWithRawConfig === "function") {
           submission = await adapter.submitWithRawConfig(request, config);

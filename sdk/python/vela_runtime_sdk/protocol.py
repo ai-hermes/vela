@@ -512,6 +512,11 @@ class SubmitRequest:
     # Ellipsis distinguishes an omitted budget from explicit JSON null.
     runBudget: Any = field(default=Ellipsis, repr=False)
     _raw_config: Any = field(default=Ellipsis, repr=False, kw_only=True)
+    toolCallPolicy: Any = field(default=Ellipsis, repr=False, kw_only=True)
+
+    def reject_unsupported_tool_call_policy(self) -> None:
+        if self.toolCallPolicy is not Ellipsis:
+            raise HttpError(400, "toolCallPolicy is not supported")
 
     def validated_config(self) -> ConfigRef | None:
         """Resolve the config after requestId deduplication."""
@@ -607,7 +612,10 @@ def build_capabilities(
 # ---------------------------------------------------------------------------------------------
 
 
-def parse_submit_request(parsed: Any, *, defer_config_validation: bool = False) -> SubmitRequest:
+def parse_submit_request(
+    parsed: Any, *, defer_config_validation: bool = False,
+    defer_tool_call_policy_validation: bool = False,
+) -> SubmitRequest:
     if not is_plain_object(parsed):
         raise HttpError(400, "Invalid request body")
     request_id = parsed.get("requestId")
@@ -630,7 +638,7 @@ def parse_submit_request(parsed: Any, *, defer_config_validation: bool = False) 
         else None
     )
     # Unknown top-level fields are ignored for v1 additive tolerance.
-    return SubmitRequest(
+    request = SubmitRequest(
         requestId=request_id,
         prompt=prompt,
         aggregateId=aggregate_id,
@@ -639,7 +647,11 @@ def parse_submit_request(parsed: Any, *, defer_config_validation: bool = False) 
         agentId=parsed.get("agentId", _SubmissionIdentityField.MISSING),
         runBudget=parsed.get("runBudget", Ellipsis),
         _raw_config=raw_config if defer_config_validation else Ellipsis,
+        toolCallPolicy=parsed.get("toolCallPolicy", Ellipsis),
     )
+    if not defer_tool_call_policy_validation:
+        request.reject_unsupported_tool_call_policy()
+    return request
 
 
 def validate_submission_identity(request: SubmitRequest) -> tuple[str, str] | None:

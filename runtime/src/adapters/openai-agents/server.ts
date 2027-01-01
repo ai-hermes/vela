@@ -125,11 +125,11 @@ export function createOpenAIHarnessServer(options: OpenAIHarnessServerOptions): 
         }
         const aggregateId = input.aggregateId === undefined ? "default" : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new AdapterHttpError(400, "invalid aggregateId");
-        const { tenantId, agentId, runBudget } = input;
+        const { tenantId, agentId, runBudget, toolCallPolicy } = input;
         respond(
           202,
           await adapter.submit(
-            input.requestId, input.prompt, aggregateId, input.config, { tenantId, agentId }, runBudget,
+            input.requestId, input.prompt, aggregateId, input.config, { tenantId, agentId }, runBudget, toolCallPolicy,
           ),
         );
       } else if (req.method === "GET" && /^\/submissions\/\d+$/.test(path)) {

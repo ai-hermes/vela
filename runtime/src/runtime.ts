@@ -76,7 +76,7 @@ import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity.js";
 import {
-  runConfig, SubmissionConfigDoc, submissionConfigExtension,
+  runConfig, SubmissionConfigDoc, submissionConfigExtension, type StoredSubmissionConfig,
 } from "./adapters/pi-durable/submission-config.js";
 import { createPiToolPolicyExtension, isPolicyRefusal } from "./adapters/pi-durable/tool-policy-extension.js";
 import { snapshotToolPolicy } from "./adapters/pi-durable/tool-policy.js";
@@ -85,6 +85,7 @@ import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/p
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { PiToolAuditSource } from "./adapters/pi-durable/tool-audit-source.js";
 import type { ToolAuditJournal } from "./tool-audit-journal.js";
+import { parseToolCallPolicy, TOOL_CALL_POLICY_UNSUPPORTED } from "./tool-call-policy.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
 import { assertRuntimeMigrations } from "./migrate.js";
 import { hasToolRuntimeIdentity, type ToolRuntimeIdentity } from "./tool-context.js";
@@ -755,6 +756,8 @@ export class AgentRuntime {
     event?: EventSink;
     approvalTools?: readonly string[];
     durablePending?: boolean;
+    /** Internal verification seam while the HTTP capability is undeclared. */
+    toolCallPolicyAdmission?: boolean;
     /** Parsed and validated `VELA_MCP_SERVERS` (empty/undefined disables the bridge). */
     mcpServers?: readonly McpServerConfig[];
     /** Bounded per-call MCP timeout; defaults to {@link MCP_DEFAULT_TIMEOUT_MS}. */
@@ -974,6 +977,7 @@ export class AgentRuntime {
     rawConfig?: unknown,
     identityFields: SubmissionIdentityFields = {},
     runBudget?: unknown,
+    rawToolCallPolicy?: unknown,
   ) {
     return this.serial(async () => {
       if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
@@ -993,6 +997,13 @@ export class AgentRuntime {
         }
       }
 
+      if (rawToolCallPolicy !== undefined &&
+          (!this.options.toolCallPolicyAdmission || !this.options.durablePending)) {
+        throw new HttpError(400, TOOL_CALL_POLICY_UNSUPPORTED);
+      }
+      const instruction = parseToolCallPolicy(rawToolCallPolicy);
+      const toolCallPolicy: StoredSubmissionConfig["toolCallPolicy"] = instruction?.matchAll ? { matchAll: true }
+        : instruction && { selectors: [...instruction.selectors] };
       const { config, error } = validateConfigRef(rawConfig);
       if (error !== undefined) {
         throw new HttpError(400, this.options.configVerificationDir === undefined ? error : "invalid config");
@@ -1031,6 +1042,7 @@ export class AgentRuntime {
           steer: false,
           ...(bytesBase64 === undefined ? {} : { bytesBase64, applicationVersion: CONFIG_APPLICATION_VERSION }),
           ...(toolPolicy === undefined ? {} : { toolPolicy }),
+          ...(toolCallPolicy === undefined ? {} : { toolCallPolicy }),
         });
         if (identity !== undefined) {
           await tx.doc(SubmissionIdentityDoc, String(id), {
@@ -1403,6 +1415,7 @@ export class AgentRuntime {
           ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
           ...(bytesBase64 === undefined || applicationVersion === undefined ? {} : { applicationVersion }),
           ...(toolPolicy === undefined ? {} : { toolPolicy }),
+          ...(inherited?.toolCallPolicy === undefined ? {} : { toolCallPolicy: inherited.toolCallPolicy }),
         });
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
         // Computed own property so keys like "__proto__" stay ordinary receipt entries.
@@ -1499,6 +1512,12 @@ export class AgentRuntime {
       if (match.pendingKind === "tool_recovery" && request.kind === "approve"
         && Object.hasOwn(request.payload, "arguments")) {
         throw new HttpError(400, "tool recovery approval uses the saved arguments");
+      }
+      if (match.argumentsLocked && request.kind === "approve" && Object.keys(request.payload).length !== 0) {
+        throw new HttpError(400, "arguments cannot be changed for a tool.call policy approval");
+      }
+      if (match.pendingKind === "approval" && request.kind === "error" && request.payload.code !== "expired") {
+        throw new HttpError(400, "input kind error does not match pending kind approval");
       }
       if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
         throw new HttpError(409, "input already resolved");

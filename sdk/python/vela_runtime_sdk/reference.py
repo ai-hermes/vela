@@ -245,6 +245,7 @@ class ReferenceAdapter(HarnessAdapter):
     """Deterministic adapter for tests, local smoke and adapter examples."""
 
     defer_config_validation = True
+    defer_tool_call_policy_validation = True
 
     def __init__(
         self,
@@ -579,6 +580,7 @@ class ReferenceAdapter(HarnessAdapter):
                     requestId=request.requestId,
                     created=False,
                 )
+        request.reject_unsupported_tool_call_policy()
         config = request.validated_config()
         if isinstance(existing, dict):
             # Stale index entry (submission record missing): drop it and re-admit.

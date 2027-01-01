@@ -96,6 +96,8 @@ export type AdapterSubmitRequest = SubmissionIdentityFields & SubmissionRunBudge
   aggregateId: string;
   prompt: string;
   config?: ConfigRef;
+  /** Raw wire value for adapters that validate after durable receipt lookup. */
+  toolCallPolicy?: unknown;
 };
 
 /** One harness implementation behind the HTTP envelope. */
@@ -120,6 +122,8 @@ export interface HarnessAdapter {
    * Adapters implementing §7.5 validate identity after their durable dedup lookup.
    */
   submit(input: AdapterSubmitRequest): Promise<AdapterSubmission>;
+  /** The adapter checks toolCallPolicy during admission, after receipt lookup. */
+  readonly deferToolCallPolicyValidation?: boolean;
   /** Opt into validating the wire config inside admission, after the durable dedup lookup. */
   submitWithRawConfig?(input: AdapterSubmitRequest, config: unknown): Promise<AdapterSubmission>;
   /** Durable status of a submission, or `undefined` when it is unknown. */

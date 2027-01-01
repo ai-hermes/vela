@@ -59,6 +59,7 @@ function translate(error: unknown): never {
 
 export class PiDurableHarnessAdapter implements HarnessAdapter {
   readonly harnessId: string;
+  readonly deferToolCallPolicyValidation = true;
   readonly input?: (submissionId: number, request: InputRequest) => Promise<{ inputId: string }>;
   private readonly runtime: AgentRuntime;
   private readonly toolAuditEnabled: boolean;
@@ -153,6 +154,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
         config,
         { tenantId: input.tenantId, agentId: input.agentId },
         input.runBudget,
+        input.toolCallPolicy,
       );
       // Durable admission only; the envelope answers `202` with the submission id.
       return { submissionId: result.submissionId, status: "placed" };

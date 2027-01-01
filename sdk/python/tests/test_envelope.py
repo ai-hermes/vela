@@ -536,6 +536,18 @@ class RequestFramingTests(EnvelopeTestBase):
 
 
 class SubmissionAndStatusTests(EnvelopeTestBase):
+    def test_undeclared_tool_call_policy_rejects_fresh_and_replays_duplicates(self) -> None:
+        first = self.submit("original").json()
+        for policy in ({"matchAll": True}, {"selectors": []}, None):
+            with self.subTest(policy=policy):
+                fresh = self.submit("fresh", toolCallPolicy=policy)
+                self.assertEqual(fresh.status, 400)
+                self.assertEqual(fresh.json(), {"error": "toolCallPolicy is not supported"})
+                duplicate = self.submit("original", toolCallPolicy=policy)
+                self.assertEqual(duplicate.status, 202)
+                self.assertEqual(duplicate.json()["submissionId"], first["submissionId"])
+        self.assertEqual(self.submit("fresh").status, 202)
+
     def test_submit_validation_idempotency_and_oversize(self) -> None:
         invalid_json = self.request("POST", "/submissions", raw="{")
         self.assertEqual(invalid_json.status, 400)

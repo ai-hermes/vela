@@ -8,6 +8,7 @@ export type StoredSubmissionConfig = Partial<ConfigRef> & {
   applicationVersion?: number;
   steer?: boolean;
   toolPolicy?: ToolPolicySnapshot;
+  toolCallPolicy?: { selectors: string[] } | { matchAll: true };
 };
 
 export const SubmissionConfigDoc = defineDocFamily<StoredSubmissionConfig, StoredSubmissionConfig>({
@@ -23,13 +24,20 @@ export async function runConfig(
   inputs: readonly SubmissionId[],
   read: (id: SubmissionId) => Promise<Readonly<StoredSubmissionConfig> | undefined>,
 ): Promise<Readonly<StoredSubmissionConfig> | undefined> {
-  let steer: Readonly<StoredSubmissionConfig> | undefined;
+  return (await runConfigOwner(inputs, read))?.config;
+}
+
+export async function runConfigOwner(
+  inputs: readonly SubmissionId[],
+  read: (id: SubmissionId) => Promise<Readonly<StoredSubmissionConfig> | undefined>,
+) {
+  let steer: { submissionId: SubmissionId; config: Readonly<StoredSubmissionConfig> } | undefined;
   for (const id of inputs) {
     const config = await read(id);
     // Pi can place a steer and a followUp at the same final boundary. A separately
     // addressable submission owns that run's config, including explicit absence.
-    if (config?.steer) steer ??= config;
-    else if (config?.steer === false || config?.revisionId) return config;
+    if (config?.steer) steer ??= { submissionId: id, config };
+    else if (config?.steer === false || config?.revisionId) return { submissionId: id, config };
   }
   return steer;
 }

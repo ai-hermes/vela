@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -267,6 +267,107 @@ test("Q6 helper and approval/park env parsing", () => {
   assert.equal(acceptsInputKind("tool_approval", "message"), false);
   assert.equal(acceptsInputKind("subagent_call", "message"), false);
   assert.equal(acceptsInputKind("event", "message"), false);
+});
+
+test("tool.call pin survives a crash and gates the original and inherited submissions", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [
+      { id: "static-deny", name: "read", arguments: { path: "blocked.txt" } },
+      { id: "allowed", name: "bash", arguments: { command: "printf allowed > allowed.txt" } },
+    ] },
+    { text: "parent done" },
+    { toolCalls: [{ id: "denied", name: "bash", arguments: { command: "printf denied > denied.txt" } }] },
+    { text: "child done" },
+    { toolCalls: [{ id: "plain", name: "write", arguments: { path: "plain.txt", content: "plain" } }] },
+    { text: "plain done" },
+  ]);
+  const harnessId = `hook-${randomUUID().slice(0, 8)}`;
+  const workspace = tempWorkspace();
+  const configDir = tempWorkspace();
+  const configBytes = JSON.stringify({ toolConfig: { deny: ["read"] } });
+  const digest = `sha256:${createHash("sha256").update(configBytes).digest("hex")}`;
+  const configFile = join(configDir, "revisions", digest.replace(":", "-"), "config.json");
+  await mkdir(dirname(configFile), { recursive: true });
+  await writeFile(configFile, configBytes);
+  const env = { ...process.env };
+  for (const name of MODEL_ENV) delete env[name];
+  const worker = fork(new URL("./fixtures/pi-tool-call-policy-worker.mjs", import.meta.url),
+    [schema, harnessId, configDir, digest], {
+      env: {
+        ...env, VELA_WORKSPACE_ROOT: workspace, VELA_LLM_BASE_URL: mock.url, VELA_LLM_API_KEY: "test-key",
+        VELA_LLM_MODEL: "mock-model", VELA_LLM_API: "openai-completions",
+      },
+      execArgv: [],
+    });
+  children.add(worker);
+  const [snapshot] = await once(worker, "message", { signal: AbortSignal.timeout(15000) }) as [{
+    receipt: { submissionId: number; requestId: string }; pending: PendingInput;
+  }];
+  const { receipt, pending } = snapshot;
+  assert.equal(pending.kind, "approval");
+  assert.equal(pending.callId, "allowed");
+  await terminate(worker, "SIGKILL");
+  await writeFile(configFile, EMPTY_CONFIG.bytes);
+  await eventually(async () => {
+    const { rows } = await db.query(
+      `SELECT expires_at <= CLOCK_TIMESTAMP() AS expired FROM "${schema}".durable_leases WHERE harness_id = $1`,
+      [harnessId],
+    );
+    return rows[0]?.expired ? true : undefined;
+  });
+
+  const actor = await launch(harnessId, mock.url, {
+    VELA_APPROVAL_TOOLS: "bash", VELA_PI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir,
+  }, workspace);
+  const path = `/submissions/${receipt.submissionId}`;
+  assert.equal((await actor.api("/capabilities")).features.toolCallPolicy, undefined);
+  for (const toolCallPolicy of [{ matchAll: true }, { selectors: [] }, null]) {
+    assert.deepEqual(await actor.api("/submissions", { requestId: "fresh", prompt: "fresh", toolCallPolicy }, 400),
+      { error: "toolCallPolicy is not supported" });
+    assert.deepEqual(await actor.api("/submissions", { ...receipt, prompt: "duplicate", toolCallPolicy }, 202), receipt);
+  }
+  assert.deepEqual((await actor.waitPending(receipt.submissionId)).pendingInputs, [pending]);
+  await actor.api("/prepare-sleep", {});
+  await actor.api("/wake", {});
+  assert.deepEqual((await actor.waitPending(receipt.submissionId)).pendingInputs, [pending]);
+
+  const child = await actor.api(`${path}/input`, {
+    idempotencyKey: "child", kind: "message", payload: { text: "child" },
+  }, 202);
+  const approve = { idempotencyKey: "hook", kind: "approve", target: pending.id, payload: {} };
+  assert.deepEqual(await actor.api(`${path}/input`, approve, 202), await actor.api(`${path}/input`, approve, 202));
+  const human = (await actor.waitPending(receipt.submissionId)).pendingInputs[0];
+  assert.equal(human.kind, "tool_approval");
+  assert.equal(human.callId, pending.callId);
+  assert.notEqual(human.id, pending.id);
+  await actor.api(`${path}/input`, {
+    ...approve, idempotencyKey: "edit", target: human.id, payload: { arguments: { command: "true" } },
+  }, 400);
+  await actor.api(`${path}/input`, { ...approve, idempotencyKey: "human", target: human.id }, 202);
+  const done = await actor.waitDone(receipt.submissionId);
+  assert.equal(readFileSync(conversationFile(done, workspace, "allowed.txt"), "utf8"), "allowed");
+  const staticDenial = (await actor.api(`${path}/tools`)).tools.find(
+    (tool: { callId: string }) => tool.callId === "static-deny",
+  );
+  assert.equal(staticDenial?.diagnostics[0]?.code, "tool_denied");
+
+  const inherited = (await actor.waitPending(child.createdSubmissionId)).pendingInputs[0];
+  assert.equal(inherited.kind, "approval");
+  const childPath = `/submissions/${child.createdSubmissionId}`;
+  await actor.api(`${childPath}/input`, {
+    idempotencyKey: "deny", kind: "reject", target: inherited.id, payload: { reason: "policy denied" },
+  }, 202);
+  await actor.waitDone(child.createdSubmissionId);
+  assert.equal(existsSync(conversationFile(done, workspace, "denied.txt")), false);
+  const history = await actor.api(`${childPath}/tools`);
+  const denied = history.tools.find((tool: { callId: string }) => tool.callId === inherited.callId);
+  assert.equal(denied?.diagnostics[0]?.code, "tool_denied");
+  assert.deepEqual(denied?.arguments, {});
+
+  const plain = await actor.api("/submissions", { requestId: "fresh", prompt: "fresh" }, 202);
+  await actor.waitDone(plain.submissionId);
+  assert.equal(readFileSync(conversationFile(done, workspace, "plain.txt"), "utf8"), "plain");
+  await actor.stop();
 });
 
 test("approval gate: approve, replay/conflict, modified arguments, reject and expired error", { timeout: 60000 }, async () => {

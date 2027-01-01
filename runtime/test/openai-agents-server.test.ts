@@ -70,6 +70,14 @@ test("server exposes the protocol endpoints end to end", async () => {
     });
     assert.equal(submit.status, 202);
     const submissionId = (submit.body as { submissionId: number }).submissionId;
+    const withPolicy = (requestId: string, toolCallPolicy: unknown) => jsonFetch(`${base}/submissions`, {
+      method: "POST",
+      body: JSON.stringify({ requestId, prompt: "echo", toolCallPolicy }),
+    });
+    assert.deepEqual(await withPolicy("fresh-policy", { matchAll: true }), {
+      status: 400, body: { error: "toolCallPolicy is not supported" },
+    });
+    assert.deepEqual(await withPolicy("http-1", null), submit);
 
     // Consume the SSE stream until it ends.
     const stream = await fetch(`${base}/submissions/${submissionId}/stream`, {
