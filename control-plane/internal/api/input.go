@@ -445,7 +445,7 @@ func (a API) writeInputStoreError(c *gin.Context, request domain.Request, parsed
 		status, message, reason = http.StatusNotFound, "pending input not found", "target_not_found"
 	case errors.Is(err, domain.ErrInputKindMismatch):
 		status, message, reason = http.StatusBadRequest, err.Error(), "kind_mismatch"
-	case errors.Is(err, domain.ErrInputArgumentsOverride):
+	case errors.Is(err, domain.ErrInputArgumentsOverride), errors.Is(err, domain.ErrToolCallApprovalOverride):
 		status, message, reason = http.StatusBadRequest, err.Error(), "arguments_override_not_allowed"
 	case errors.Is(err, domain.ErrInputRequestTerminal), errors.Is(err, domain.ErrInputRequestNotAdmitted):
 		status, message, reason = http.StatusConflict, err.Error(), "request_not_admitted"

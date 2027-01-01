@@ -120,16 +120,17 @@ RETURNING claim_gen`, row.ID).Scan(&gen)
 	return evaluation, pending.Arguments, gen, tx.Commit(ctx)
 }
 
-func (s *Store) LookupToolCallCallback(ctx context.Context, id uuid.UUID) (policy.ToolCallEvaluation, error) {
+func (s *Store) LookupToolCallCallback(ctx context.Context, id uuid.UUID) (policy.ToolCallEvaluation, uuid.UUID, error) {
 	e := policy.ToolCallEvaluation{Key: policy.ToolCallDecisionKey{WaitID: id}}
+	var policyWaitID uuid.UUID
 	err := s.pool.QueryRow(ctx, `
-SELECT w.request_uuid, w.tenant_id, w.agent_id, p.hook_id, p.generation
+SELECT w.request_uuid, w.tenant_id, w.agent_id, p.hook_id, p.generation, e.policy_wait_id
 FROM vela.tool_call_evaluations e
 JOIN vela.request_waits w ON w.id = e.wait_id
 JOIN vela.request_tool_call_pins p ON p.request_id = w.request_uuid
 WHERE e.wait_id = $1 AND e.policy_wait_id IS NOT NULL`, id).Scan(
-		&e.Key.RequestID, &e.TenantID, &e.AgentID, &e.Key.HookID, &e.Key.Generation)
-	return e, err
+		&e.Key.RequestID, &e.TenantID, &e.AgentID, &e.Key.HookID, &e.Key.Generation, &policyWaitID)
+	return e, policyWaitID, err
 }
 
 func (s ToolCallEvaluations) TransactToolCall(ctx context.Context, tenantID string, key policy.ToolCallDecisionKey,
@@ -171,12 +172,12 @@ WHERE e.wait_id = $1 AND p.hook_id = $3 AND p.generation = $4`,
 	if s.ClaimGen == 0 && !policyWait.Valid {
 		return pgx.ErrNoRows
 	}
+	live := wait.State == "open" && request.Status == "admitted" && !request.CancelRequestedAt.Valid &&
+		request.ActorSubmissionID.Valid && request.ActorSubmissionID.Int64 == wait.SubmissionID.Int64
 	var previous *policy.ToolCallDecision
 	if saved.Decision != "" {
 		previous = &saved
-	} else if wait.State != "open" || request.Status != "admitted" || request.CancelRequestedAt.Valid ||
-		request.ActorSubmissionID.Int64 != wait.SubmissionID.Int64 ||
-		(s.ClaimGen != 0 && (s.ClaimGen != gen || !leaseValid)) {
+	} else if s.ClaimGen != 0 && (!live || s.ClaimGen != gen || !leaseValid) {
 		return policy.ErrToolCallDecisionConflict
 	}
 	hook, secret, err := s.toolCallHook(ctx, tx, q, tenantID, key)
@@ -184,11 +185,14 @@ WHERE e.wait_id = $1 AND p.hook_id = $3 AND p.generation = $4`,
 		return err
 	}
 	next, err := update(hook, secret, previous)
-	if err != nil || next == nil {
+	if err != nil {
 		return err
 	}
-	if previous != nil {
+	if (s.ClaimGen == 0 && (!live || previous != nil)) || (previous != nil && next != nil) {
 		return policy.ErrToolCallDecisionConflict
+	}
+	if next == nil {
+		return nil
 	}
 	switch next.Decision {
 	case "pending":

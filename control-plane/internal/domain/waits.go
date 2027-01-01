@@ -208,7 +208,8 @@ var (
 	// ErrInputKindMismatch means the input kind cannot resolve the wait kind.
 	ErrInputKindMismatch = errors.New("input kind does not match pending kind")
 	// ErrInputArgumentsOverride means a recovery approval attempted to change saved arguments.
-	ErrInputArgumentsOverride = errors.New("tool_recovery approval does not accept arguments")
+	ErrInputArgumentsOverride   = errors.New("tool_recovery approval does not accept arguments")
+	ErrToolCallApprovalOverride = errors.New("tool.call evaluated approval does not accept arguments")
 	// ErrInputRequestNotAdmitted means a no-target message cannot be sent to a
 	// request that has not been admitted to an Actor yet.
 	ErrInputRequestNotAdmitted = errors.New("request has not been submitted to an actor")

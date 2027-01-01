@@ -796,6 +796,12 @@ pending input `202` response. Strict JSON body (≤64 KiB):
   or settles the user request. Completed `policy_decision` waits are cleared
   (resolution/display) and do not alter request runtime observation state.
 
+For a `tool.call` action, the callback `id` is the signed webhook action ID.
+The callback must authenticate against the admission-pinned hook generation.
+It resolves the hook-only `approval` wait and queues runtime delivery. Tenant
+input cannot target this wait. A signed `require_approval` callback resolves
+as `deny` with `reason:"policy_invalid_response"` (see `docs/tool-policy.md`).
+
 When the pinned Actor is already ready, the control plane makes one bounded
 delivery attempt (using a detached write-back context so a client disconnect
 cannot leave the wait in `delivering` until lease expiry):

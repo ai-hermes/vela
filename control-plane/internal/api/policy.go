@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -44,7 +44,7 @@ type policyInputStore interface {
 	LookupInputReceipt(context.Context, string, uuid.UUID, string, string) (domain.TenantInputResult, bool, error)
 	FindPolicyDecisionByInputKey(context.Context, string, uuid.UUID, string) (domain.PolicyDecisionPending, bool, error)
 	CreatePolicyDecision(context.Context, domain.PolicyDecisionCreateParams) (domain.PolicyDecisionPending, error)
-	LookupSubmissionWaitForPolicy(context.Context, string, uuid.UUID, string) (domain.RequestWait, error)
+	LookupSubmissionWaitForPolicy(context.Context, string, uuid.UUID, string, string, json.RawMessage) (domain.RequestWait, error)
 	RecordRejectedInputReceipt(context.Context, string, uuid.UUID, uuid.UUID, domain.PolicyAction, int, string) error
 }
 
@@ -656,18 +656,15 @@ func (a API) validatePolicyInputTarget(ctx context.Context, store policyInputSto
 		if request.Status != "admitted" {
 			return nil, domain.ErrInputAlreadyResolved
 		}
-		wait, err := store.LookupSubmissionWaitForPolicy(ctx, request.TenantID, request.ID, parsed.Target)
+		wait, err := store.LookupSubmissionWaitForPolicy(ctx, request.TenantID, request.ID, parsed.Target, parsed.Kind, parsed.Payload)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, domain.ErrWaitTargetNotFound
 			}
-			return nil, fmt.Errorf("load target wait: %w", err)
+			return nil, err
 		}
 		if wait.State != "open" {
 			return nil, domain.ErrInputAlreadyResolved
-		}
-		if err := domain.ValidateWaitInput(wait.Kind, parsed.Kind, parsed.Payload); err != nil {
-			return nil, err
 		}
 		return &wait, nil
 	}
@@ -831,6 +828,9 @@ func (a API) resolvePolicyDecision(c *gin.Context) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
 		return
 	}
+	if a.resolveToolCallPolicyDecision(c, actionID, timestamp, signature, rawBody) {
+		return
+	}
 	store, ok := a.Store.(policyCallbackStore)
 	if !ok {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "policy decisions are unavailable"})
@@ -943,6 +943,49 @@ func (a API) resolvePolicyDecision(c *gin.Context) {
 		payload["reason"] = validated.Reason
 	}
 	c.JSON(http.StatusOK, payload)
+}
+
+func (a API) resolveToolCallPolicyDecision(c *gin.Context, actionID, timestamp, signature string, body []byte) bool {
+	id, err := uuid.Parse(actionID)
+	db, ok := a.Store.(*store.Store)
+	if !ok || err != nil || actionID != id.String() {
+		return false
+	}
+	ctx := c.Request.Context()
+	evaluation, waitID, err := db.LookupToolCallCallback(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "policy decision could not be resolved"})
+		return true
+	}
+	receipts := store.ToolCallEvaluations{Store: db, Keys: a.PolicyKeyRing}
+	decision, err := policy.ResolveToolCallCallback(ctx, receipts, evaluation, timestamp, signature, time.Now(), body)
+	switch {
+	case errors.Is(err, policy.ErrToolCallDecisionConflict):
+		c.JSON(http.StatusConflict, gin.H{"error": "policy decision already resolved"})
+	case errors.Is(err, pgx.ErrNoRows), policy.EvalErrorKind(err) == "policy_unavailable":
+		c.JSON(http.StatusNotFound, gin.H{"error": "policy decision not found"})
+	case policy.EvalErrorKind(err) == "invalid_signature":
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	case policy.EvalErrorKind(err) == "invalid_response":
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid policy decision"})
+	case err != nil:
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "policy decision could not be resolved"})
+	default:
+		audit.Log(a.logger(), "policy.decision.resolve", audit.ResultSuccess,
+			"tenant_id", evaluation.TenantID, "agent_id", evaluation.AgentID.String(),
+			"wait_id", waitID.String(), "policy_decision_id", actionID, "hook_id", evaluation.Key.HookID.String(),
+			"decision", decision.Decision, "source", "callback", "reason", decision.Reason)
+		response := gin.H{"id": actionID, "policyDecisionId": actionID, "waitId": waitID,
+			"requestId": evaluation.Key.RequestID, "decision": decision.Decision, "state": "resolved"}
+		if decision.Reason != "" {
+			response["reason"] = decision.Reason
+		}
+		c.JSON(http.StatusOK, response)
+	}
+	return true
 }
 
 func (a API) processResolvedPolicyWait(ctx context.Context, store policyCallbackStore, wait domain.RequestWait) {

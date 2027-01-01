@@ -215,8 +215,15 @@ func (h SubmissionInputHandler) deliver(ctx context.Context, wait domain.Request
 	if len(bytes.TrimSpace(payload)) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
+	key := "cpw:" + wait.ID.String()
+	if wait.Kind == "approval" {
+		if wait.SubmissionID == nil || *wait.SubmissionID != submissionID {
+			return permanentDelivery(errors.New("tool.call approval route changed"))
+		}
+		key = "tc:" + wait.ID.String() + ":hook"
+	}
 	runtime, _, err := h.deliverInput(ctx, request, submissionID, actor.InputRequest{
-		IdempotencyKey: "cpw:" + wait.ID.String(),
+		IdempotencyKey: key,
 		Target:         *wait.PendingID,
 		Kind:           *wait.ResolutionKind,
 		Payload:        payload,
