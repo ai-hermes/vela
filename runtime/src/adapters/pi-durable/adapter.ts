@@ -98,7 +98,10 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       })),
       artifactRetentionDays: retentionDays,
       configVerificationDir: configMode === "verify" ? configDir : undefined,
-      runBudgetPricing: env.VELA_RUN_BUDGET_PRICING === "1" ? { configDir } : undefined,
+      runBudgetPricing: env.VELA_RUN_BUDGET_PRICING === "1" || env.VELA_TEST_RUN_BUDGET === "1"
+        ? { configDir } : undefined,
+      runBudgetTestMode: env.VELA_TEST_RUN_BUDGET === "1",
+      runBudgetUnenforceable: env.VELA_TEST_RUN_BUDGET_UNENFORCEABLE === "1",
       toolAudit: options.toolAudit,
     });
     if (durablePending) {

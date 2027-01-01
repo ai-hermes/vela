@@ -51,6 +51,7 @@ import {
   derivePendingInputs,
   invalidatePendingInputs,
   isVelaPendingRecord,
+  ownerFromLive,
   pendingTombstoneKind,
   recordPendingTombstones,
   PendingInputReceiptDoc,
@@ -87,6 +88,9 @@ import { PiToolAuditSource } from "./adapters/pi-durable/tool-audit-source.js";
 import type { ToolAuditJournal } from "./tool-audit-journal.js";
 import { parseToolCallPolicy, TOOL_CALL_POLICY_UNSUPPORTED } from "./tool-call-policy.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
+import { parseRunBudgetConfig } from "./run-budget.js";
+import { inspectPiRunBudget, PiRunBudget, type PiRunBudgetSnapshot } from "./pi-run-budget.js";
+import { createPiRunBudgetExtension, wrapModelsWithRunBudget } from "./adapters/pi-durable/run-budget-extension.js";
 import { assertRuntimeMigrations } from "./migrate.js";
 import { hasToolRuntimeIdentity, type ToolRuntimeIdentity } from "./tool-context.js";
 import {
@@ -228,12 +232,14 @@ export function progressSnapshot(
   elapsed: ElapsedTracker,
   now: number,
   pendingInputs: readonly PendingInput[] = [],
+  reason?: string,
 ): ProgressSnapshot {
   const running = Array.isArray(live?.run?.inputs)
     && live.run.inputs.some((input) => Number(input) === submissionId);
   if (!running) {
     return {
       seq, submissionId, state: "waiting", thinking: "", text: "", tools: [],
+      ...(reason === undefined ? {} : { reason }),
       updatedAt: new Date(now).toISOString(),
     };
   }
@@ -303,6 +309,46 @@ export interface ProgressListeners {
   onEnd(): void;
 }
 
+function budgetSnapshotState(snapshot: PiRunBudgetSnapshot | undefined): Record<string, unknown> | undefined {
+  if (!snapshot?.budget) return undefined;
+  try { return JSON.parse(snapshot.budget) as Record<string, unknown>; } catch { return undefined; }
+}
+
+function budgetPendingInput(snapshot: PiRunBudgetSnapshot | undefined): PendingInput | undefined {
+  if (!snapshot || snapshot.terminal !== undefined) return undefined;
+  const state = budgetSnapshotState(snapshot);
+  const pending = state?.pending as
+    { id: string; current: ProtocolObject; ceiling: ProtocolObject; minimum: ProtocolObject } | undefined;
+  if (!pending) return undefined;
+  return {
+    id: pending.id,
+    kind: "budget",
+    callId: null,
+    name: "budget",
+    arguments: { current: pending.current, ceiling: pending.ceiling, minimum: pending.minimum },
+    createdAt: snapshot.waiting?.createdAt ?? Date.now(),
+    expiresAt: null,
+  };
+}
+
+function budgetChargeFromSnapshot(snapshot: PiRunBudgetSnapshot | undefined): ProtocolObject | undefined {
+  const state = budgetSnapshotState(snapshot);
+  if (!state) return undefined;
+  const charged = state.charged as { own?: { tokens?: string; cost?: string } } | undefined;
+  const own = charged?.own ?? {};
+  const out: Record<string, number | boolean> = { chargedTokens: Number(own.tokens ?? 0) };
+  if (state.costCoverageIncomplete === true) out.costCoverageIncomplete = true;
+  else out.chargedCostNanoUsd = Number(own.cost ?? 0);
+  return out as ProtocolObject;
+}
+
+function budgetTerminalReason(snapshot: PiRunBudgetSnapshot | undefined): string | undefined {
+  const reason = snapshot?.terminal?.reason;
+  if (reason === "budget_exhausted") return "budget_exhausted";
+  if (reason === "pricing_unavailable") return "pricing_unavailable";
+  return undefined;
+}
+
 const STREAM_STATUS_POLL_MS = 300;
 const STREAM_WATCH_RETRY_MS = 100;
 
@@ -324,6 +370,7 @@ export class ProgressFeed {
   private queuedLive?: Readonly<LiveState>;
   private flushing = false;
   private pendingEmission: Promise<void> = Promise.resolve();
+  private finalReason?: string;
 
   constructor(
     private readonly h: Harness,
@@ -332,6 +379,8 @@ export class ProgressFeed {
     private readonly submissionId: number,
     private terminal: boolean,
     private readonly derivePending: boolean = true,
+    private readonly budgetPending?: () => Promise<PendingInput[]>,
+    private readonly terminalReason?: () => Promise<string | undefined>,
   ) {}
 
   start(listeners: ProgressListeners): void {
@@ -354,6 +403,9 @@ export class ProgressFeed {
     try {
       const live = await this.readLive();
       if (this.state !== "active") return;
+      if (this.terminal) {
+        this.finalReason = await this.terminalReason?.().catch(() => undefined);
+      }
       this.emit(live ?? ({} as Readonly<LiveState>));
       if (this.terminal) {
         await this.pendingEmission;
@@ -395,6 +447,9 @@ export class ProgressFeed {
               pending = [];
             }
           }
+          if (this.budgetPending) {
+            try { pending = [...pending, ...(await this.budgetPending())]; } catch { /* best effort */ }
+          }
           if (this.isStopped() || !this.listeners) break;
           await this.emitNow(queued, pending);
         }
@@ -413,8 +468,9 @@ export class ProgressFeed {
       this.elapsed,
       Date.now(),
       pendingInputs,
+      this.finalReason,
     );
-    if (snapshot.state === "waiting" && this.sawRunning) {
+    if (snapshot.state === "waiting" && this.sawRunning && this.finalReason === undefined) {
       // The run this connection was following has ended. Do not flash "waiting"
       // after the answer: keep the last running snapshot until the status poll
       // closes the stream (the terminal request frame is authoritative).
@@ -461,6 +517,10 @@ export class ProgressFeed {
       if (record.status === "done" || record.status === "unanswered") {
         await this.finish(true);
         return;
+      }
+      if (this.budgetPending) {
+        const live = await this.readLive();
+        if (live && this.state === "active") this.emit(live, true);
       }
     } catch {
       // Transient read errors are retried until the stream closes.
@@ -519,10 +579,12 @@ export class ProgressFeed {
     this.clearTimers();
     if (sendFinal) {
       try {
+        if (this.terminalReason) {
+          this.finalReason = await this.terminalReason().catch(() => undefined);
+        }
         const live = await this.readLive();
         if (this.isStopped()) return;
-        if (live) this.emit(live, true);
-        else if (this.lastLiveSignature === undefined) this.emit({} as Readonly<LiveState>, true);
+        this.emit(live ?? ({} as Readonly<LiveState>), true);
       } catch { /* best effort final snapshot */ }
     }
     try { await this.pendingEmission; } catch { /* best effort */ }
@@ -765,6 +827,8 @@ export class AgentRuntime {
     artifactRetentionDays?: number;
     configVerificationDir?: string;
     runBudgetPricing?: { configDir: string };
+    runBudgetTestMode?: boolean;
+    runBudgetUnenforceable?: boolean;
     toolAudit?: ToolAuditJournal;
   }) {
     const retentionDays = options.artifactRetentionDays ?? artifactRetentionDays();
@@ -813,6 +877,11 @@ export class AgentRuntime {
           dependencies.registry, new Map(), approvalTools, durablePending, () => this.harness,
         ));
         this.toolAudit?.install(dependencies.registry, () => this.harness);
+        if (this.options.runBudgetTestMode === true) {
+          dependencies.registry.install(createPiRunBudgetExtension(() => this.harness, {
+            unenforceable: this.options.runBudgetUnenforceable === true,
+          }));
+        }
         return dependencies;
       }
       const models = createModels();
@@ -829,6 +898,11 @@ export class AgentRuntime {
       const registry = await createProductionRegistry({ durablePending, mcp, toolScope });
       registry.install(createPiToolPolicyExtension(registry, aliases, approvalTools, durablePending, () => this.harness));
       this.toolAudit?.install(registry, () => this.harness);
+      if (this.options.runBudgetTestMode === true) {
+        registry.install(createPiRunBudgetExtension(() => this.harness, {
+          unenforceable: this.options.runBudgetUnenforceable === true,
+        }));
+      }
       return { models, registry };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
@@ -870,8 +944,14 @@ export class AgentRuntime {
         try {
           const dependencies = await this.dependencyBundle(selection);
           dependencies.registry.install(submissionConfigExtension);
+          const modelsForHarness = this.options.runBudgetTestMode === true
+            ? wrapModelsWithRunBudget(dependencies.models, () => this.harness, {
+                unenforceable: this.options.runBudgetUnenforceable === true,
+              })
+            : dependencies.models;
           harness = await Harness.open(storage, {
             ...dependencies,
+            models: modelsForHarness,
             env: (target) => environments.get(target),
           }, ctx);
         } catch (error) {
@@ -1020,6 +1100,14 @@ export class AgentRuntime {
         const snapshot = await loadPricingSnapshot(pricing, this.options.runBudgetPricing);
         if (!snapshot.ok) throw new HttpError(400, errorMessage);
         pricingSnapshot = { ...pricing, bytesBase64: snapshot.bytes.toString("base64") };
+        if (this.options.runBudgetTestMode === true) {
+          if (pricingSnapshot === undefined) throw new HttpError(400, errorMessage);
+          try {
+            pricingSnapshot.runBudget = parseRunBudgetConfig(runBudget);
+          } catch {
+            throw new HttpError(400, "invalid runBudget");
+          }
+        }
       }
       const conversation = aggregateId === DEFAULT_AGGREGATE_ID
         ? await h.root(ctx)
@@ -1151,6 +1239,13 @@ export class AgentRuntime {
       const sub = await h.submission(id as SubmissionId, ctx);
       if (!sub) throw new HttpError(404, "Unknown submission");
       const record = await sub.status(ctx);
+      const budgetSnap = await inspectPiRunBudget(h, id, ctx);
+      const budgetTerminal = budgetTerminalReason(budgetSnap);
+      const budgetPending = budgetPendingInput(budgetSnap);
+      const budgetCharge = budgetChargeFromSnapshot(budgetSnap);
+      const effectiveStatus = budgetTerminal !== undefined ? "unanswered"
+        : budgetPending !== undefined && (record.status === "done" || record.status === "unanswered")
+          ? "placed" : record.status;
       const storedConfig = await h.snapshot(SubmissionConfigDoc, String(id), ctx);
       const config = storedConfig && !storedConfig.steer && storedConfig.revisionId && storedConfig.digest
         ? { revisionId: storedConfig.revisionId, digest: storedConfig.digest }
@@ -1159,9 +1254,21 @@ export class AgentRuntime {
         ...record,
         ...(config === undefined ? {} : { config }),
       };
+      if (budgetTerminal !== undefined) {
+        out.status = "unanswered";
+        out.answer = null;
+        out.reason = budgetTerminal;
+        delete out.answerEntry;
+      } else if (effectiveStatus !== record.status) {
+        out.status = effectiveStatus;
+        out.answer = null;
+        delete out.reason;
+        delete out.answerEntry;
+      }
+      if (budgetCharge !== undefined) out.budgetCharge = budgetCharge;
       // D3a §4.1: only artifacts this submission published itself (never child-result refs).
       out.artifacts = (await listPublishedArtifacts(h, id, ctx)).map(publishedArtifactRef);
-      if (record.status === "done" || record.status === "unanswered") {
+      if (effectiveStatus === "done" || effectiveStatus === "unanswered") {
         if (this.retentionDays > 0 && (out.artifacts as unknown[]).length > 0) {
           try {
             await artifactTerminalAt(h, id, ctx);
@@ -1174,19 +1281,24 @@ export class AgentRuntime {
         invalidatePendingInputs(h, id);
       } else {
         let pendingCount = 0;
+        let pendingList: PendingInput[] = [];
         if (this.pendingDerivationEnabled()) {
           const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
-          pendingCount = pending.length;
-          if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
+          pendingList = pending.map((entry) => entry.pending);
         }
+        if (budgetPending !== undefined) pendingList.push(budgetPending);
+        pendingCount = pendingList.length;
+        if (pendingList.length > 0) out.pendingInputs = pendingList;
         const live = await h.snapshot(LiveDoc, record.conversationId, ctx);
-        out.state = liveSubmissionState(live, id, pendingCount);
+        let state = liveSubmissionState(live, id, pendingCount);
+        if (budgetPending !== undefined && state === "waiting") state = "interrupted";
+        out.state = state;
       }
-      if (record.status === "done" && record.type === "input") {
+      if (effectiveStatus === "done" && record.type === "input" && record.answer !== undefined) {
         const answer = await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx);
         out.answerEntry = answer;
       }
-      if (record.status === "done" && record.type === "input"
+      if (effectiveStatus === "done" && record.type === "input"
         && record.entry !== undefined && record.answer !== undefined) {
         // Final usage is only attributed for answered submissions: an
         // unanswered run may share its transcript span with merged follow-up
@@ -1486,6 +1598,23 @@ export class AgentRuntime {
         return await this.injectMessage(h, id, Number(record.conversationId), request, digest, ctx);
       }
       if (target === undefined) throw new HttpError(400, "target is required");
+      const budgetSnap = await inspectPiRunBudget(h, id, ctx);
+      const budgetState = budgetSnapshotState(budgetSnap);
+      const budgetPending = budgetState?.pending as { id?: string } | undefined;
+      const budgetReceipts = budgetSnap?.receipts ?? {};
+      const budgetReceiptMatch = Object.prototype.hasOwnProperty.call(budgetReceipts, request.idempotencyKey)
+        || Object.values(budgetReceipts).some((entry) => entry?.target === target);
+      if (budgetSnap !== undefined && (budgetPending?.id === target || budgetReceiptMatch)) {
+        const gate = PiRunBudget.forSubmission(h, id, ctx);
+        const result = await gate.resolveInput(request);
+        if (result.status !== 202) {
+          if (result.status === 404) throw new HttpError(404, "pending input not found");
+          if (result.status === 409) throw new HttpError(409, "input already resolved");
+          throw new HttpError(400, "invalid budget input");
+        }
+        invalidatePendingInputs(h, id);
+        return { inputId: result.inputId };
+      }
       const derived = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
       const match = derived.find((entry) => entry.pending.id === target);
       if (!match) {
@@ -1518,6 +1647,18 @@ export class AgentRuntime {
       }
       if (match.pendingKind === "approval" && request.kind === "error" && request.payload.code !== "expired") {
         throw new HttpError(400, "input kind error does not match pending kind approval");
+      }
+      if (match.pendingKind === "subagent_call") {
+        const budgetSnap = await inspectPiRunBudget(h, id, ctx);
+        if (budgetSnap !== undefined) {
+          const gate = PiRunBudget.forSubmission(h, id, ctx);
+          const payload = request.payload as { budgetSettlement?: { chargedTokens?: number; chargedCostNanoUsd?: number } };
+          try {
+            await gate.settleChild(match.pending.id, payload.budgetSettlement);
+          } catch {
+            throw new HttpError(400, "invalid budget settlement");
+          }
+        }
       }
       if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
         throw new HttpError(409, "input already resolved");
@@ -1570,8 +1711,18 @@ export class AgentRuntime {
       const record = await sub.status(ctx);
       const terminal = record.status === "done" || record.status === "unanswered";
       if (terminal) invalidatePendingInputs(h, id);
+      const budgetPendingFn = this.options.runBudgetTestMode === true
+        ? async () => {
+            const pending = budgetPendingInput(await inspectPiRunBudget(h, id, ctx));
+            return pending === undefined ? [] : [pending];
+          }
+        : undefined;
+      const terminalReasonFn = this.options.runBudgetTestMode === true
+        ? async () => budgetTerminalReason(await inspectPiRunBudget(h, id, ctx))
+        : undefined;
       return new ProgressFeed(
         h, sub, record.conversationId, id, terminal, !terminal && this.pendingDerivationEnabled(),
+        budgetPendingFn, terminalReasonFn,
       );
     });
   }
@@ -1678,6 +1829,7 @@ export class AgentRuntime {
       for (;;) {
         const inspection = await h.inspect(ctx);
         let activeWork = false;
+        let budgetWaiting = false;
         for (const task of inspection.tasks) {
           const status = task.record.state.status;
           if (status !== "running" && status !== "pending") continue;
@@ -1687,12 +1839,26 @@ export class AgentRuntime {
             && checkpoint?.phase === "call"
             && isVelaPendingRecord(task.record);
           if (!recheckingGate) {
+            if (this.options.runBudgetTestMode === true) {
+              const live = await h.snapshot(LiveDoc, task.record.conversationId, ctx);
+              const owner = ownerFromLive(live);
+              const pending = owner === null ? undefined
+                : budgetPendingInput(await inspectPiRunBudget(h, owner, ctx));
+              if (pending !== undefined) {
+                budgetWaiting = true;
+                continue;
+              }
+            }
             activeWork = true;
             break;
           }
         }
         if (activeWork) {
           throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+        }
+        if (budgetWaiting) {
+          this.state = "sleeping";
+          return this.health();
         }
         const wake = h.wake();
         if (!wake.active) {

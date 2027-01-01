@@ -15,6 +15,12 @@ const BudgetDoc = defineDocFamily<{ snapshot: string }, null>({
 });
 
 type Terminal = { status: "unanswered"; reason: "budget_exhausted" | "pricing_unavailable"; firstExhaustion: boolean };
+export async function inspectPiRunBudget(
+  harness: Pick<Harness, "snapshot">, submissionId: number, context: ChordContext,
+): Promise<PiRunBudgetSnapshot | undefined> {
+  const doc = await harness.snapshot(BudgetDoc, String(submissionId), context);
+  return doc?.snapshot ? JSON.parse(doc.snapshot) as PiRunBudgetSnapshot : undefined;
+}
 type Finished = { status: "completed"; message: AssistantMessage }
   | { status: "interrupted"; message?: AssistantMessage } | Terminal;
 type Waiting = { callId: string; createdAt: number };
@@ -108,7 +114,81 @@ export class PiRunBudget {
       limits: run.limits, generation: run.generation, charged: run.ownCharge, boundViolation: run.boundViolation,
       pending: run.pending && this.pendingView(run.pending, state.waiting!),
       terminalReason: state.terminal?.reason,
+      activeCallId: state.active?.id,
     }));
+  }
+
+  activeCallId() {
+    return this.transact((state) => state.active?.id);
+  }
+
+  takeResumeMessage() {
+    return this.transact((state) => {
+      const message = state.resumeMessage;
+      delete state.resumeMessage;
+      return message;
+    });
+  }
+
+  pendingWire() {
+    return this.transact((state, run) => {
+      const pending = run.pending;
+      if (!pending) return undefined;
+      return {
+        id: pending.id,
+        arguments: { current: pending.current, ceiling: pending.ceiling, minimum: pending.minimum },
+        createdAt: state.waiting?.createdAt ?? Date.now(),
+      };
+    });
+  }
+
+  beginModel(
+    callId: string,
+    model: Pick<Model<Api>, "provider" | "id" | "maxTokens">,
+    messages: readonly string[],
+    toolSchemas: readonly string[],
+    bounds: ModelBudgetRequest["bounds"],
+  ) {
+    return this.transact((state, run) => {
+      const existing = retained(state.turns, callId);
+      if (existing) return replay(existing);
+      if (state.terminal) return replay(state.terminal);
+      if (state.active) return { status: "in_flight" } as const;
+      const pending = run.pending;
+      if (pending) return { status: "budget_pending", pending: this.pendingWireView(pending, state.waiting!), firstExhaustion: false } as const;
+      if (run.limits.maxTokens === undefined && !lookupPrice(state.prices, model.provider, model.id)) {
+        state.terminal = { status: "unanswered", reason: "pricing_unavailable", firstExhaustion: false };
+        return state.terminal;
+      }
+      const result = run.reserveModel({
+        callId, pendingId: `budget-${run.generation}`, provider: model.provider, model: model.id,
+        messages, toolSchemas, bounds,
+      });
+      switch (result.status) {
+        case "allowed":
+          state.active = { id: callId, clipped: result.maxOutputTokens < (bounds?.maxOutputTokens ?? result.maxOutputTokens) };
+          if (result.missingPriceWarning) console.warn(JSON.stringify({ event: "run_budget_pricing_unavailable", provider: model.provider, model: model.id }));
+          return result;
+        case "budget_pending":
+          state.waiting = { callId, createdAt: Date.now() };
+          if (result.firstExhaustion) console.warn(JSON.stringify({ event: "vela_run_budget_exhausted_total", value: 1 }));
+          return { ...result, pending: this.pendingWireView(result.pending, state.waiting) };
+        case "budget_exhausted":
+          state.terminal = { status: "unanswered", reason: "budget_exhausted", firstExhaustion: result.firstExhaustion };
+          if (result.firstExhaustion) console.warn(JSON.stringify({ event: "vela_run_budget_exhausted_total", value: 1 }));
+          return state.terminal;
+        default:
+          return result;
+      }
+    });
+  }
+
+  completeTurn(callId: string, message: AssistantMessage) {
+    return this.finish(callId, message);
+  }
+
+  private pendingWireView(pending: NonNullable<RunBudget["pending"]>, _waiting: Waiting) {
+    return { id: pending.id, current: pending.current, ceiling: pending.ceiling, minimum: pending.minimum };
   }
 
   private transact<T>(update: (state: PiRunBudgetSnapshot, run: RunBudget) => T) {
@@ -149,9 +229,12 @@ export class PiRunBudget {
           return { ...result, prepared: prepared! };
         case "budget_pending":
           state.waiting = { callId, createdAt: Date.now() };
+          if (result.firstExhaustion) console.warn(JSON.stringify({ event: "vela_run_budget_exhausted_total", value: 1 }));
           return { ...result, pending: this.pendingView(result.pending, state.waiting) };
         case "budget_exhausted":
-          return state.terminal = { status: "unanswered", reason: "budget_exhausted", firstExhaustion: result.firstExhaustion };
+          state.terminal = { status: "unanswered", reason: "budget_exhausted", firstExhaustion: result.firstExhaustion };
+          if (result.firstExhaustion) console.warn(JSON.stringify({ event: "vela_run_budget_exhausted_total", value: 1 }));
+          return state.terminal;
         default:
           return result;
       }
@@ -186,6 +269,17 @@ export class PiRunBudget {
   /** Call only after fencing the previous executor. Recovery never resends an in-flight attempt. */
   recoverTurn(callId: string) {
     return this.finish(callId);
+  }
+
+  reserveChild(pendingId: string) {
+    return this.transact((state, run) => run.reserveChild(pendingId));
+  }
+
+  settleChild(pendingId: string, settlement?: { chargedTokens?: number; chargedCostNanoUsd?: number }) {
+    return this.transact((_state, run) => {
+      run.settleChild(pendingId, settlement);
+      return true;
+    });
   }
 
   resolveInput(input: InputRequest) {
@@ -226,8 +320,9 @@ export class PiRunBudget {
       const settled = run.settleModel(callId, outcome(message));
       let result: Finished;
       if (settled.status === "budget_exhausted" || (state.active.clipped && message?.stopReason === "length")) {
-        result = state.terminal = { status: "unanswered", reason: "budget_exhausted",
-          firstExhaustion: settled.status === "budget_exhausted" ? settled.firstExhaustion : !state.waiting };
+        const firstExhaustion = settled.status === "budget_exhausted" ? settled.firstExhaustion : !state.waiting;
+        result = state.terminal = { status: "unanswered", reason: "budget_exhausted", firstExhaustion };
+        if (firstExhaustion) console.warn(JSON.stringify({ event: "vela_run_budget_exhausted_total", value: 1 }));
       } else if (message && ["stop", "length", "toolUse"].includes(message.stopReason)) {
         result = { status: "completed", message };
       } else {

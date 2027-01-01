@@ -79,6 +79,7 @@ export type PendingSignalValue = {
 /** Task memo holding the ownership + presentation snapshot of a gated approval call. */
 export const PENDING_META_MEMO = "vela.pending-meta";
 const HOOK_META_MEMO = "vela.tool-call-hook";
+const BUDGET_RESERVATION_MEMO = "vela.budget-reservation";
 export const TOOL_CALL_HOOK_BLOCK = "vela.tool-call-policy:";
 
 export type PendingMeta = {
@@ -435,6 +436,8 @@ async function pendingFromRecord(
     const question = typeof args.question === "string" ? args.question : typeof args.text === "string" ? args.text : "";
     summary = question === "" ? "clarification requested" : question;
   }
+  const rawReservation = record.memos?.[BUDGET_RESERVATION_MEMO];
+  const budgetReservation = isPlainObject(rawReservation) ? toProtocolObject(rawReservation) : undefined;
   return {
     ...base,
     callId,
@@ -442,6 +445,7 @@ async function pendingFromRecord(
     arguments: args,
     summary: boundedSummary(summary),
     createdAt,
+    ...(budgetReservation === undefined ? {} : { budgetReservation }),
   };
 }
 
