@@ -141,6 +141,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `lastError` | string | Human-readable message. **Not** a terminal signal on its own (section 7). |
 | `waiting` | boolean | **New.** True when the request has any `open` wait (approval, clarification, sub-agent call, event, ...). Unrelated to progress `state:"waiting"`; a waiting request stays `status: "admitted"`. Present in list, detail, and SSE request frames. |
 | `pendingInputs` | array | **New.** Open `submission_input` waits. Present only in `GET /v1/requests/:id` and SSE `event: request` frames (not list items). Each item carries the runtime display snapshot (`id`, `kind`, `callId`, `name`, `arguments`, `summary`, `createdAt`, `expiresAt`) plus `deadlineAt` (control-plane deadline), optional `childRequestId` (sub-agent calls), and optional `lastRejection` (last runtime rejection message after a user input was rejected and the wait reopened; cleared on accept/clear). |
+| `rollbackNotices` | array | **New (additive, P3c2).** Control-plane notices produced by a guarded Revert (§3.4 of `docs/actor-delivery.md`). Present only on `GET /v1/requests/:id` and `request` SSE frames when non-empty; omitted from list items and callback payloads. Each item is `{receiptId?, waitId?, createdSubmissionId?, reason}` with only the applicable `receiptId`, `waitId`, and `createdSubmissionId` present, and `reason` one of `workspace_rollback` or `snapshot_rollback`. Appending a notice advances `updatedAt`; notices appended after the request is terminal remain readable from `GET /v1/requests/:id` and do not re-emit callbacks. |
 | `parentRequestId` | uuid | **New.** Present on child requests (`origin = "subagent"`). |
 | `tokensUsed` | integer | **New (additive).** In parent-filtered list items, the request's own observed input plus output tokens, excluding descendants. Omitted when no positive usage has been recorded. |
 | `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
@@ -152,8 +153,9 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `createdAt` / `updatedAt` | timestamp | |
 
 `status` is one of the four values above; there are no other states. Wait
-changes (open/resolved/accepted/void/`lastRejection`) bump `updatedAt` in the
-same transaction so SSE versioning and `Last-Event-ID` see them.
+changes (open/resolved/accepted/void/`lastRejection`) and newly persisted
+`rollbackNotices` bump `updatedAt` in the same transaction so SSE versioning
+and `Last-Event-ID` see them.
 
 Subagent children are ordinary requests exposed through the same endpoints: a
 `subagent_call` pending opens a child request in the same transaction with
@@ -224,11 +226,14 @@ completion, or other failure such as `cancel_unconfirmed` omits the field.
 | `kind` | Source | `reason` |
 | --- | --- | --- |
 | `unanswered` | `result.status = "unanswered"` | `result.reason`, or `"unspecified"` |
-| `unknown_submission` | `result.status = "unknown_submission"` | omitted |
+| `unknown_submission` | `result.status = "unknown_submission"` | omitted, or `"snapshot_rollback"` when the loss was confirmed during a snapshot Revert |
 | `actor_failed` | Proposed #186 budget dispatch failure. The Actor lacks the required capability or cannot load the pinned pricing snapshot. | `"budget_unsupported"` |
 | `actor_failed` | any other failed row | omitted |
 
 The Actor's `detail` payload is never exposed; it stays in operator logs.
+`unknown_submission` surfaces `reason: "snapshot_rollback"` only when the
+control plane settled the request after confirming the restored snapshot lost
+the submission; otherwise `reason` stays omitted.
 
 ## 4. Endpoints
 
@@ -1689,18 +1694,21 @@ Migration 004 adds the `aggregate_id` column and these indexes.
   `EventSource` cannot send `Last-Event-ID` explicitly or custom headers.
 - Two event types share the stream:
   - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
-    (same object as the detail response, without `prompt`; includes `waiting`
-    and `pendingInputs`; terminal frames also include the settlement-time
-    `producedArtifacts` snapshot). Status/wait snapshots; wait open/resolved/accepted/
-    void/`lastRejection` changes bump `updatedAt` and emit a new frame. The
-    terminal `completed` / `failed` frame is authoritative for `answer` and
-    `failure`.
+    (same object as the detail response, without `prompt`; includes `waiting`,
+    `pendingInputs`, and non-empty `rollbackNotices`; terminal frames also
+    include the settlement-time `producedArtifacts` snapshot). Status/wait
+    snapshots; wait open/resolved/accepted/void/`lastRejection` changes and
+    appended rollback notices bump `updatedAt` and emit a new frame while the
+    stream is open. The terminal `completed` / `failed` frame is authoritative
+    for `answer` and `failure`.
   - `event: progress`, `data: <Progress snapshot>` (below). Live progress of the
     in-flight generation.
 - `: keepalive` comment every 15 seconds.
 - The stream ends when the request reaches `completed` or `failed`. Request
   state changes are pushed promptly via PostgreSQL notifications, backed by a
-  low-frequency fallback poll and the 15-second heartbeat. The server
+  low-frequency fallback poll and the 15-second heartbeat. Rollback notices
+  appended after the terminal frame closes the stream remain readable from
+  `GET /v1/requests/:id` detail. The server
   re-authenticates on every notification, fallback poll, and heartbeat, and
   closes the stream within a few seconds when the bearer key is revoked or the
   cookie session expires/is revoked (including its tenant API key being

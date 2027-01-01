@@ -50,7 +50,7 @@ func TestOpenAPIEndpointAndDocument(t *testing.T) {
 	schemas, _ := components["schemas"].(map[string]any)
 	for _, schema := range []string{
 		"Error", "Request", "Agent", "Binding", "AggregateBinding", "ActorBindingLookup", "Tenant", "APIKey",
-		"Answer", "Failure", "Registration", "TenantLoginResponse", "SessionResponse", "Progress",
+		"Answer", "Failure", "RollbackNotice", "Registration", "TenantLoginResponse", "SessionResponse", "Progress",
 		"ToolCallRecord", "ToolHistoryResponse", "CancelRequest", "CancelResponse",
 		"EmergencyRecoveryRequest", "EmergencyRecovery", "EmergencyRecoveryResponse",
 		"PendingInput", "InputRequest", "InputResponse", "EventRequest", "EventResponse",

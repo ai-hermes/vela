@@ -71,6 +71,7 @@ var FileNames = []string{
 	"056_tool_call_evaluations.sql",
 	"057_revision_restore.sql",
 	"058_config_switch_takeovers.sql",
+	"059_request_rollback_notices.sql",
 }
 
-const Version = 58
+const Version = 59
