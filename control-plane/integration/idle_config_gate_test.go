@@ -25,7 +25,7 @@ import (
 // Only the metadata RPCs are implemented, so unexpected lifecycle calls fail.
 type idleConfigAte struct {
 	provision.AteAPI
-	legacyReads, transientReads atomic.Int32
+	legacyReads, transientReads, compatibleReads atomic.Int32
 }
 
 func (*idleConfigAte) GetActor(_ context.Context, space, name string) (ateapi.Actor, error) {
@@ -44,6 +44,7 @@ func (a *idleConfigAte) GetActorTemplate(_ context.Context, space, name string) 
 		a.transientReads.Add(1)
 		return nil, errors.New("temporary template lookup failure")
 	case "vela-runtime/actual-compatible":
+		a.compatibleReads.Add(1)
 		return &pb.ActorTemplate{
 			Volumes: []*pb.Volume{{Name: ateapi.ConfigVolumeName, Image: &pb.ImageVolumeSource{Reference: "placeholder"}}},
 			Containers: []*pb.Container{{Name: "runtime", VolumeMounts: []*pb.VolumeMount{
@@ -84,7 +85,7 @@ func TestIdleConfigGateRevalidatesThePinnedTemplateWithoutWake(t *testing.T) {
 	env.provisioner.Ate = ate
 	planner := worker.ConfigReconciler{
 		Store: env.db, Logger: env.logger, Profiles: map[string]actor.Profile{"substrate": {SubstrateVersion: fork}},
-		CheckTemplate: env.provisioner.ConfigTemplateCompatible,
+		CheckTemplate: env.provisioner.ConfigTemplateCompatible, TemplateRecheckInterval: time.Minute,
 	}
 	if err := planner.Reconcile(ctx); err != nil {
 		t.Fatal(err)
@@ -113,8 +114,9 @@ func TestIdleConfigGateRevalidatesThePinnedTemplateWithoutWake(t *testing.T) {
 	if err := planner.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ate.legacyReads.Load() != 1 || ate.transientReads.Load() != 1 {
-		t.Fatalf("unexpected retries: legacy=%d transient=%d", ate.legacyReads.Load(), ate.transientReads.Load())
+	if ate.legacyReads.Load() != 1 || ate.transientReads.Load() != 1 || ate.compatibleReads.Load() != 1 {
+		t.Fatalf("unexpected template reads: legacy=%d transient=%d compatible=%d",
+			ate.legacyReads.Load(), ate.transientReads.Load(), ate.compatibleReads.Load())
 	}
 }
 

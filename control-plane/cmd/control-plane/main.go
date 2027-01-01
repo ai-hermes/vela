@@ -274,7 +274,8 @@ func main() {
 		}
 		reconciler := &worker.Reconciler{
 			Config: &worker.ConfigReconciler{Store: db, Publisher: publisher, Skills: materializer, Logger: logger,
-				Profiles: profiles, CheckTemplate: provisioner.ConfigTemplateCompatible, BaseStale: provisioner.ConfigBaseStale},
+				Profiles: profiles, CheckTemplate: provisioner.ConfigTemplateCompatible, BaseStale: provisioner.ConfigBaseStale,
+				TemplateRecheckInterval: cfg.ConfigTemplateRecheckInterval},
 			Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger,
 			HarvestTimeout: cfg.HarvestTimeout, HarvestSteps: harvestSteps,
 			ToolCalls: &worker.ToolCallEvaluator{Store: db, Keys: policyKeyRing, Client: policy.NewHTTPClient(cfg.PolicyAllowlist)},

@@ -18,17 +18,32 @@ import (
 )
 
 type ConfigReconciler struct {
-	Store         *store.Store
-	Publisher     *registry.Publisher
-	Skills        *skills.Materializer
-	Logger        *slog.Logger
-	Profiles      map[string]actor.Profile
-	CheckTemplate func(context.Context, domain.Binding) (bool, error)
-	BaseStale     func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error)
-	cursor        uuid.UUID
+	Store                   *store.Store
+	Publisher               *registry.Publisher
+	Skills                  *skills.Materializer
+	Logger                  *slog.Logger
+	Profiles                map[string]actor.Profile
+	CheckTemplate           func(context.Context, domain.Binding) (bool, error)
+	TemplateRecheckInterval time.Duration
+	BaseStale               func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error)
+	cursor                  uuid.UUID
+
+	templateMu     sync.Mutex
+	templateChecks map[store.AssignmentKey]configTemplateCheck
+	nextCheckSweep time.Time
+}
+
+type configTemplateCheck struct {
+	gate    domain.BindingConfigGate
+	epoch   int64
+	expires time.Time
 }
 
 func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
+	if r.CheckTemplate == nil {
+		return errors.New("config reconciler requires an Actor template check")
+	}
+	r.sweepTemplateChecks(time.Now())
 	const batch = 4
 	ids, err := r.Store.ListConfigReconcileBindings(ctx, r.cursor, batch)
 	if err != nil {
@@ -86,7 +101,7 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	}
 	work, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
-	compatible, err := r.CheckTemplate(work, b)
+	compatible, err := r.checkTemplate(work, b, gate, epoch, time.Now())
 	if err != nil {
 		return errors.Join(err, r.Store.SaveConfigPlan(ctx, lease, rev.Digest, nil,
 			store.AssignmentRetryWait, "config template inspection unavailable", version, epoch))
@@ -109,6 +124,46 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 		status = store.AssignmentReady
 	}
 	return r.Store.SaveConfigPlan(ctx, lease, rev.Digest, append([]string{}, decision.Desired...), status, reason, version, epoch)
+}
+
+func (r *ConfigReconciler) checkTemplate(ctx context.Context, b domain.Binding, gate domain.BindingConfigGate, epoch int64, now time.Time) (bool, error) {
+	if r.TemplateRecheckInterval <= 0 {
+		return r.CheckTemplate(ctx, b)
+	}
+	key := store.AssignmentKey{BindingID: b.ID, ActorUID: b.ActorUID}
+	r.templateMu.Lock()
+	checked := r.templateChecks[key]
+	r.templateMu.Unlock()
+	if now.Before(checked.expires) && checked.epoch == epoch &&
+		checked.gate.Mode == gate.Mode && checked.gate.SubstrateVersion == gate.SubstrateVersion &&
+		checked.gate.MeasuredAt.Equal(gate.MeasuredAt) {
+		return true, nil
+	}
+	compatible, err := r.CheckTemplate(ctx, b)
+	if err != nil || !compatible {
+		return compatible, err
+	}
+	r.templateMu.Lock()
+	defer r.templateMu.Unlock()
+	if r.templateChecks == nil {
+		r.templateChecks = make(map[store.AssignmentKey]configTemplateCheck)
+	}
+	r.templateChecks[key] = configTemplateCheck{gate: gate, epoch: epoch, expires: now.Add(r.TemplateRecheckInterval)}
+	return true, nil
+}
+
+func (r *ConfigReconciler) sweepTemplateChecks(now time.Time) {
+	r.templateMu.Lock()
+	defer r.templateMu.Unlock()
+	if now.Before(r.nextCheckSweep) {
+		return
+	}
+	for key, checked := range r.templateChecks {
+		if !now.Before(checked.expires) {
+			delete(r.templateChecks, key)
+		}
+	}
+	r.nextCheckSweep = now.Add(r.TemplateRecheckInterval)
 }
 
 func (r *ConfigReconciler) evaluate(ctx context.Context, b domain.Binding, rev domain.ConfigRevision, assignment store.ActorConfigAssignment) (configassign.Decision, bool, error) {
