@@ -71,7 +71,7 @@ cd console && npm ci && npm run build && npm run typecheck && npm test
 
 CI (`.github/workflows/ci.yml`) runs exactly these; keep them green. Jobs are scoped by changed paths:
 only modules with non-Markdown changes run (`tck/` counts as runtime); Markdown-only changes run nothing;
-editing `ci.yml` or a manual run runs everything.
+editing `ci.yml`, a manual run or the nightly scheduled run runs everything (scheduled runs build images but never push).
 
 ## Do not touch without explicit instruction
 
