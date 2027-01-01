@@ -43,6 +43,8 @@ type configTemplateCheck struct {
 	expires time.Time
 }
 
+const configSwitchTakeoverAlert = 5
+
 func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
 	if r.CheckTemplate == nil {
 		return errors.New("config reconciler requires an Actor template check")
@@ -66,8 +68,13 @@ func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
 				b, err := r.Store.GetBinding(ctx, id)
 				if err == nil {
 					var lease store.ConfigSwitchLease
-					lease, err = r.Store.TakeOverConfigSwitch(ctx, b, uuid.NewString(), time.Minute)
+					var takeovers int
+					lease, takeovers, err = r.Store.TakeOverConfigSwitch(ctx, b, uuid.NewString(), time.Minute)
 					if err == nil {
+						if takeovers >= configSwitchTakeoverAlert {
+							r.Logger.Error("config switch takeover threshold reached", "binding_id", id,
+								"fence_epoch", lease.Epoch, "takeovers", takeovers, "threshold", configSwitchTakeoverAlert)
+						}
 						err = r.applySwitch(ctx, b, lease)
 					}
 				}
