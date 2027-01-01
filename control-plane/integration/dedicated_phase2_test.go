@@ -86,6 +86,9 @@ func TestDedicatedIdleSuspendAndAutoResume(t *testing.T) {
 	if _, err := env.db.ActivateConfigRevision(env.ctx, "integration", agent.Agent.ID, revision.RevisionID, "admin", nil); err != nil {
 		t.Fatal(err)
 	}
+	conn := openPhase2Conn(t, env)
+	defer conn.Close(env.ctx)
+	setConfigGateFixture(t, env.ctx, conn, bindingID, "verify")
 	resumed := env.createRequest(t, agent, "idle-second", "agg-a")
 	assertConfigPin(t, env.ctx, env.db, resumed.ID, revision)
 	active := env.aggregateRecord(t, agent.Agent.ID, "agg-a")
@@ -99,8 +102,6 @@ func TestDedicatedIdleSuspendAndAutoResume(t *testing.T) {
 		t.Fatalf("ate actor state after resume = %q", state)
 	}
 	var bindingCount int
-	conn := openPhase2Conn(t, env)
-	defer conn.Close(env.ctx)
 	if err := conn.QueryRow(env.ctx, `SELECT count(*) FROM vela.actor_bindings
 WHERE tenant_id='integration' AND agent_id=$1 AND aggregate_id='agg-a'`, agent.Agent.ID).Scan(&bindingCount); err != nil || bindingCount != 1 {
 		t.Fatalf("binding count after resume = %d err=%v", bindingCount, err)

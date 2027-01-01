@@ -309,6 +309,7 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	if _, err := db.ActivateConfigRevision(ctx, "integration", agentB.Agent.ID, targetRevision.RevisionID, "admin", nil); err != nil {
 		t.Fatal(err)
 	}
+	setConfigGateFixture(t, ctx, conn, agentB.Binding.ID, "verify")
 	issued = dbClock(t, ctx, conn)
 	const secretPrompt = "TOP_SECRET_SUBAGENT_CHILD_PROMPT"
 	result := observeAt(t, ctx, db, conn, parent.ID, 500, issued,

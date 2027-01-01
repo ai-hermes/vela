@@ -161,6 +161,7 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				[]byte(`{"runBudget":{"maxTokens":100}}`), "role-test", false)
 			check(err)
 			activateBudgetTestRevision(t, ctx, runtimeConn, agent.Agent.ID, "token-only")
+			setConfigGateFixture(t, ctx, runtimeConn, agent.Binding.ID, "verify")
 			request, created, err := runtimeStore.CreateRequest(ctx, bootstrap.TenantID, agent.Agent.ID, "role-test", "default", "hello")
 			if err != nil || !created {
 				t.Fatalf("create request as runtime login: created=%t err=%v", created, err)

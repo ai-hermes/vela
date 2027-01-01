@@ -189,15 +189,9 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 | 派发前读取当前 active | 切换快，但已返回 202 的请求会静默换配置 | 不采用 |
 | 激活时立即修改 Actor | 延迟低，但会改变已 admitted/interrupted run，违反 v2 §7.3 的生效边界 | 不采用 |
 
-**P1 是独立前置 PR**。当前 `actor.Client.Submit` 只发送三个字段
-（`control-plane/internal/actor/client.go:221-222`），`InsertRequest` 也没有 revision/digest
-（`control-plane/internal/store/store.go:253-260`），因此 echo 路径尚未接线。P1 需要完成三件事。
-
-1. 给 `agent_requests` 增加 pinned revision/digest（或等价引用），在 admission 事务内与请求插入
-   一起写入。
-2. 让 Dispatcher/Actor client 发送 v2 §7.3 的 `config:{revisionId,digest}`。
-3. 保持重复 `requestId` 以首次 admission 为准，先覆盖 echo 行为。P1 是 P4/P8 和 #176 验收项
-   “下一个新 submission 使用新 digest”的前置条件。
+**P1 是独立前置 PR**。Admission 在插入请求的事务内为已实测 verify 的目标 binding 保存
+`request_config_pins`。Dispatcher/Actor client 按 v2 §7.3 发送 `config:{revisionId,digest}`，
+重试沿用首次 admission 的 pin。P1 是 P4/P8 和 #176 验收项“下一个新 submission 使用新 digest”的前置条件。
 
 激活与派发规则如下。
 
@@ -205,8 +199,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   推送目标 revision layer，超时可配置，默认沿用现有 5 分钟预算。layer ready 后才把 revision 置为
   active。失败时保留原 active。无效 skill/凭据/许可复用 `400 {"error":"invalid skill artifact"}`
   或现有凭据错误。registry 网络故障或超时返回 `503 {"error":"config bundle materialization failed"}`，可重试。
-- **admission pin（R5-5）**。租户 API 的新 admission 与 active revision 切换串行化，在同一逻辑步骤
-  固定当时 active revision 的 `(revisionId,digest)`。激活前已返回 202 的请求保持旧 digest，激活后
+- **admission pin（R5-5）**。租户 API 对已实测 verify 的 binding 的新 admission 与 active revision
+  切换串行化，在同一逻辑步骤固定当时 active revision 的 `(revisionId,digest)`。激活前已返回 202 的请求保持旧 digest，激活后
   新 admission 固定新 digest。§6 会话链沿用下文的继承规则。若 Agent 没有 active revision，则不 pin、
   不发送 `config`、不因配置切换 fence、不构建空 bundle。
 - **mounted 集合**。每个 verify binding 的 desired mount 集合包含目标 active digest、所有非终态
@@ -572,13 +566,16 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
 | Runtime 声明 | 控制面行为 | Runtime 行为 |
 | --- | --- | --- |
 | `configRevision` 缺失或 `false` | 不物化、不派生模板、不因配置切换 fence、不 pin、不发送 `config` | 忽略未知字段，不记录 `config` |
-| `"echo"` | 可 pin 并发送 `config` 引用用于审计/回显。不构建 bundle、不派生模板、不因配置切换 fence | 持久化并回显，不读 mount，不比较 digest，不返回 409 |
+| `"echo"` | 新请求不 pin。历史 pin 可继续发送用于审计/回显。不构建 bundle、不派生模板、不因配置切换 fence | 持久化并回显，不读 mount，不比较 digest，不返回 409 |
 | `"verify"` | 无 active revision 时不 pin、不发 `config`、不因配置切换 fence、不构建空 bundle。有 active 时先确保目标 digest 已挂载再派发 | dedup 后、insert 前校验 digest。不一致返回 409 |
 
 - **capability gate（R5-3）**。上表针对配置物化及配置切换 fence，只有实测 `verify` 且通过 §3.4 的
   Substrate 版本门控时启用。无 active revision 时不 pin、不发送 `config`、不构建空 bundle。
   dedicated egress 与 recover 的生命周期 fence 适用于所有 dedicated binding，独立于
   `configRevision`，包括缺失、`false` 与 `echo`。
+- **新请求 pin**。仅当目标 binding 的实测 gate 为 `verify` 时写入 `request_config_pins`。
+  保留历史 pin，派发仍按 runtime 能力过滤这些引用，无需清理 migration。
+  [准入 pin 决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281066394)
 - `VELA_CONFIG_DIR`（默认 `/run/vela/config`）、manifest schema、多 revision 目录、digest
   格式与路径映射、校验失败返回 409 及 `/readyz` 行为见
   [custom runtime 契约](custom-runtimes.md#actor-side-configuration-revisions)。
@@ -630,7 +627,7 @@ P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fo
 | 3 | P10a/b/c（#184 runtime） | Pi、OpenAI Agents、Python SDK/LangGraph 分别持久化身份并用于工具键，按 adapter 拆 ≤500 行 | 重启/重放稳定、旧记录 env/none、两 dedicated Agent 共用模板 |
 | 4 | P10d（#184 收尾） | `submissionIdentity` 能力翻转、TCK、文档与部署说明 | 能力实测、兼容降级 |
 | 5 | P0b（#176 spec，规格已交付） | [v2 §7.3 增补](runtime-protocol-v2.md#731-actor-配置挂载176)、custom-runtime 与部署契约。覆盖 `VELA_CONFIG_DIR`、manifest、多 revision、digest/H2、§6 继承、`runtimeStateLocation` 与两类 Revert。为 #209 平台价格层预留 `pricing/`。Q8/Q9 已决定。 | 保留 §4.2/§6 的收据语义、§4.7 的正常 wake 及 §7.3 生效边界、去重和 409 |
-| 6 | P1（前置接线） | `agent_requests` pin revision/digest。Dispatcher/Actor client 发送 `config`。先覆盖 echo | 新/旧请求边界、重复 `requestId` |
+| 6 | P1（前置接线） | 已实测 verify 的 binding 才为新请求 pin revision/digest。Dispatcher/Actor client 按能力发送 `config` | 新/旧请求边界、重复 `requestId` |
 | 7 | P2a | revision OCI layer builder、tenant-qualified content key/layer envelope、manifest、体积与 cap 校验 | 字节/digest、路径校验、租户隔离、无凭据 |
 | 8 | P2b | registry push、租户 path、同步 activation 超时/失败、不可变 layer 保存 | 4xx/503、原 active 保留、重试 |
 | 9 | P3a | ate-api 模板/`UpdateActor` 封装、同步 suspend/快照核验及带 guard 的 `RevertActor` wrapper、派生模板命名、首次挂载、base 漂移检测和版本门控 | fork 只改 image reference、UID 不变、v1.1.0 关闭卷替换、不兼容 base 漂移 stale |
@@ -739,7 +736,7 @@ P0b 按 [§5 决策表](#5-决策表)引用 Q1（H2）、Q2（平台门槛）、
 | Q10 | deadline 与 retention | 已决定 | 所有非终态请求均保留其 digest。只有对应 origin 已实现到期取消且请求进入终态，才可依据 `budget_deadline_at` 释放其 digest 引用。其他 origin 增加到期取消不在 #176 范围，单独追踪。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
 | Q11 | 同步 activation 与失败码 | 已决定 | 需要物化的 activation 同步构建并推送 revision layer，超时可配置，默认沿用现有 5 分钟预算。layer ready 后才置为 active。无效配置或许可失败返回 4xx，registry 网络故障或超时返回 `503 {"error":"config bundle materialization failed"}`。各 binding 的切换由 reconciler 异步收敛。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
 | Q12 | 有界 queued 与错误原因 | 已决定 | 配置等待总上限为自请求创建起算的 10 分钟，计入 §3.4 的递增 drain 和退避。到期且确认未受理时按 §3.5 映射为 `failed` / `actor_failed`，reason 为 `config_revision_unavailable`，lastError 为 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
-| Q13 | echo 与无 active revision | 已决定 | `echo` 可 pin 并回显 `config` 引用，不构建 bundle、不派生模板、不因配置切换 fence。无 active revision 时，所有 runtime 均沿用无配置引用行为，控制面不 pin、不发送 `config`、不因配置切换 fence、不构建空 bundle。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
+| Q13 | echo 与无 active revision | 已决定 | `echo` 可回显历史 `config` 引用，新请求不 pin，不构建 bundle、不派生模板、不因配置切换 fence。无 active revision 时，所有 runtime 均沿用无配置引用行为，控制面不 pin、不发送 `config`、不因配置切换 fence、不构建空 bundle。见[物化决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)及[准入 pin 决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281066394)。 |
 | Q14 | #188 别名与剩余路由决策 | 部分决定 | bundle 的路由信息只包含模型别名，由 AgentGateway 或控制面解析为具体 provider/model，沿用 v2 §7.3。剩余五项子决策见[模型路由提案](model-routing.md)。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
 | Q15 | 交付顺序与拆分 | 已决定 | 先交付 #184（P0a → P9 → P10），再交付 #176（P0b → P1–P8）。Q2 是 P1–P3 的平台前置。P0a/P0b 独立，每个实现 PR ≤500 行，P3c1/P3c2 保持同一 active dedicated switch 验收。 |
 | Q16 | 紧急终止与 egress | 已决定 | 符合触发条件的紧急终止可抢占任意 aggregate lease，包括 config switch、egress 与 resume，并推进 epoch。P3c1 让 egress 使用带 fence 的 `config_switching`，以 `switch_kind` 区分。见 §3.4。 |
