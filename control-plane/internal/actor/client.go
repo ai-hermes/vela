@@ -35,6 +35,8 @@ var ErrActorBusy = errors.New("actor still has outstanding work")
 // registering a new Agent against an Actor of the other harness.
 var ErrHarnessConflict = errors.New("actor harness does not match the requested harnessAdapter")
 
+var ErrPinnedIdentityMismatch = errors.New("actor identity does not match pinned binding")
+
 // ErrCapabilitiesUnavailable means /capabilities could not be read (non-200,
 // malformed body, or a missing harness label). It is retryable and maps to a
 // 503 on the registration API.
@@ -206,8 +208,8 @@ func (c *Client) validatePinnedHealth(health Health) error {
 		// Do not repeatedly reuse a tunnel which reported another identity.
 		// The immutable binding remains authoritative; reconnecting is not
 		// permission to follow the unexpected Actor.
-		return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
-			b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
+		return fmt.Errorf("%w: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
+			ErrPinnedIdentityMismatch, b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
 			health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
 	}
 	return nil

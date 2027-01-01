@@ -1,0 +1,255 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
+	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/provision"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
+	"github.com/ai-hermes/vela/control-plane/internal/worker"
+)
+
+func TestApplyConfigSwitchFailureExits(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, phase string
+		status             store.AssignmentStatus
+		cause              error
+	}{
+		{"busy", "active", "", store.AssignmentRetryWait, actor.ErrActorBusy},
+		{"template unavailable", "active", "", store.AssignmentRetryWait, ateapi.ErrUnavailable},
+		{"template unauthenticated", "active", "", store.AssignmentRetryWait, ateapi.ErrUnauthenticated},
+		{"template missing", "suspended", "", store.AssignmentStale, ateapi.ErrNotFound},
+		{"transitioning Actor", "config_switching", "claimed", store.AssignmentApplying, ateapi.ErrNotFound},
+		{"cleanup unauthenticated", "config_switching", "claimed", store.AssignmentApplying, ateapi.ErrUnauthenticated},
+		{"UID drift", "active", "", store.AssignmentStale, nil},
+		{"swap disabled", "active", "", store.AssignmentStale, ateapi.ErrImageVolumeSwapDisabled},
+		{"rejected update", "suspended", "", store.AssignmentStale, ateapi.ErrConfigUpdateRejected},
+		{"lost update response", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"resume timeout", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"probe timeout", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"gate lost", "config_switching", "updated", store.AssignmentApplying, nil},
+		{"harness drift", "config_switching", "updated", store.AssignmentApplying, nil},
+		{"updated Actor lookup unauthenticated", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnauthenticated},
+		{"updated cleanup unauthenticated", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnauthenticated},
+		{"updated Actor gone", "active", "", store.AssignmentStale, ateapi.ErrNotFound},
+		{"updated Actor replaced", "active", "", store.AssignmentStale, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPhase2Env(t, 0)
+			ctx := env.ctx
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			agent := env.registerDedicated(t, "switch-exit")
+			env.createRequest(t, agent, "wake", "agg")
+			record := env.aggregateRecord(t, agent.Agent.ID, "agg")
+			b, err := env.db.GetBinding(ctx, *record.ActiveBindingID)
+			must(err)
+			version := domain.ConfigImageVolumeVersion
+			profile := env.profiles[b.ClusterID]
+			profile.SubstrateVersion = version
+			env.profiles[b.ClusterID] = profile
+			gate := domain.BindingConfigGate{Mode: "verify", SubstrateVersion: version, MeasuredAt: time.Now()}
+			must(env.db.ObserveBindingConfigGate(ctx, b, gate))
+			rev, err := env.db.CreateConfigRevision(ctx, b.TenantID, b.AgentID, "next", []byte("{}"), "test", false)
+			must(err)
+			_, err = env.db.ActivateConfigRevision(ctx, b.TenantID, b.AgentID, rev.RevisionID, "test", nil)
+			must(err)
+			key := store.AssignmentKey{BindingID: b.ID, ActorUID: b.ActorUID}
+			_, err = env.db.EnsureActorConfigAssignment(ctx, key)
+			must(err)
+			a, err := env.db.ClaimActorConfigAssignment(ctx, key, "owner", time.Minute)
+			must(err)
+			plan := store.AssignmentLease{AssignmentKey: key, Owner: "owner", Epoch: a.FenceEpoch}
+			epoch, err := env.db.ConfigPlanEpoch(ctx, b)
+			must(err)
+			must(env.db.SaveConfigPlan(ctx, plan, rev.Digest, []string{rev.Digest}, store.AssignmentPending, "", version, epoch))
+
+			base := profile.ActorTemplate
+			fake := &configExitATE{AteAPI: env.ate, actor: ateapi.Actor{UID: b.ActorUID, State: "ACTOR_STATE_RUNNING",
+				TemplateAtespace: b.Atespace, TemplateName: base}}
+			const repo = "registry.example/vela/config-bundles@"
+			oldComposite, oldRevision := "sha256:"+strings.Repeat("b", 64), "sha256:"+strings.Repeat("c", 64)
+			oldTemplate, _, err := provision.ResolveConfigTemplate(ctx, fake, b.Atespace, base, "runtime", repo+oldComposite, true)
+			must(err)
+			env.exec(t, "UPDATE vela.actor_config_assignments SET mounted_digests=ARRAY[$2::text], composite_digest=$3 WHERE binding_id=$1",
+				b.ID, oldRevision, oldComposite)
+			fake.actor.TemplateName, fake.template = oldTemplate, nil
+			image := repo + "sha256:" + strings.Repeat("a", 64)
+			template, meta, err := provision.ResolveConfigTemplate(ctx, fake, b.Atespace, base, "runtime", image, true)
+			must(err)
+			lease, err := env.db.ClaimConfigSwitch(ctx, b, plan, epoch, time.Minute, store.VerifiedConfigMount{
+				TemplateName: template, BaseTemplate: base, BaseUID: meta.GetUid(), BaseVersion: meta.GetVersion(),
+			})
+			must(err)
+			p := env.provisioner
+			p.Ate = fake
+			b.ConfigGate = gate
+			probe := &configExitProbe{binding: b}
+			p.Prober = probe
+			switch tc.name {
+			case "busy":
+				env.actorStub.setPrepareStatus(http.StatusConflict)
+			case "template unavailable", "template unauthenticated", "template missing":
+				fake.templateError = tc.cause
+				if tc.state == "suspended" {
+					fake.actor.State = "ACTOR_STATE_SUSPENDED"
+				}
+			case "transitioning Actor":
+				fake.templateError, fake.actor.State = ateapi.ErrNotFound, "ACTOR_STATE_RESUMING"
+			case "cleanup unauthenticated":
+				fake.templateError, fake.actorError = ateapi.ErrNotFound, tc.cause
+			case "UID drift":
+				fake.actor.UID = "replacement"
+			case "swap disabled":
+				fake.disabled = true
+			default:
+				must(env.db.SetConfigDrainPhase(ctx, lease, "preparing"))
+				must(env.db.SetConfigDrainPhase(ctx, lease, "prepared"))
+				switch tc.name {
+				case "rejected update", "lost update response":
+					fake.updateError = tc.cause
+				case "resume timeout":
+					fake.resumeError = tc.cause
+				case "probe timeout":
+					probe.err = tc.cause
+				case "gate lost":
+					probe.binding.ConfigGate = domain.BindingConfigGate{}
+				case "harness drift":
+					probe.binding.HarnessID = "replacement"
+				case "updated Actor lookup unauthenticated", "updated cleanup unauthenticated", "updated Actor gone", "updated Actor replaced":
+					must(env.db.SetConfigSwitchVolumePhase(ctx, lease, "updating"))
+					must(env.db.SetConfigSwitchVolumePhase(ctx, lease, "updated"))
+					fake.actor.State, fake.actor.TemplateName = "ACTOR_STATE_SUSPENDED", template
+					fake.actorError = tc.cause
+					if tc.name == "updated cleanup unauthenticated" {
+						fake.templateError = ateapi.ErrNotFound
+					}
+					if tc.name == "updated Actor replaced" {
+						fake.actor.UID = "replacement"
+					}
+				}
+			}
+			err = p.ApplyConfigSwitch(ctx, env.db, b, lease)
+			if err == nil || tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatalf("ApplyConfigSwitch error = %v, want %v", err, tc.cause)
+			}
+			got := env.aggregateRecord(t, b.AgentID, b.AggregateID)
+			a, err = env.db.EnsureActorConfigAssignment(ctx, key)
+			must(err)
+			wantMounted := []string{oldRevision}
+			if tc.name == "UID drift" || tc.name == "updated Actor gone" || tc.name == "updated Actor replaced" {
+				wantMounted = nil
+			}
+			if got.State != tc.state || a.Status != tc.status || (got.LeaseOwner != nil) != (tc.phase != "") ||
+				(a.RetryAt != nil) != (tc.status == store.AssignmentRetryWait) || !slices.Equal(a.MountedDigests, wantMounted) {
+				t.Fatalf("aggregate=%+v assignment=%+v", got, a)
+			}
+			if a.RetryAt != nil && !a.RetryAt.After(a.UpdatedAt) {
+				t.Fatalf("retry was not backed off: %+v", a)
+			}
+			if tc.phase != "" {
+				phase, err := env.db.ConfigSwitchPhase(ctx, lease, false)
+				must(err)
+				if phase != tc.phase {
+					t.Fatalf("retained phase = %q, want %q", phase, tc.phase)
+				}
+			}
+			if tc.name == "lost update response" {
+				env.exec(t, "UPDATE vela.aggregate_bindings SET lease_expires_at=clock_timestamp() WHERE active_binding_id=$1", b.ID)
+				var workers sync.WaitGroup
+				for range 2 {
+					workers.Add(1)
+					go func() {
+						defer workers.Done()
+						r := worker.ConfigReconciler{Store: env.db, Switch: p, Logger: env.logger, CheckTemplate: p.ConfigTemplateCompatible}
+						if err := r.Reconcile(ctx); err != nil {
+							t.Error(err)
+						}
+					}()
+				}
+				workers.Wait()
+				a, err = env.db.EnsureActorConfigAssignment(ctx, key)
+				must(err)
+				if fake.updates != 1 || a.Status != store.AssignmentReady || !slices.Equal(a.MountedDigests, []string{rev.Digest}) {
+					t.Fatalf("recovered updates=%d assignment=%+v", fake.updates, a)
+				}
+			}
+		})
+	}
+}
+
+type configExitATE struct {
+	provision.AteAPI
+	actor                                               ateapi.Actor
+	template                                            *pb.ActorTemplate
+	actorError, templateError, updateError, resumeError error
+	updates                                             int
+	disabled                                            bool
+}
+
+func (f *configExitATE) ImageVolumeSwapEnabled() bool { return !f.disabled }
+
+func (f *configExitATE) GetActor(context.Context, string, string) (ateapi.Actor, error) {
+	return f.actor, f.actorError
+}
+
+func (f *configExitATE) GetActorTemplate(_ context.Context, space, name string) (*pb.ActorTemplate, error) {
+	if f.template != nil {
+		return f.template, f.templateError
+	}
+	return &pb.ActorTemplate{Metadata: &pb.ResourceMetadata{Atespace: space, Name: name, Uid: "base-uid", Version: 1},
+		Volumes: []*pb.Volume{{Name: ateapi.ConfigVolumeName, Image: &pb.ImageVolumeSource{Reference: "placeholder"}}},
+		Containers: []*pb.Container{{Name: "runtime", VolumeMounts: []*pb.VolumeMount{
+			{Name: ateapi.ConfigVolumeName, MountPath: "/run/vela/config"},
+		}}}}, nil
+}
+
+func (f *configExitATE) CreateActorTemplate(_ context.Context, t *pb.ActorTemplate) (*pb.ActorTemplate, error) {
+	f.template = t
+	return t, nil
+}
+
+func (f *configExitATE) SuspendActorForConfigSwitch(context.Context, string, string, string, func(context.Context) error) (*pb.Actor, *pb.Snapshot, error) {
+	f.actor.State = "ACTOR_STATE_SUSPENDED"
+	return nil, nil, nil
+}
+
+func (f *configExitATE) UpdateActorConfigImage(_ context.Context, _, _, _, name string, _ func(context.Context) error) (ateapi.Actor, error) {
+	f.updates++
+	if !errors.Is(f.updateError, ateapi.ErrConfigUpdateRejected) {
+		f.actor.TemplateName = name
+	}
+	return f.actor, f.updateError
+}
+
+func (f *configExitATE) ResumeActor(context.Context, string, string) (ateapi.Actor, bool, error) {
+	if f.resumeError == nil {
+		f.actor.State = "ACTOR_STATE_RUNNING"
+	}
+	return f.actor, true, f.resumeError
+}
+
+type configExitProbe struct {
+	binding domain.Binding
+	err     error
+}
+
+func (p *configExitProbe) Probe(context.Context, domain.Registration) (domain.Binding, error) {
+	return p.binding, p.err
+}

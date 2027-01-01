@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/configassign"
+	"github.com/ai-hermes/vela/control-plane/internal/configbundle"
 	"github.com/ai-hermes/vela/control-plane/internal/configbundle/registry"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
@@ -20,6 +23,7 @@ import (
 type ConfigReconciler struct {
 	Store                   *store.Store
 	Publisher               *registry.Publisher
+	Switch                  *provision.Provisioner
 	Skills                  *skills.Materializer
 	Logger                  *slog.Logger
 	Profiles                map[string]actor.Profile
@@ -50,6 +54,29 @@ func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
 		return err
 	}
 	var workers sync.WaitGroup
+	if r.Switch != nil {
+		expired, err := r.Store.ExpiredConfigSwitches(ctx, batch)
+		if err != nil {
+			return err
+		}
+		for _, id := range expired {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				b, err := r.Store.GetBinding(ctx, id)
+				if err == nil {
+					var lease store.ConfigSwitchLease
+					lease, err = r.Store.TakeOverConfigSwitch(ctx, b, uuid.NewString(), time.Minute)
+					if err == nil {
+						err = r.applySwitch(ctx, b, lease)
+					}
+				}
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					r.Logger.Warn("recover config switch", "binding_id", id, "error", err)
+				}
+			}()
+		}
+	}
 	for _, id := range ids {
 		r.cursor = id
 		workers.Add(1)
@@ -99,6 +126,9 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	if assignment.Status == store.AssignmentApplying || assignment.SwitchPhase != nil {
 		return nil
 	}
+	if assignment.Status == store.AssignmentStale && assignment.LastError != nil && strings.HasPrefix(*assignment.LastError, store.ConfigSwitchFailurePrefix) {
+		return nil
+	}
 	work, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
 	compatible, err := r.checkTemplate(work, b, gate, epoch, time.Now())
@@ -123,7 +153,56 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	case !decision.SwitchNeeded:
 		status = store.AssignmentReady
 	}
-	return r.Store.SaveConfigPlan(ctx, lease, rev.Digest, append([]string{}, decision.Desired...), status, reason, version, epoch)
+	var target store.VerifiedConfigMount
+	var targetErr error
+	if status == store.AssignmentPending && r.Switch != nil && r.Publisher != nil {
+		target, targetErr = r.configSwitchTarget(work, b, assignment, decision.Desired)
+		switch {
+		case errors.Is(targetErr, configbundle.ErrCompositeCapacity):
+			status, reason, targetErr = store.AssignmentBlocked, configassign.Capacity, nil
+		case targetErr != nil:
+			status, reason = store.AssignmentRetryWait, "config switch target unavailable"
+		}
+	}
+	if err := r.Store.SaveConfigPlan(ctx, lease, rev.Digest, append([]string{}, decision.Desired...), status, reason, version, epoch); err != nil || targetErr != nil {
+		return errors.Join(targetErr, err)
+	}
+	if target.TemplateName != "" {
+		switchLease, err := r.Store.ClaimConfigSwitch(work, b, lease, epoch, time.Minute, target)
+		if err != nil {
+			return err
+		}
+		return r.applySwitch(ctx, b, switchLease)
+	}
+	return nil
+}
+
+func (r *ConfigReconciler) configSwitchTarget(ctx context.Context, b domain.Binding, assignment store.ActorConfigAssignment, desired []string) (store.VerifiedConfigMount, error) {
+	aggregate, err := r.Store.GetAggregateBinding(ctx, b.TenantID, b.AgentID, b.AggregateID)
+	if err != nil {
+		return store.VerifiedConfigMount{}, err
+	}
+	if aggregate.State == "suspended" {
+		demand, err := r.Store.AggregateHasInFlight(ctx, b.TenantID, b.AgentID, b.AggregateID)
+		if err != nil || !demand {
+			return store.VerifiedConfigMount{}, err
+		}
+	}
+	pricing, err := r.Publisher.MountedPricing(ctx, b.TenantID, assignment)
+	if err != nil {
+		return store.VerifiedConfigMount{}, err
+	}
+	image, err := r.Publisher.PublishComposite(ctx, b.TenantID, desired, pricing)
+	if err != nil {
+		return store.VerifiedConfigMount{}, err
+	}
+	return r.Switch.ConfigSwitchTarget(ctx, b, image)
+}
+
+func (r *ConfigReconciler) applySwitch(ctx context.Context, b domain.Binding, lease store.ConfigSwitchLease) error {
+	op, cancel := context.WithTimeout(ctx, 55*time.Second)
+	defer cancel()
+	return r.Switch.ApplyConfigSwitch(op, r.Store, b, lease)
 }
 
 func (r *ConfigReconciler) checkTemplate(ctx context.Context, b domain.Binding, gate domain.BindingConfigGate, epoch int64, now time.Time) (bool, error) {

@@ -55,6 +55,7 @@ SET state = 'config_switching',
     switch_phase = COALESCE(switch_phase, 'claimed'),
     lease_owner = $5::text,
     lease_expires_at = clock_timestamp() + ($6::bigint * interval '1 microsecond'),
+    config_prepared_epoch = CASE WHEN config_prepared_epoch = config_fence_epoch THEN config_fence_epoch + 1 END,
     config_fence_epoch = config_fence_epoch + 1,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3

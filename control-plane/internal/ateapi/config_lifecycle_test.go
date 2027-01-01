@@ -21,6 +21,7 @@ type lifecycleFake struct {
 	reads        []*pb.Actor
 	suspend      *pb.SuspendOptions
 	updated      *pb.Actor
+	updateErr    error
 	workerErr    error
 	revert       *pb.RevertActorRequest_Options
 	reverted     *pb.Actor
@@ -46,6 +47,9 @@ func (f *lifecycleFake) SuspendActor(_ context.Context, req *pb.SuspendActorRequ
 	return &pb.SuspendActorResponse{Actor: f.actor}, nil
 }
 func (f *lifecycleFake) UpdateActor(_ context.Context, req *pb.UpdateActorRequest, _ ...grpc.CallOption) (*pb.Actor, error) {
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
 	f.updated = proto.CloneOf(req.Actor)
 	result := proto.CloneOf(req.Actor)
 	result.Status = f.actor.Status
@@ -118,6 +122,17 @@ func TestUpdateActorConfigImage(t *testing.T) {
 		old.Volumes[1].Image.Reference != "old-image" {
 		t.Fatalf("swap = %+v, %v, request: %v", result, err, fake.updated)
 	}
+	fake.updateErr = status.Error(codes.Unauthenticated, "token unavailable")
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", liveConfigLease); !errors.Is(err, ErrUnauthenticated) ||
+		!errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPermissionDenied) || errors.Is(err, ErrConfigUpdateRejected) {
+		t.Fatalf("authentication outage classified as an update rejection: %v", err)
+	}
+	fake.updateErr = status.Error(codes.PermissionDenied, "swap forbidden")
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", liveConfigLease); !errors.Is(err, ErrConfigUpdateRejected) ||
+		!errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("permission denial must remain an update rejection: %v", err)
+	}
+	fake.updateErr = nil
 	fake.updated, fake.lastTemplate = nil, ""
 	leaseLost := errors.New("lease lost")
 	checkLease := func(context.Context) error {

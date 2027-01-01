@@ -67,11 +67,15 @@ func deriveConfigTemplate(base *pb.ActorTemplate, containerName, bundleImage str
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", meta.GetName(), meta.GetUid(), meta.GetVersion(), image.Digest)))
-	derived.Metadata = &pb.ResourceMetadata{Atespace: meta.GetAtespace(), Name: fmt.Sprintf("vela-config-%x", sum[:25])}
+	derived.Metadata = &pb.ResourceMetadata{Atespace: meta.GetAtespace(), Name: configTemplateName(meta.GetName(), meta.GetUid(), meta.GetVersion(), image.Digest)}
 	derived.Status = nil
 	volume.Reference = bundleImage
 	return derived, nil
+}
+
+func configTemplateName(base, uid string, version int64, digest string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", base, uid, version, digest)))
+	return fmt.Sprintf("vela-config-%x", sum[:25])
 }
 
 func configImageVolume(template *pb.ActorTemplate, containerName string) (*pb.ImageVolumeSource, error) {
