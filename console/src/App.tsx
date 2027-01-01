@@ -4,6 +4,7 @@ import { PlaygroundPage } from './pages/PlaygroundPage';
 import { RequestsPage } from './pages/RequestsPage';
 import { RequestDetailPage } from './pages/RequestDetailPage';
 import { CallbackDeadLettersPage } from './pages/CallbackDeadLettersPage';
+import { AuditEventsPage } from './pages/AuditEventsPage.js';
 import { AgentsPage } from './pages/AgentsPage';
 import { AdminPage } from './pages/AdminPage';
 
@@ -15,6 +16,7 @@ export default function App() {
         <Route path="/requests" element={<RequestsPage />} />
         <Route path="/requests/:id" element={<RequestDetailPage />} />
         <Route path="/callback-dead-letters" element={<CallbackDeadLettersPage />} />
+        <Route path="/audit-events" element={<AuditEventsPage />} />
         <Route path="/agents" element={<AgentsPage />} />
         <Route path="/admin" element={<AdminPage />} />
         <Route
