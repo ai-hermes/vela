@@ -643,5 +643,8 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
 		return false, errors.New("egress probe did not match pinned Actor identity")
 	}
+	if err := m.Provisioner.observeConfigGate(opCtx, ateClient, resumed, binding, probed.ConfigGate, "config_switching", lease.Owner, lease.Epoch); err != nil {
+		return false, errors.Join(updateErr, fmt.Errorf("observe config gate after egress switch: %w", err))
+	}
 	return finish("active", updateErr)
 }

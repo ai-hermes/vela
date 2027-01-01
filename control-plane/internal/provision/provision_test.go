@@ -156,6 +156,10 @@ func (s *fakeStore) CheckAggregateResumeLease(context.Context, string, uuid.UUID
 	return nil
 }
 
+func (s *fakeStore) ObserveConfigGateUnderLease(context.Context, domain.Binding, domain.BindingConfigGate, domain.AggregateLease) error {
+	return nil
+}
+
 func (s *fakeStore) CommitAggregateResume(_ context.Context, _ string, _ uuid.UUID, _ string, _ string, bindingID uuid.UUID, _ int64) error {
 	if s.resumeErr != nil {
 		return s.resumeErr

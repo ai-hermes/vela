@@ -37,13 +37,43 @@ func (s *Store) ObserveBindingConfigGate(ctx context.Context, b domain.Binding, 
 	return observeBindingConfigGate(ctx, s.pool, b, gate)
 }
 
+func (s *Store) ObserveConfigGateUnderLease(ctx context.Context, b domain.Binding, gate domain.BindingConfigGate, l domain.AggregateLease) error {
+	if l.BindingID == nil || *l.BindingID != b.ID || l.TenantID != b.TenantID || l.AgentID != b.AgentID || l.AggregateID != b.AggregateID {
+		return domain.ErrAggregateStateChanged
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := checkAggregateLease(ctx, tx, l, true); err != nil {
+		return err
+	}
+	if err := observeBindingConfigGate(ctx, tx, b, gate); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func observeBindingConfigGate(ctx context.Context, q db.DBTX, b domain.Binding, gate domain.BindingConfigGate) error {
+	if gate.MeasuredAt.IsZero() {
+		return nil
+	}
+	if gate.Mode != "verify" {
+		_, err := q.Exec(ctx, `UPDATE vela.binding_config_gates g
+SET mode = $3, substrate_version = $4, measured_at = $5
+FROM vela.actor_bindings b
+WHERE g.binding_id = b.id AND b.id = $1 AND b.actor_uid = $2 AND b.aggregate_id IS NOT NULL
+  AND g.measured_at < $5`, b.ID, b.ActorUID, gate.Mode, gate.SubstrateVersion, gate.MeasuredAt)
+		return err
+	}
 	_, err := q.Exec(ctx, `INSERT INTO vela.binding_config_gates AS g (binding_id, mode, substrate_version, measured_at)
 SELECT id, $6, $7, $8 FROM vela.actor_bindings
-WHERE cluster_id = $1 AND atespace = $2 AND actor_name = $3 AND actor_uid = $4 AND harness_id = $5 AND aggregate_id IS NOT NULL
+WHERE cluster_id = $1 AND atespace = $2 AND actor_name = $3 AND actor_uid = $4 AND harness_id = $5
+  AND id = $9 AND aggregate_id IS NOT NULL
 ON CONFLICT (binding_id) DO UPDATE SET mode = EXCLUDED.mode, substrate_version = EXCLUDED.substrate_version, measured_at = EXCLUDED.measured_at
 WHERE g.measured_at < EXCLUDED.measured_at`,
-		b.ClusterID, b.Atespace, b.ActorName, b.ActorUID, b.HarnessID, gate.Mode, gate.SubstrateVersion, gate.MeasuredAt)
+		b.ClusterID, b.Atespace, b.ActorName, b.ActorUID, b.HarnessID, gate.Mode, gate.SubstrateVersion, gate.MeasuredAt, b.ID)
 	return err
 }
 

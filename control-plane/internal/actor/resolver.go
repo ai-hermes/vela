@@ -33,10 +33,6 @@ type BindingStore interface {
 	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
 }
 
-type configGateObserver interface {
-	ObserveBindingConfigGate(context.Context, domain.Binding, domain.BindingConfigGate) error
-}
-
 func (r *Resolver) SubstrateVersion(clusterID string) string {
 	return r.profiles[clusterID].SubstrateVersion
 }
@@ -302,9 +298,6 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 	}
 	b.ActorUID, b.HarnessID = health.Identity.UID, health.HarnessID
 	b.ConfigGate = capabilities.Features.configGate(r.profiles[b.ClusterID].SubstrateVersion)
-	if observer, ok := r.store.(configGateObserver); ok && input.AggregateID != "" {
-		return b, observer.ObserveBindingConfigGate(ctx, b, b.ConfigGate)
-	}
 	return b, nil
 }
 

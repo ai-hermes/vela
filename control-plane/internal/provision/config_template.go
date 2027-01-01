@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
@@ -113,6 +114,47 @@ func configImageVolume(template *pb.ActorTemplate, containerName string) (*pb.Im
 		break
 	}
 	return nil, ErrConfigTemplateIneligible
+}
+
+// configGateForActor combines the runtime probe with the actual template
+// returned by Substrate, which can differ from the profile's base template.
+func configGateForActor(ctx context.Context, client AteAPI, resumed ateapi.Actor, gate domain.BindingConfigGate) (domain.BindingConfigGate, error) {
+	if gate.AllowsMaterialization(gate.SubstrateVersion) && resumed.TemplateAtespace != "" && resumed.TemplateName != "" {
+		reader, ok := client.(interface {
+			GetActorTemplate(context.Context, string, string) (*pb.ActorTemplate, error)
+		})
+		if !ok {
+			return domain.BindingConfigGate{}, errors.New("ate-api client cannot read the Actor template")
+		}
+		if err := actor.CheckLease(ctx); err != nil {
+			return domain.BindingConfigGate{}, err
+		}
+		template, err := reader.GetActorTemplate(ctx, resumed.TemplateAtespace, resumed.TemplateName)
+		if err != nil {
+			return domain.BindingConfigGate{}, fmt.Errorf("load Actor's config template: %w", err)
+		}
+		if _, err := configImageVolume(template, "runtime"); err == nil {
+			return gate, nil
+		}
+	}
+	// Keep the observation time so a newly ineligible probe can revoke an
+	// older verify gate. The store only inserts gates for eligible actors.
+	gate.Mode = ""
+	return gate, nil
+}
+
+func (p *Provisioner) observeConfigGate(ctx context.Context, client AteAPI, resumed ateapi.Actor, binding domain.Binding, measured domain.BindingConfigGate, state, owner string, epoch int64) error {
+	if measured.MeasuredAt.IsZero() {
+		return nil
+	}
+	gate, err := configGateForActor(ctx, client, resumed, measured)
+	if err != nil {
+		return err
+	}
+	return p.Store.ObserveConfigGateUnderLease(ctx, binding, gate, domain.AggregateLease{
+		TenantID: binding.TenantID, AgentID: binding.AgentID, AggregateID: binding.AggregateID,
+		BindingID: &binding.ID, State: state, Owner: owner, Epoch: epoch,
+	})
 }
 
 func (p *Provisioner) ConfigBaseStale(ctx context.Context, b domain.Binding, assignment store.ActorConfigAssignment) (bool, error) {
