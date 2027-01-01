@@ -73,7 +73,7 @@ func BuildToolCallPin(tenantID string, agentID uuid.UUID, candidates []ToolCallH
 		pin.Instruction.MatchAll = true
 		return pin, nil
 	}
-	if err := validateToolFilter(selected.ToolFilter); err != nil {
+	if err := ValidateToolFilter(selected.ToolFilter); err != nil {
 		return nil, err
 	}
 	pin.Instruction.Selectors = slices.Clone(selected.ToolFilter)
@@ -96,7 +96,11 @@ func toolCallHookPrecedes(hook, selected *ToolCallHook) bool {
 	return bytes.Compare(hook.ID[:], selected.ID[:]) < 0
 }
 
-func validateToolFilter(selectors []string) error {
+// ValidateToolFilter applies the D12 A constraints shared with S1 allow/deny
+// lists: at most maxToolFilterEntries selectors, each at most
+// maxToolSelectorBytes, non-empty syntax per toolSelectorName/toolSelectorMCP,
+// and no duplicates.
+func ValidateToolFilter(selectors []string) error {
 	if len(selectors) > maxToolFilterEntries {
 		return fmt.Errorf("%w: at most %d entries", ErrInvalidToolFilter, maxToolFilterEntries)
 	}

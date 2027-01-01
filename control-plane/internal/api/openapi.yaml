@@ -3790,6 +3790,7 @@ components:
           type: boolean
           description: True when an approve payload carries replacement arguments.
     PolicyHookCreate:
+      description: Until wait delivery is available, tool.call subscriptions require explicit enabled=false.
       type: object
       required: [url, secret]
       additionalProperties: false
@@ -3811,7 +3812,16 @@ components:
           default: [request.input]
           items:
             type: string
-            enum: [request.input]
+            enum: [request.input, tool.call]
+        toolFilter:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 128
+            description: Tool name or mcp:<server>/<tool> selector ("mcp:<server>/*" wildcard allowed); S1 syntax/limits.
+          nullable: true
+          description: Optional tool.call selector list. Requires subscribing to tool.call; omitted/null means the selected hook matches all tools, an explicit [] matches none.
         timeoutMs:
           type: integer
           default: 3000
@@ -3824,6 +3834,7 @@ components:
           writeOnly: true
           description: Required HMAC signing/encryption secret (stored encrypted with a key version, never returned).
     PolicyHookUpdate:
+      description: Until wait delivery is available, the resulting hook must be disabled if it subscribes to tool.call.
       type: object
       additionalProperties: false
       properties:
@@ -3840,7 +3851,16 @@ components:
           type: array
           items:
             type: string
-            enum: [request.input]
+            enum: [request.input, tool.call]
+        toolFilter:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 128
+            description: Tool name or mcp:<server>/<tool> selector ("mcp:<server>/*" wildcard allowed); S1 syntax/limits.
+          nullable: true
+          description: Omit to keep the stored filter; explicit null clears it (restores the default); requires subscribing to tool.call. Dropping tool.call clears the stored filter.
         timeoutMs:
           type: integer
           minimum: 100
@@ -3871,6 +3891,12 @@ components:
           type: array
           items:
             type: string
+        toolFilter:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: null = default (selected hook matches all tools); [] = matches none (D12 A).
         timeoutMs:
           type: integer
         hasSecret:

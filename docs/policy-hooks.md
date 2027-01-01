@@ -19,7 +19,7 @@ Policy Hook 是控制面对 `POST /v1/requests/:id/input`（租户审批/拒绝/
 | `agent_id` | 可选 uuid；`NULL` = 租户默认 hook，非空 = 该 Agent 专用 hook |
 | `url` | 必填，**仅 `https://`**，≤2048，不允许 userinfo；`http://` 拒绝（`400`） |
 | `enabled` | 默认 `true` |
-| `events` | 非空数组，当前仅支持 `"request.input"`（默认） |
+| `events` | 非空数组，支持 `"request.input"`（默认）与 `"tool.call"`（tool.call 的订阅与 `toolFilter` 语义见 `docs/tool-policy.md`） |
 | `timeout_ms` | 默认 `3000`，范围 `100..30000` |
 | `secret_ciphertext` | **必填**签名 secret 的 AES-256-GCM 密文（API 永不返回/记录明文） |
 | `secret_key_version` | 加密所用密钥版本（支持轮换解密） |

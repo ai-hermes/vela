@@ -9,7 +9,10 @@ import (
 
 // PolicyHook is the admin-facing view of vela.policy_hooks. SecretCiphertext
 // is never serialized; HasSecret indicates that a required signing secret is
-// configured.
+// configured. ToolFilter applies only to tool.call subscriptions: nil means
+// the hook matches all tools, an empty array matches none (D12 A). Generation
+// bumps on every admin update and is pinned at admission (D13 A); it is
+// internal to the control plane, never serialized to admin responses.
 type PolicyHook struct {
 	ID               uuid.UUID  `json:"id"`
 	TenantID         string     `json:"tenantId"`
@@ -17,6 +20,8 @@ type PolicyHook struct {
 	URL              string     `json:"url"`
 	Enabled          bool       `json:"enabled"`
 	Events           []string   `json:"events"`
+	ToolFilter       []string   `json:"toolFilter"`
+	Generation       int64      `json:"-"`
 	TimeoutMS        int        `json:"timeoutMs"`
 	SecretCiphertext []byte     `json:"-"`
 	SecretKeyVersion int        `json:"-"`
