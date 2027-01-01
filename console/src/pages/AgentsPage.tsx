@@ -24,6 +24,7 @@ import {
 } from '../lib/aggregateBindings';
 import { useAuthStore } from '../stores/auth';
 import { useAgentsStore } from '../stores/agents';
+import { RevisionsPanel } from '../revisions/RevisionsPanel.js';
 import { TokenRequired } from '../components/TokenRequired';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -59,6 +60,7 @@ export function AgentsPage() {
   const [toggleError, setToggleError] = useState('');
   const [toggleMessage, setToggleMessage] = useState('');
   const [expandedAgentId, setExpandedAgentId] = useState('');
+  const [revisionsAgentId, setRevisionsAgentId] = useState('');
   const [bindingsPanel, setBindingsPanel] = useState<BindingsPanelState | null>(null);
   const [actionPending, setActionPending] = useState<{
     agentId: string;
@@ -69,6 +71,7 @@ export function AgentsPage() {
   const [actionMessage, setActionMessage] = useState('');
   const bindingsRequestRef = useRef(0);
   const expandedAgentIdRef = useRef('');
+  const revisionsAgentIdRef = useRef('');
 
   const closeBindingsPanel = () => {
     bindingsRequestRef.current += 1;
@@ -80,6 +83,20 @@ export function AgentsPage() {
     setActionMessage('');
   };
 
+  const closeRevisionsPanel = () => {
+    revisionsAgentIdRef.current = '';
+    setRevisionsAgentId('');
+  };
+
+  const onViewRevisions = (agent: Agent) => {
+    if (revisionsAgentId === agent.id) {
+      closeRevisionsPanel();
+      return;
+    }
+    revisionsAgentIdRef.current = agent.id;
+    setRevisionsAgentId(agent.id);
+  };
+
   useEffect(() => {
     bindingsRequestRef.current += 1;
     expandedAgentIdRef.current = '';
@@ -88,12 +105,15 @@ export function AgentsPage() {
     setActionPending(null);
     setActionError('');
     setActionMessage('');
+    revisionsAgentIdRef.current = '';
+    setRevisionsAgentId('');
     if (tenantId) void load();
     else reset();
   }, [tenantId, load, reset]);
 
   const onRefreshAgents = () => {
     closeBindingsPanel();
+    closeRevisionsPanel();
     void load();
   };
 
@@ -232,6 +252,9 @@ export function AgentsPage() {
     : undefined;
   const panel =
     expandedAgent && bindingsPanel?.agentId === expandedAgent.id ? bindingsPanel : null;
+  const revisionAgent = revisionsAgentId
+    ? agents.find((agent) => agent.id === revisionsAgentId)
+    : undefined;
 
   return (
     <div className="space-y-4">
@@ -356,6 +379,15 @@ export function AgentsPage() {
                             {expanded ? '收起 aggregates' : '查看 aggregates'}
                           </Button>
                         )}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          aria-expanded={revisionsAgentId === agent.id}
+                          title="查看该 Agent 的 config revisions（MCP 配置与恢复）"
+                          onClick={() => onViewRevisions(agent)}
+                        >
+                          {revisionsAgentId === agent.id ? '收起 revisions' : '查看 revisions'}
+                        </Button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -538,6 +570,40 @@ export function AgentsPage() {
                   })}
                 </TableBody>
               </Table>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {revisionAgent && (
+        <Card>
+          <CardHeader className="flex-row items-start justify-between gap-4">
+            <div className="space-y-1.5">
+              <CardTitle className="text-base">
+                Config revisions · {revisionAgent.name}
+              </CardTitle>
+              <CardDescription>
+                tenantId <code>{revisionAgent.tenantId}</code> / agentId{' '}
+                <code>{revisionAgent.id}</code>。通过{' '}
+                <code>GET /admin/v1/tenants/…/agents/…/config-revisions</code> 读取。
+              </CardDescription>
+            </div>
+            <Button variant="ghost" size="sm" onClick={closeRevisionsPanel}>
+              关闭
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {!adminSession ? (
+              <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                未登录 admin：查看 config revisions 与恢复归档 revision 需要 admin 会话，请先到
+                Admin 页登录。
+              </div>
+            ) : (
+              <RevisionsPanel
+                tenantId={revisionAgent.tenantId}
+                agentId={revisionAgent.id}
+                agentName={revisionAgent.name}
+              />
             )}
           </CardContent>
         </Card>

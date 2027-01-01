@@ -1,4 +1,4 @@
-import { API_BASE, ApiError, getCSRFToken } from '../api/client.js';
+import { API_BASE, ApiError, apiFetch, getCSRFToken } from '../api/client.js';
 
 interface McpServer {
   transport: 'http';
@@ -14,7 +14,36 @@ export interface McpRevision {
   revisionId: string;
   status: 'draft' | 'pending_approval' | 'active' | 'rejected' | 'archived';
   activatedAt?: string | null;
+  /** Immediate source revision for a restored copy; absent on regular revisions. */
+  restoredFrom?: string | null;
   config: { mcpServers?: Record<string, McpServer> };
+}
+
+/** Admin GET `/config-revisions` (paginated, newest first; capped at 100 rows). */
+export async function listMcpRevisions(
+  tenantId: string,
+  agentId: string,
+  signal?: AbortSignal,
+): Promise<McpRevision[]> {
+  const revisionsPath = `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/config-revisions`;
+  const payload = await apiFetch<{ revisions?: unknown }>(revisionsPath, {
+    auth: 'admin',
+    query: { limit: 100 },
+    signal,
+  });
+  if (!Array.isArray(payload.revisions)) throw new Error('Missing config revisions list');
+  return payload.revisions as McpRevision[];
+}
+
+export function describeMcpRevisionsError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 401) return '管理员会话已失效，请重新登录。';
+    if (error.status === 403) return '当前管理员会话没有查看该 Agent config revisions 的权限。';
+    if (error.status === 404) return 'Agent 不存在或不属于该租户（404）。';
+    if (error.status === 503) return 'config revisions 暂不可用，请稍后重试。';
+    return `加载 config revisions 失败（HTTP ${error.status}）。`;
+  }
+  return '加载 config revisions 失败，请重试。';
 }
 
 type RestoreSource = Pick<McpRevision, 'tenantId' | 'agentId' | 'revisionId'>;
