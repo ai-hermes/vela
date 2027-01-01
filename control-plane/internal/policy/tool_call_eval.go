@@ -17,6 +17,8 @@ import (
 
 const maxToolCallReasonBytes = 512
 
+const ToolCallInvalidResponse = "policy_invalid_response"
+
 var ErrToolCallDecisionConflict = errors.New("conflicting tool.call decision")
 
 var errToolCallRequireApproval = &EvalError{Kind: "invalid_response"}
@@ -154,6 +156,7 @@ func EvaluateToolCall(ctx context.Context, store ToolCallEvaluationStore, client
 type toolCallCallback struct{ timestamp, signature string }
 
 // ResolveToolCallCallback requires metadata loaded for the route's wait ID.
+// It returns the verified incoming decision alongside storage or conflict errors.
 func ResolveToolCallCallback(ctx context.Context, store ToolCallEvaluationStore, e ToolCallEvaluation,
 	timestamp, signature string, now time.Time, raw []byte,
 ) (*ToolCallDecision, error) {
@@ -171,7 +174,7 @@ func ResolveToolCallCallback(ctx context.Context, store ToolCallEvaluationStore,
 func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCallEvaluation,
 	raw []byte, callback *toolCallCallback,
 ) (*ToolCallDecision, error) {
-	var result *ToolCallDecision
+	var result, verified *ToolCallDecision
 	err := store.TransactToolCall(ctx, e.TenantID, e.Key, func(hook *ToolCallHook, secret []byte, saved *ToolCallDecision) (*ToolCallDecision, error) {
 		if err := e.validateHook(hook); err != nil {
 			return nil, err
@@ -185,7 +188,10 @@ func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCa
 			if callback != nil && err != errToolCallRequireApproval {
 				return nil, err
 			}
-			incoming = &ToolCallDecision{Decision: "deny", Reason: "policy_invalid_response"}
+			incoming = &ToolCallDecision{Decision: "deny", Reason: ToolCallInvalidResponse}
+		}
+		if callback != nil {
+			verified = incoming
 		}
 		if saved != nil {
 			if incoming != nil && incoming.Decision != "pending" && *incoming != *saved {
@@ -201,7 +207,7 @@ func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCa
 		return incoming, nil
 	})
 	if err != nil {
-		return nil, err
+		return verified, err
 	}
 	return result, nil
 }

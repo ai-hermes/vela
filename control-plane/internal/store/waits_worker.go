@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
@@ -261,6 +262,21 @@ func (s *Store) expireOneDueWait(ctx context.Context, row db.DueOpenWaitRow, pay
 	if row.Kind == "approval" {
 		if err := saveToolCallReceipt(ctx, tx, row.ID, "deny", "policy_timeout", "timeout"); err != nil {
 			return domain.ExpiredWait{}, false, fmt.Errorf("save tool.call timeout decision: %w", err)
+		}
+		if s.businessAudit {
+			var awaitingCallback bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM vela.tool_call_evaluations
+				WHERE wait_id = $1 AND policy_wait_id IS NOT NULL)`, row.ID).Scan(&awaitingCallback); err != nil {
+				return domain.ExpiredWait{}, false, fmt.Errorf("load tool.call timeout phase: %w", err)
+			}
+			evidence := domain.PolicyAudit{ActionID: row.ID.String(), Phase: domain.PolicyAuditEvaluation,
+				Decision: "deny", Result: audit.ResultFailure, ReasonCode: "policy_timeout"}
+			if awaitingCallback {
+				evidence.Phase, evidence.Result = domain.PolicyAuditContinuation, audit.ResultDenied
+			}
+			if err := s.enqueuePolicyAudit(ctx, tx, row.TenantID, row.RequestUUID.UUID, &evidence, ""); err != nil {
+				return domain.ExpiredWait{}, false, err
+			}
 		}
 	}
 	if row.RequestUUID.Valid {

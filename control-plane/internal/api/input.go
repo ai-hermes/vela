@@ -152,7 +152,8 @@ func (a API) inputRequest(c *gin.Context) {
 	}
 	owner := "api-input-" + uuid.NewString()
 	handler := a.inputHandler()
-	if a.inputPolicyGate(c, store, request, parsed, resolvedBy) {
+	policyAudit, handled := a.inputPolicyGate(c, request, parsed, resolvedBy)
+	if handled {
 		return
 	}
 
@@ -161,7 +162,7 @@ func (a API) inputRequest(c *gin.Context) {
 			TenantID: request.TenantID, RequestUUID: request.ID,
 			Target: parsed.Target, Kind: parsed.Kind, Payload: parsed.Payload,
 			IdempotencyKey: parsed.IdempotencyKey, RequestHash: parsed.RequestHash,
-			ResolvedBy: resolvedBy, Owner: owner, Lease: inputDeliveryLease,
+			ResolvedBy: resolvedBy, Owner: owner, Lease: inputDeliveryLease, PolicyAudit: policyAudit,
 		})
 		if err != nil {
 			a.writeInputStoreError(c, request, parsed, err)
@@ -203,7 +204,7 @@ func (a API) inputRequest(c *gin.Context) {
 	prepared, err := store.PrepareMessageInput(c.Request.Context(), domain.MessageInputPrepareParams{
 		TenantID: request.TenantID, RequestUUID: request.ID, Payload: parsed.Payload,
 		IdempotencyKey: parsed.IdempotencyKey, RequestHash: parsed.RequestHash,
-		Owner: owner, Lease: inputDeliveryLease,
+		Owner: owner, Lease: inputDeliveryLease, PolicyAudit: policyAudit,
 	})
 	if err != nil {
 		a.writeInputStoreError(c, request, parsed, err)

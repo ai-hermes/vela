@@ -91,7 +91,7 @@ func (e ToolCallEvaluator) evaluate(ctx context.Context, candidate domain.ToolCa
 type PolicyDecisionStore interface {
 	ResolveTenantInput(context.Context, domain.TenantInputParams) (domain.TenantInputResult, error)
 	PrepareMessageInput(context.Context, domain.MessageInputPrepareParams) (domain.MessageInputPrepareResult, error)
-	RecordPolicyRejectedReceipt(context.Context, domain.RequestWait, domain.PolicyAction, int, string) error
+	RecordPolicyRejectedReceipt(context.Context, domain.RequestWait, domain.PolicyAction, int, string, *domain.PolicyAudit) error
 }
 
 // PolicyDecisionHandler resolves a policy_decision wait by continuing the
@@ -140,12 +140,14 @@ func (h PolicyDecisionHandler) Deliver(ctx context.Context, wait domain.RequestW
 		}
 		return h.reject(ctx, wait, action, source, reason)
 	}
+	evidence := &domain.PolicyAudit{ActionID: action.ID, Phase: domain.PolicyAuditContinuation,
+		Decision: "allow", Result: audit.ResultSuccess}
 	if action.HasTarget {
 		if _, err := h.Store.ResolveTenantInput(ctx, domain.TenantInputParams{
 			TenantID: wait.TenantID, RequestUUID: *wait.RequestUUID,
 			Target: action.Target, Kind: action.Kind, Payload: action.Payload,
 			IdempotencyKey: action.IdempotencyKey, RequestHash: action.RequestHash,
-			ResolvedBy: action.ResolvedBy, QueueOnly: true, ReceiptID: actionUUID,
+			ResolvedBy: action.ResolvedBy, QueueOnly: true, ReceiptID: actionUUID, PolicyAudit: evidence,
 		}); err != nil {
 			return h.handleContinuationError(ctx, wait, action, source, err)
 		}
@@ -156,7 +158,7 @@ func (h PolicyDecisionHandler) Deliver(ctx context.Context, wait domain.RequestW
 	if _, err := h.Store.PrepareMessageInput(ctx, domain.MessageInputPrepareParams{
 		TenantID: wait.TenantID, RequestUUID: *wait.RequestUUID,
 		Payload: action.Payload, IdempotencyKey: action.IdempotencyKey,
-		RequestHash: action.RequestHash, QueueOnly: true, ReceiptID: actionUUID,
+		RequestHash: action.RequestHash, QueueOnly: true, ReceiptID: actionUUID, PolicyAudit: evidence,
 	}); err != nil {
 		return h.handleContinuationError(ctx, wait, action, source, err)
 	}
@@ -186,7 +188,9 @@ func (h PolicyDecisionHandler) handleContinuationError(ctx context.Context, wait
 	default:
 		return err
 	}
-	if recordErr := h.Store.RecordPolicyRejectedReceipt(ctx, wait, action, status, message); recordErr != nil {
+	evidence := &domain.PolicyAudit{ActionID: action.ID, Phase: domain.PolicyAuditContinuation,
+		Decision: "allow", Result: audit.ResultFailure, ReasonCode: reason}
+	if recordErr := h.Store.RecordPolicyRejectedReceipt(ctx, wait, action, status, message, evidence); recordErr != nil {
 		return recordErr
 	}
 	h.auditDecision(wait, action, source, "allow", audit.ResultFailure, reason, message)
@@ -200,7 +204,12 @@ func (h PolicyDecisionHandler) reject(ctx context.Context, wait domain.RequestWa
 	if reason != "" && reason != "denied" {
 		message = "input denied by policy: " + policy.SanitizeReason(reason)
 	}
-	if err := h.Store.RecordPolicyRejectedReceipt(ctx, wait, action, 403, message); err != nil {
+	evidence := &domain.PolicyAudit{ActionID: action.ID, Phase: domain.PolicyAuditContinuation,
+		Decision: "deny", Result: audit.ResultDenied, Reason: reason}
+	if source == "timeout" {
+		evidence.ReasonCode = "policy_timeout"
+	}
+	if err := h.Store.RecordPolicyRejectedReceipt(ctx, wait, action, 403, message, evidence); err != nil {
 		return err
 	}
 	h.auditDecision(wait, action, source, "deny", audit.ResultDenied, "denied", reason)

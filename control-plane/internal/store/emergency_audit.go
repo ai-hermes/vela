@@ -13,9 +13,9 @@ import (
 
 const emergencyStopAuditEvent = "aggregate.emergency_stop"
 
-var emergencyIncidentReference = regexp.MustCompile(`^[A-Z]{2,12}-[0-9]{1,12}$`)
+var auditIncidentReference = regexp.MustCompile(`^[A-Z]{2,12}-[0-9]{1,12}$`)
 
-func emergencyAdminAuditAttrs(reason string) map[string]any {
+func redactAuditReason(reason string) string {
 	clean := strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '
@@ -23,10 +23,14 @@ func emergencyAdminAuditAttrs(reason string) map[string]any {
 		return r
 	}, reason))
 	// A free-form reason can contain credentials in an arbitrary format.
-	if !emergencyIncidentReference.MatchString(clean) {
+	if !auditIncidentReference.MatchString(clean) {
 		clean = "[REDACTED]"
 	}
-	return map[string]any{"reason": clean}
+	return clean
+}
+
+func emergencyAdminAuditAttrs(reason string) map[string]any {
+	return map[string]any{"reason": redactAuditReason(reason)}
 }
 
 func emergencyRecoveryAuditAttrs(agentID uuid.UUID, aggregateID, action, reason string) map[string]any {

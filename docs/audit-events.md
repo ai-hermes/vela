@@ -154,6 +154,11 @@ HTTP `404`，或其他存储错误导致 HTTP `503` 时，均记为 `failure`。
 记录反查，以 `wait.TenantID` 归属租户。无法通过 wait 确认租户的尝试不写入
 租户链，验签前的不可用分支沿用运行诊断。验签后因无效 JSON 或不合法决议
 返回的 `400` 不写入审计。
+
+签名有效的 `tool.call` 回调若传入 `require_approval`，首次以 `deny` 结算且返回
+`200` 时仅写一条 `policy.decision.resolve`，其 `decision` 为 `deny`、`result` 为
+`success`，证据 `reason` 为固定码 `policy_invalid_response`。此分支不写额外的
+`request.policy`，同类回调返回 `409` 时不新增审计事件。
 [control-plane/internal/api/policy.go:807](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L806-L842) · [control-plane/internal/api/policy.go:886](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L885-L907) · [control-plane/internal/api/policy.go:877](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L872-L883) · [control-plane/internal/api/policy.go:846](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L845-L869) · [control-plane/internal/api/policy.go:798](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L796-L842)
 
 业务状态与审计 outbox 在同一 PG 事务提交，由可重试的消费者追加链。
@@ -174,6 +179,9 @@ principal（`admin_principal`）、限长且清洗过的 `reason`，以及存在
 的凭据，无法安全保留的内容用固定脱敏值代替。原始工具参数或结果、路径、hook 正文、token、
 API key 明文和错误正文不进入证据。现有 stdout 记录管理员与原因，
 并用 key ID 关联凭据操作。
+
+紧急操作和 Policy Hook 审计的自由文本原因仅保留清洗后的工单号，
+其余使用固定值 `[REDACTED]`。系统生成的固定原因码可直接保留。
 [control-plane/internal/api/emergency.go:67](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/emergency.go#L67-L68) · [control-plane/internal/provision/emergency.go:359](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/provision/emergency.go#L353-L359) · [control-plane/internal/api/registry.go:77](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/registry.go#L77)
 
 上述拒绝、归档和运行预算变更均记入所属租户链，`actor` 固定为 `admin`，

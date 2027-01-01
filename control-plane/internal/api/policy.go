@@ -45,13 +45,21 @@ type policyInputStore interface {
 	FindPolicyDecisionByInputKey(context.Context, string, uuid.UUID, string) (domain.PolicyDecisionPending, bool, error)
 	CreatePolicyDecision(context.Context, domain.PolicyDecisionCreateParams) (domain.PolicyDecisionPending, error)
 	LookupSubmissionWaitForPolicy(context.Context, string, uuid.UUID, string, string, json.RawMessage) (domain.RequestWait, error)
-	RecordRejectedInputReceipt(context.Context, string, uuid.UUID, uuid.UUID, domain.PolicyAction, int, string) error
+	RecordRejectedInputReceipt(context.Context, string, uuid.UUID, uuid.UUID, domain.PolicyAction, int, string, *domain.PolicyAudit) error
 }
 
 type policyCallbackStore interface {
 	LookupPolicyDecisionForCallback(context.Context, string) (domain.RequestWait, domain.PolicyAction, error)
 	ResolvePolicyDecision(context.Context, domain.PolicyDecisionResolveParams) (domain.RequestWait, bool, error)
 	ClaimWaitByID(context.Context, uuid.UUID, string, time.Duration) (domain.WaitClaim, error)
+}
+
+func (a API) recordPolicyAudit(ctx context.Context, tenantID string, requestID uuid.UUID, evidence domain.PolicyAudit) {
+	if recorder, ok := a.Store.(interface {
+		RecordPolicyAudit(context.Context, string, uuid.UUID, domain.PolicyAudit)
+	}); ok {
+		recorder.RecordPolicyAudit(ctx, tenantID, requestID, evidence)
+	}
 }
 
 func (a API) policyHTTPClient() *http.Client {
@@ -678,84 +686,93 @@ func (a API) validatePolicyInputTarget(ctx context.Context, store policyInputSto
 	}
 }
 
-func (a API) inputPolicyGate(c *gin.Context, store inputStore, request domain.Request,
-	parsed parsedInput, resolvedBy string) bool {
+func (a API) inputPolicyGate(c *gin.Context, request domain.Request,
+	parsed parsedInput, resolvedBy string) (*domain.PolicyAudit, bool) {
 	policyStore, ok := a.Store.(policyInputStore)
 	if !ok {
-		return false
+		return nil, false
 	}
 	ctx := c.Request.Context()
 	replay, found, err := policyStore.LookupInputReceipt(ctx, request.TenantID, request.ID,
 		parsed.IdempotencyKey, parsed.RequestHash)
 	if err != nil {
 		a.writeInputStoreError(c, request, parsed, err)
-		return true
+		return nil, true
 	}
 	if found {
 		a.respondReceiptReplay(c, request, parsed, replay.Receipt)
-		return true
+		return nil, true
 	}
 	pending, found, err := policyStore.FindPolicyDecisionByInputKey(ctx, request.TenantID, request.ID, parsed.IdempotencyKey)
 	if err != nil {
 		a.writeInputStoreError(c, request, parsed, err)
-		return true
+		return nil, true
 	}
 	if found {
 		if pending.Action.RequestHash != parsed.RequestHash {
 			a.writeInputStoreError(c, request, parsed, domain.ErrIdempotencyConflict)
-			return true
+			return nil, true
 		}
 		if pending.State == "open" {
 			a.respondPolicyPending(c, request, pending)
-			return true
+			return nil, true
 		}
 		if pending.Decision != nil && pending.Decision.Decision == "allow" {
 			// The callback resolved allow but the continuation receipt is not
 			// visible yet; return the same pending response without re-running
 			// the hook or creating a duplicate wait.
 			a.respondPolicyPending(c, request, pending)
-			return true
+			return nil, true
 		}
 		reason := "denied"
 		if pending.Decision != nil && pending.Decision.Reason != "" {
 			reason = pending.Decision.Reason
 		}
 		message := policyDeniedMessage(reason)
+		evidence := domain.PolicyAudit{ActionID: pending.Action.ID, Phase: domain.PolicyAuditContinuation,
+			Decision: "deny", Result: audit.ResultDenied, Reason: reason}
+		if pending.Decision != nil && pending.Decision.Source == "timeout" {
+			evidence.ReasonCode = "policy_timeout"
+		}
 		if err := policyStore.RecordRejectedInputReceipt(ctx, request.TenantID, request.AgentID,
-			request.ID, pending.Action, http.StatusForbidden, message); err != nil {
+			request.ID, pending.Action, http.StatusForbidden, message, &evidence); err != nil {
 			a.writeInputStoreError(c, request, parsed, err)
-			return true
+			return nil, true
 		}
 		a.auditInput(c, request, parsed.Kind, parsed.Target, pending.WaitID.String(), audit.ResultDenied, "policy_denied")
 		a.respondPolicyDenied(c, reason)
-		return true
+		return nil, true
 	}
 	hookStore, ok := a.Store.(policyHookStore)
 	if !ok {
-		return false
+		return nil, false
 	}
 	hook, err := hookStore.ResolvePolicyHook(ctx, request.TenantID, request.AgentID, "request.input")
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false
+		return nil, false
 	}
 	if err != nil {
 		a.logger().Warn("resolve policy hook failed", "tenant_id", request.TenantID, "error", err)
 		a.writeInputStoreError(c, request, parsed, err)
-		return true
+		return nil, true
 	}
 	targetWait, err := a.validatePolicyInputTarget(ctx, policyStore, request, parsed)
 	if err != nil {
 		a.writeInputStoreError(c, request, parsed, err)
-		return true
+		return nil, true
 	}
 	delta := policy.BuildPermissionDelta(parsed.Kind, parsed.Target, parsed.HasTarget,
 		domain.InputPayloadOverridesArguments(parsed.Payload), pendingTargetInfo(targetWait))
 	actionID := uuid.NewString()
 	result := a.evaluateInputPolicy(ctx, hook, request, parsed, resolvedBy, actionID, delta)
+	evidence := &domain.PolicyAudit{ActionID: actionID, Phase: domain.PolicyAuditEvaluation,
+		Actor: "tenant", Result: audit.ResultSuccess, Reason: result.Response.Reason}
 	switch result.Outcome {
 	case policyOutcomeAllow:
-		return false
+		evidence.Decision = "allow"
+		return evidence, false
 	case policyOutcomeDeny:
+		evidence.Decision, evidence.Result = "deny", audit.ResultDenied
 		action := domain.PolicyAction{
 			ID: actionID, Event: "request.input", HookID: &hook.ID,
 			Kind: parsed.Kind, Target: parsed.Target, HasTarget: parsed.HasTarget,
@@ -763,21 +780,24 @@ func (a API) inputPolicyGate(c *gin.Context, store inputStore, request domain.Re
 			RequestHash: parsed.RequestHash, ResolvedBy: resolvedBy,
 		}
 		if err := policyStore.RecordRejectedInputReceipt(ctx, request.TenantID, request.AgentID,
-			request.ID, action, http.StatusForbidden, policyDeniedMessage(result.Reason)); err != nil {
+			request.ID, action, http.StatusForbidden, policyDeniedMessage(result.Reason), evidence); err != nil {
 			a.writeInputStoreError(c, request, parsed, err)
-			return true
+			return nil, true
 		}
 		a.auditInput(c, request, parsed.Kind, parsed.Target, "", audit.ResultDenied, "policy_denied")
 		a.respondPolicyDenied(c, result.Reason)
-		return true
+		return nil, true
 	case policyOutcomeFailClosed:
+		evidence.Decision, evidence.Result, evidence.ReasonCode = "deny", audit.ResultFailure, result.ErrorKind
+		a.recordPolicyAudit(ctx, request.TenantID, request.ID, *evidence)
 		a.auditInput(c, request, parsed.Kind, parsed.Target, "", audit.ResultFailure, "policy_evaluation_failed")
 		a.respondPolicyFailed(c)
-		return true
+		return nil, true
 	case policyOutcomePending:
+		evidence.Decision = "pending"
 		pending, err := policyStore.CreatePolicyDecision(ctx, domain.PolicyDecisionCreateParams{
 			TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: request.ID,
-			SubmissionID: request.ActorSubmissionID,
+			SubmissionID: request.ActorSubmissionID, PolicyAudit: evidence,
 			Action: domain.PolicyAction{
 				ID: actionID, Event: "request.input", HookID: &hook.ID,
 				Kind: parsed.Kind, Target: parsed.Target, HasTarget: parsed.HasTarget,
@@ -787,19 +807,19 @@ func (a API) inputPolicyGate(c *gin.Context, store inputStore, request domain.Re
 		})
 		if err != nil {
 			a.writeInputStoreError(c, request, parsed, err)
-			return true
+			return nil, true
 		}
 		if pending.Replay && pending.Wait.ID == uuid.Nil {
 			if replay, found, lookupErr := policyStore.LookupInputReceipt(ctx, request.TenantID, request.ID,
 				parsed.IdempotencyKey, parsed.RequestHash); lookupErr == nil && found {
 				a.respondReceiptReplay(c, request, parsed, replay.Receipt)
-				return true
+				return nil, true
 			}
 		}
 		a.respondPolicyPending(c, request, pending)
-		return true
+		return nil, true
 	}
-	return false
+	return nil, false
 }
 
 type policyDecisionCallbackInput struct {
@@ -906,12 +926,19 @@ func (a API) resolvePolicyDecision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid decision"})
 		return
 	}
+	requestID := uuid.Nil
+	if wait.RequestUUID != nil {
+		requestID = *wait.RequestUUID
+	}
+	evidence := domain.PolicyAudit{ActionID: actionID, Phase: domain.PolicyAuditCallback, Decision: validated.Decision}
 	resolvedBy := "policy-hook:" + hook.ID.String()
 	resolvedWait, resolved, err := store.ResolvePolicyDecision(ctx, domain.PolicyDecisionResolveParams{
 		TenantID: wait.TenantID, HookID: hook.ID, ActionID: actionID,
 		Decision: validated.Decision, Reason: validated.Reason, ResolvedBy: resolvedBy,
 	})
 	if err != nil {
+		evidence.Result = audit.ResultFailure
+		a.recordPolicyAudit(ctx, wait.TenantID, requestID, evidence)
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "policy decision not found"})
 			return
@@ -921,6 +948,8 @@ func (a API) resolvePolicyDecision(c *gin.Context) {
 		return
 	}
 	if !resolved {
+		evidence.Result, evidence.ReasonCode = audit.ResultDenied, "already_resolved"
+		a.recordPolicyAudit(ctx, wait.TenantID, requestID, evidence)
 		audit.Log(a.logger(), "policy.decision.resolve", audit.ResultDenied,
 			"policy_decision_id", actionID, "decision", validated.Decision, "reason", "already_resolved")
 		c.JSON(http.StatusConflict, gin.H{"error": "policy decision already resolved"})
@@ -962,6 +991,14 @@ func (a API) resolveToolCallPolicyDecision(c *gin.Context, actionID, timestamp, 
 	}
 	receipts := store.ToolCallEvaluations{Store: db, Keys: a.PolicyKeyRing}
 	decision, err := policy.ResolveToolCallCallback(ctx, receipts, evaluation, timestamp, signature, time.Now(), body)
+	if err != nil && decision != nil && decision.Reason != policy.ToolCallInvalidResponse {
+		evidence := domain.PolicyAudit{ActionID: actionID, Phase: domain.PolicyAuditCallback,
+			Decision: decision.Decision, Result: audit.ResultFailure}
+		if errors.Is(err, policy.ErrToolCallDecisionConflict) {
+			evidence.Result, evidence.ReasonCode = audit.ResultDenied, "already_resolved"
+		}
+		db.RecordPolicyAudit(ctx, evaluation.TenantID, evaluation.Key.RequestID, evidence)
+	}
 	switch {
 	case errors.Is(err, policy.ErrToolCallDecisionConflict):
 		c.JSON(http.StatusConflict, gin.H{"error": "policy decision already resolved"})

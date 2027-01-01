@@ -81,6 +81,23 @@ type PolicyWaitPayload struct {
 	Decision *PolicyDecision `json:"decision,omitempty"`
 }
 
+// PolicyAudit carries safe decision evidence to the business transaction.
+type PolicyAudit struct {
+	ActionID   string
+	Phase      string
+	Actor      string
+	Decision   string
+	Result     string
+	Reason     string
+	ReasonCode string
+}
+
+const (
+	PolicyAuditEvaluation   = "evaluation"
+	PolicyAuditContinuation = "continuation"
+	PolicyAuditCallback     = "callback"
+)
+
 // PolicyDecisionCreateParams creates a policy_decision wait that blocks the
 // input action until a policy callback or timeout resolves it.
 type PolicyDecisionCreateParams struct {
@@ -90,6 +107,7 @@ type PolicyDecisionCreateParams struct {
 	SubmissionID *int64
 	Action       PolicyAction
 	DeadlineAt   time.Time
+	PolicyAudit  *PolicyAudit
 }
 
 // PolicyDecisionPending is the result of creating/finding a pending policy
