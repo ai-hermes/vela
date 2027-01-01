@@ -218,6 +218,9 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 	if rows == 0 {
 		return domain.TenantInputResult{}, domain.ErrInputAlreadyResolved
 	}
+	if err := s.enqueuePolicyAudit(ctx, tx, params.TenantID, params.RequestUUID, params.PolicyAudit, ""); err != nil {
+		return domain.TenantInputResult{}, err
+	}
 	if params.QueueOnly {
 		if _, err := q.TouchRequestUpdatedAt(ctx, params.RequestUUID); err != nil {
 			return domain.TenantInputResult{}, fmt.Errorf("touch request after wait resolution: %w", err)
@@ -380,6 +383,9 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 		} else if !errors.Is(claimErr, pgx.ErrNoRows) {
 			return domain.MessageInputPrepareResult{}, fmt.Errorf("claim message input receipt: %w", claimErr)
 		}
+	}
+	if err := s.enqueuePolicyAudit(ctx, tx, params.TenantID, params.RequestUUID, params.PolicyAudit, ""); err != nil {
+		return domain.MessageInputPrepareResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.MessageInputPrepareResult{}, fmt.Errorf("commit message input receipt: %w", err)

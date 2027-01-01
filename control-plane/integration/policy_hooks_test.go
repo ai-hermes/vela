@@ -123,6 +123,7 @@ func newPolicyInputTestServer(t *testing.T, db *store.Store, runtime actor.Runti
 		Store: db, Health: db, AdminToken: adminToken, Resolver: fixedResolver{runtime},
 		Logger: logger, EventPollInterval: 10 * time.Millisecond, HeartbeatInterval: time.Hour,
 		SessionTTL: time.Hour, PolicyKeyRing: ring, PolicyHTTPClient: client, PolicyAllowlist: allowlist,
+		AuditEventsEnabled: true,
 	}.Router())
 	t.Cleanup(server.Close)
 	return server
@@ -825,8 +826,23 @@ func TestToolRecoveryRejectsApproveArgumentsBeforeDelivery(t *testing.T) {
 	}
 }
 
+func requirePolicyAudit(t *testing.T, ctx context.Context, conn *pgx.Conn, requestID uuid.UUID, want ...string) {
+	t.Helper()
+	rows, err := conn.Query(ctx, `SELECT event || ':' || result || ':' || (attrs->>'decision') || ':' || COALESCE(attrs->>'reason', '')
+		FROM vela.audit_outbox WHERE tenant_id = 'integration' AND attrs->>'requestId' = $1
+		AND attrs ? 'policyDecisionId' AND attrs ? 'occurredAt' ORDER BY 1`, requestID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	slices.Sort(want)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("policy audit = %v, want %v, err = %v", got, want, err)
+	}
+}
+
 func TestPolicyInputAllowDenyFailurePermissionDeltaAndReplay(t *testing.T) {
-	ctx, db, conn := setupNotifyTest(t)
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
 	stub := newPolicyHookStub(t)
 	var logBuffer bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuffer, nil))
@@ -846,7 +862,7 @@ func TestPolicyInputAllowDenyFailurePermissionDeltaAndReplay(t *testing.T) {
 	request, waitID := createWaitRequest(t, ctx, db, conn, "policy-allow", 600, "pi_allow", "tool_approval",
 		`{"id":"pi_allow","kind":"tool_approval","name":"bash","summary":"run bash","arguments":{"command":"SECRET_ARG"}}`)
 	const inputSecret = "TOP_SECRET_INPUT_ARGUMENT"
-	stub.configure(http.StatusOK, "allow", "ok", "", 0)
+	stub.configure(http.StatusOK, "allow", "INC-301", "", 0)
 	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
 		"idempotencyKey": "allow-key", "target": "pi_allow", "kind": "approve",
 		"payload": map[string]any{"arguments": map[string]any{"command": inputSecret}},
@@ -927,6 +943,8 @@ func TestPolicyInputAllowDenyFailurePermissionDeltaAndReplay(t *testing.T) {
 	if status != http.StatusForbidden || !strings.Contains(string(raw), "role_required") || stub.callCount() != 2 {
 		t.Fatalf("deny replay status=%d hookCalls=%d raw=%s", status, stub.callCount(), raw)
 	}
+	requirePolicyAudit(t, ctx, conn, request.ID, "request.policy:success:allow:INC-301")
+	requirePolicyAudit(t, ctx, conn, denyReq.ID, "request.policy:denied:deny:[REDACTED]")
 	logs := logBuffer.String()
 	if strings.Contains(logs, inputSecret) || strings.Contains(logs, "SECRET_ARG") || strings.Contains(logs, secret) {
 		t.Fatalf("audit/operator logs leaked payload/arguments/secret: %s", logs)
@@ -976,6 +994,9 @@ func TestPolicyInputAllowDenyFailurePermissionDeltaAndReplay(t *testing.T) {
 		}
 		if receiptCountForRequestKey(t, ctx, conn, failureReq.ID, key) != 0 {
 			t.Fatalf("%s wrote a receipt", failure.name)
+		}
+		if failure.name == "timeout" {
+			requirePolicyAudit(t, ctx, conn, failureReq.ID, "request.policy:failure:deny:timeout")
 		}
 	}
 	// Retrying a previously failed key works once the hook recovers.
@@ -1083,7 +1104,7 @@ func requestWaitingAndPending(t *testing.T, baseURL string, requestID uuid.UUID)
 }
 
 func TestPolicyPendingAllowDenyTimeoutCallbackAuthStableInputIDAndWaiting(t *testing.T) {
-	ctx, db, conn := setupNotifyTest(t)
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
 	stub := newPolicyHookStub(t)
 	var logBuffer bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuffer, nil))
@@ -1182,10 +1203,27 @@ func TestPolicyPendingAllowDenyTimeoutCallbackAuthStableInputIDAndWaiting(t *tes
 		"", string(bodyRaw), otherHeaders); status != http.StatusUnauthorized {
 		t.Fatalf("cross-id callback status=%d", status)
 	}
+	if _, err := conn.Exec(ctx, `ALTER TABLE vela.audit_outbox ADD CONSTRAINT test_callback_audit_success
+		CHECK (event <> 'policy.decision.resolve' OR result <> 'success') NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	if status, raw := signedCallbackHTTP(t, server.URL, response.PolicyDecisionID, secret,
+		map[string]any{"decision": "allow"}); status != http.StatusServiceUnavailable {
+		t.Fatalf("callback with blocked audit write status=%d raw=%s", status, raw)
+	}
+	if wait := policyDecisionWait(t, ctx, conn, response.PolicyDecisionID); wait.State != "open" {
+		t.Fatalf("callback committed despite outbox failure: %s", wait.State)
+	}
+	if _, err := conn.Exec(ctx, `ALTER TABLE vela.audit_outbox DROP CONSTRAINT test_callback_audit_success`); err != nil {
+		t.Fatal(err)
+	}
 	status, raw = signedCallbackHTTP(t, server.URL, response.PolicyDecisionID, secret, map[string]any{"decision": "allow", "reason": "ok"})
 	if status != http.StatusOK || !strings.Contains(string(raw), `"decision":"allow"`) {
 		t.Fatalf("callback allow status=%d raw=%s", status, raw)
 	}
+	requirePolicyAudit(t, ctx, conn, request.ID, "policy.decision.resolve:failure:allow:",
+		"policy.decision.resolve:success:allow:[REDACTED]", "request.policy:success:pending:[REDACTED]",
+		"request.policy:success:allow:")
 	if state, _, _ := waitDBState(t, ctx, conn, targetWait); state != "resolved" {
 		t.Fatalf("allow continuation target wait state=%s", state)
 	}
@@ -1336,6 +1374,8 @@ func TestPolicyPendingAllowDenyTimeoutCallbackAuthStableInputIDAndWaiting(t *tes
 	if status != http.StatusForbidden || !strings.Contains(string(raw), "policy_timeout") {
 		t.Fatalf("timeout replay status=%d raw=%s", status, raw)
 	}
+	requirePolicyAudit(t, ctx, conn, timeoutReq.ID, "request.policy:success:pending:[REDACTED]",
+		"request.policy:denied:deny:policy_timeout")
 	timeoutPolicyWait := policyDecisionWait(t, ctx, conn, timeoutResponse.PolicyDecisionID)
 	if timeoutPolicyWait.State != "accepted" || !timeoutPolicyWait.ClearedAt.Valid {
 		t.Fatalf("timeout policy wait not cleaned: %+v", timeoutPolicyWait)

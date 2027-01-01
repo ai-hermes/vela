@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
@@ -363,6 +364,9 @@ func (s *Store) CreatePolicyDecision(ctx context.Context, params domain.PolicyDe
 	if _, err := q.TouchRequestUpdatedAt(ctx, params.RequestUUID); err != nil {
 		return domain.PolicyDecisionPending{}, fmt.Errorf("touch request after policy wait: %w", err)
 	}
+	if err := s.enqueuePolicyAudit(ctx, tx, params.TenantID, params.RequestUUID, params.PolicyAudit, ""); err != nil {
+		return domain.PolicyDecisionPending{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.PolicyDecisionPending{}, fmt.Errorf("commit policy decision wait: %w", err)
 	}
@@ -523,6 +527,11 @@ func (s *Store) ResolvePolicyDecision(ctx context.Context, params domain.PolicyD
 	if err != nil {
 		return domain.RequestWait{}, false, fmt.Errorf("load resolved policy decision wait: %w", err)
 	}
+	evidence := domain.PolicyAudit{ActionID: params.ActionID, Phase: domain.PolicyAuditCallback,
+		Decision: params.Decision, Result: audit.ResultSuccess, Reason: params.Reason}
+	if err := s.enqueuePolicyAudit(ctx, tx, waitRow.TenantID, waitRow.RequestUUID.UUID, &evidence, ""); err != nil {
+		return domain.RequestWait{}, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.RequestWait{}, false, fmt.Errorf("commit resolve policy decision: %w", err)
 	}
@@ -566,7 +575,7 @@ func (s *Store) ClaimWaitByID(ctx context.Context, id uuid.UUID, owner string, l
 // RecordRejectedInputReceipt records a permanent rejected receipt for a policy
 // decision so later retries of the same idempotency key replay the same status
 // and message without re-evaluating policy.
-func (s *Store) RecordRejectedInputReceipt(ctx context.Context, tenantID string, agentID, requestUUID uuid.UUID, action domain.PolicyAction, status int, message string) error {
+func (s *Store) RecordRejectedInputReceipt(ctx context.Context, tenantID string, agentID, requestUUID uuid.UUID, action domain.PolicyAction, status int, message string, evidence *domain.PolicyAudit) error {
 	if status <= 0 {
 		status = http.StatusForbidden
 	}
@@ -574,26 +583,37 @@ func (s *Store) RecordRejectedInputReceipt(ctx context.Context, tenantID string,
 	if len(payload) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
-	_, err := s.queries.InsertRejectedInputReceipt(ctx, db.InsertRejectedInputReceiptParams{
+	params := db.InsertRejectedInputReceiptParams{
 		ID: uuid.New(), TenantID: tenantID, AgentID: agentID,
 		RequestUUID: requestUUID, IdempotencyKey: action.IdempotencyKey,
 		RequestHash: action.RequestHash, Kind: action.Kind, Payload: payload,
 		RejectionStatus: int32(status),
 		LastError:       nullableText(truncateProtectedText(message, 1000)),
-	})
-	if err != nil {
-		return fmt.Errorf("insert rejected policy input receipt: %w", err)
 	}
-	return nil
+	insert := func(q *db.Queries) error {
+		if _, err := q.InsertRejectedInputReceipt(ctx, params); err != nil {
+			return fmt.Errorf("insert rejected policy input receipt: %w", err)
+		}
+		return nil
+	}
+	if !s.businessAudit || evidence == nil {
+		return insert(s.queries)
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := insert(s.queries.WithTx(tx)); err != nil {
+			return err
+		}
+		return s.enqueuePolicyAudit(ctx, tx, tenantID, requestUUID, evidence, "")
+	})
 }
 
 // RecordPolicyRejectedReceipt records the permanent rejected receipt for a
 // pending policy action that was denied/timed out.
-func (s *Store) RecordPolicyRejectedReceipt(ctx context.Context, wait domain.RequestWait, action domain.PolicyAction, status int, message string) error {
+func (s *Store) RecordPolicyRejectedReceipt(ctx context.Context, wait domain.RequestWait, action domain.PolicyAction, status int, message string, evidence *domain.PolicyAudit) error {
 	if wait.RequestUUID == nil {
 		return errors.New("policy decision wait has no request")
 	}
-	return s.RecordRejectedInputReceipt(ctx, wait.TenantID, wait.AgentID, *wait.RequestUUID, action, status, message)
+	return s.RecordRejectedInputReceipt(ctx, wait.TenantID, wait.AgentID, *wait.RequestUUID, action, status, message, evidence)
 }
 
 // VoidPolicyDecisionDelivery is the policy-specific permanent failure path: it
@@ -639,6 +659,13 @@ func (s *Store) VoidPolicyDecisionDelivery(ctx context.Context, id uuid.UUID, cl
 			})
 			if receiptErr != nil {
 				return false, fmt.Errorf("insert rejected policy input receipt: %w", receiptErr)
+			}
+			if payload.Decision != nil && payload.Decision.Decision == "allow" {
+				evidence := domain.PolicyAudit{ActionID: action.ID, Phase: domain.PolicyAuditContinuation,
+					Decision: "allow", Result: audit.ResultFailure, ReasonCode: "apply_failed"}
+				if err := s.enqueuePolicyAudit(ctx, tx, waitRow.TenantID, waitRow.RequestUUID.UUID, &evidence, ""); err != nil {
+					return false, err
+				}
 			}
 		}
 	}

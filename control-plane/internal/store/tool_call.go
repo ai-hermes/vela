@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
@@ -94,6 +95,11 @@ WHERE p.request_id = $1`, candidate.RequestID, row.Name.String).Scan(
 		// A runtime should only emit an approval wait for a pinned match.
 		// Fail closed on an unexpected wait without contacting any hook.
 		if err := queueToolCallDecision(ctx, tx, q, row, policy.ToolCallDecision{Decision: "deny", Reason: "policy_unavailable"}); err != nil {
+			return evaluation, nil, 0, err
+		}
+		evidence := domain.PolicyAudit{ActionID: row.ID.String(), Phase: domain.PolicyAuditEvaluation,
+			Decision: "deny", Result: audit.ResultFailure, ReasonCode: "policy_unavailable"}
+		if err := s.enqueuePolicyAudit(ctx, tx, row.TenantID, candidate.RequestID, &evidence, ""); err != nil {
 			return evaluation, nil, 0, err
 		}
 		return evaluation, nil, 0, tx.Commit(ctx)
@@ -205,6 +211,22 @@ WHERE e.wait_id = $1 AND p.hook_id = $3 AND p.generation = $4`,
 		}
 	default:
 		return fmt.Errorf("invalid tool.call receipt decision")
+	}
+	evidence := domain.PolicyAudit{ActionID: key.WaitID.String(), Phase: domain.PolicyAuditEvaluation,
+		Decision: next.Decision, Result: audit.ResultSuccess, ReasonCode: next.Reason}
+	switch {
+	case s.ClaimGen == 0:
+		evidence.Phase = domain.PolicyAuditCallback
+	case next.Reason == policy.ToolCallInvalidResponse || next.Reason == "policy_unavailable" || next.Reason == "policy_timeout":
+		evidence.Result = audit.ResultFailure
+	case next.Decision == "deny":
+		evidence.Result = audit.ResultDenied
+	}
+	if next.Decision == "deny" && evidence.ReasonCode == "" {
+		evidence.ReasonCode = "policy_denied"
+	}
+	if err := s.Store.enqueuePolicyAudit(ctx, tx, wait.TenantID, key.RequestID, &evidence, ""); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

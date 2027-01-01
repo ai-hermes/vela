@@ -271,7 +271,8 @@ type TenantInputParams struct {
 	QueueOnly bool
 	// ReceiptID, when non-zero, is used for the inserted receipt id (stable
 	// policy action id for policy continuations).
-	ReceiptID uuid.UUID
+	ReceiptID   uuid.UUID
+	PolicyAudit *PolicyAudit
 }
 
 // TenantInputResult is either a receipt replay (Receipt populated) or a
@@ -333,7 +334,8 @@ type MessageInputPrepareParams struct {
 	QueueOnly bool
 	// ReceiptID, when non-zero, is used for the inserted receipt id (stable
 	// policy action id for policy continuations).
-	ReceiptID uuid.UUID
+	ReceiptID   uuid.UUID
+	PolicyAudit *PolicyAudit
 }
 
 // MessageInputPrepareResult is either a receipt replay or a freshly claimed

@@ -38,7 +38,7 @@ func seedToolCallHook(t *testing.T, ctx context.Context, db *store.Store, stub *
 }
 
 func TestToolCallControlPlaneDelivery(t *testing.T) {
-	ctx, db, conn := setupNotifyTest(t)
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
 	stub := newPolicyHookStub(t)
 	ring := testPolicyKeyRing(t, 1, 0, 1)
 	runtime := &inputTestRuntime{}
@@ -155,6 +155,34 @@ func TestToolCallControlPlaneDelivery(t *testing.T) {
 			if status, _ := signedCallbackHTTP(t, server.URL, id.String(), toolCallSecret, decision); status != http.StatusConflict {
 				t.Fatalf("duplicate callback status=%d", status)
 			}
+			if tc.reply == "require_approval" {
+				requirePolicyAudit(t, ctx, conn, request.ID, "request.policy:success:pending:",
+					"policy.decision.resolve:success:deny:policy_invalid_response")
+				if _, err := db.AppendPendingAuditEvents(ctx, 50); err != nil {
+					t.Fatal(err)
+				}
+				var page struct {
+					Items []struct {
+						Event, Result string
+						Attrs         map[string]string
+					}
+				}
+				call(t, server.URL, http.MethodGet, "/v1/audit-events", testAPIToken, nil, 200, &page)
+				projected := 0
+				for _, item := range page.Items {
+					if item.Attrs["requestId"] == request.ID.String() && item.Event == "policy.decision.resolve" {
+						projected++
+						if item.Result != "success" || !reflect.DeepEqual(item.Attrs, map[string]string{
+							"requestId": request.ID.String(), "policyDecisionId": id.String(), "decision": "deny",
+						}) {
+							t.Fatalf("unexpected tenant audit projection: %+v", item)
+						}
+					}
+				}
+				if projected != 1 {
+					t.Fatalf("found %d projected callback audit rows, want 1", projected)
+				}
+			}
 			if tc.name == "callback allow" {
 				_, err := db.ObserveRequest(ctx, domain.RequestObservation{
 					RequestID: request.ID, SubmissionID: 17, IssuedAt: time.Now(), PendingInputs: []domain.PendingInput{{
@@ -172,7 +200,7 @@ func TestToolCallControlPlaneDelivery(t *testing.T) {
 		})
 	}
 	t.Run("pending timeout settles both waits", func(t *testing.T) {
-		_, id := makeWait(t, "pending-timeout", "write")
+		request, id := makeWait(t, "pending-timeout", "write")
 		stub.configure(http.StatusOK, "pending", "", "", 0)
 		if err := evaluator.Once(ctx); err != nil {
 			t.Fatal(err)
@@ -210,6 +238,8 @@ WHERE e.wait_id = $1 AND w.id = $2`, id, policyWaitID).
 			t.Fatalf("evaluation after timeout: decision=%s reason=%s", decision, reason)
 		}
 		checkDelivery(t, id, "error", "code", "expired")
+		requirePolicyAudit(t, ctx, conn, request.ID, "request.policy:success:pending:",
+			"request.policy:denied:deny:policy_timeout")
 	})
 	t.Run("lost delivery", func(t *testing.T) {
 		_, id := makeWait(t, "lost delivery", "write")
