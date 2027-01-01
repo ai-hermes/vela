@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -78,12 +79,13 @@ func (a API) decryptPolicySecret(hook domain.PolicyHook) ([]byte, error) {
 }
 
 type policyHookWriteInput struct {
-	AgentID   json.RawMessage `json:"agentId"`
-	URL       *string         `json:"url"`
-	Enabled   *bool           `json:"enabled"`
-	Events    *[]string       `json:"events"`
-	TimeoutMS *int            `json:"timeoutMs"`
-	Secret    json.RawMessage `json:"secret"`
+	AgentID    json.RawMessage `json:"agentId"`
+	URL        *string         `json:"url"`
+	Enabled    *bool           `json:"enabled"`
+	Events     *[]string       `json:"events"`
+	ToolFilter json.RawMessage `json:"toolFilter"`
+	TimeoutMS  *int            `json:"timeoutMs"`
+	Secret     json.RawMessage `json:"secret"`
 }
 
 func parseOptionalStringRaw(raw json.RawMessage) (bool, *string, error) {
@@ -116,6 +118,25 @@ func parseOptionalUUIDRaw(raw json.RawMessage) (bool, *uuid.UUID, error) {
 	return true, &parsed, nil
 }
 
+// parseOptionalStringListRaw distinguishes absent (false), explicit null
+// (present with nil), and an explicit list (present with the slice). An empty
+// list stays non-nil so reads can tell a null default from an explicit []
+// (D12 A).
+func parseOptionalStringListRaw(raw json.RawMessage) (bool, []string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, nil, nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return true, nil, nil
+	}
+	var value []string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return true, nil, errors.New("invalid toolFilter")
+	}
+	return true, value, nil
+}
+
 func decodeStrictJSON(body io.Reader, output any) error {
 	raw, err := io.ReadAll(body)
 	if err != nil {
@@ -145,6 +166,14 @@ func validatePolicyHookFields(hook *domain.PolicyHook) string {
 		return "invalid events"
 	}
 	hook.Events = events
+	if hook.ToolFilter != nil {
+		if !slices.Contains(hook.Events, policy.ToolCallEvent) {
+			return "toolFilter requires the tool.call event"
+		}
+		if err := policy.ValidateToolFilter(hook.ToolFilter); err != nil {
+			return "invalid toolFilter"
+		}
+	}
 	if hook.TimeoutMS < minPolicyTimeoutMS || hook.TimeoutMS > maxPolicyTimeoutMS {
 		return "invalid timeoutMs"
 	}
@@ -194,6 +223,12 @@ func (a API) createPolicyHook(c *gin.Context) {
 	}
 	if input.Events != nil {
 		hook.Events = *input.Events
+	}
+	if toolFilterPresent, toolFilter, err := parseOptionalStringListRaw(input.ToolFilter); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid toolFilter"})
+		return
+	} else if toolFilterPresent {
+		hook.ToolFilter = toolFilter
 	}
 	if input.TimeoutMS != nil {
 		hook.TimeoutMS = *input.TimeoutMS
@@ -289,6 +324,15 @@ func (a API) updatePolicyHook(c *gin.Context) {
 	}
 	if input.Events != nil {
 		hook.Events = *input.Events
+	}
+	if toolFilterPresent, toolFilter, err := parseOptionalStringListRaw(input.ToolFilter); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid toolFilter"})
+		return
+	} else if toolFilterPresent {
+		hook.ToolFilter = toolFilter
+	} else if !slices.Contains(hook.Events, policy.ToolCallEvent) {
+		// Dropping the tool.call subscription clears the stored filter (D12 A).
+		hook.ToolFilter = nil
 	}
 	if input.TimeoutMS != nil {
 		hook.TimeoutMS = *input.TimeoutMS

@@ -2,21 +2,21 @@
 
 -- name: InsertPolicyHook :one
 INSERT INTO vela.policy_hooks
-    (id, tenant_id, agent_id, url, enabled, events, timeout_ms, secret_ciphertext, secret_key_version)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, tenant_id, agent_id, url, enabled, events, timeout_ms,
-          secret_ciphertext, secret_key_version, created_at, updated_at;
+    (id, tenant_id, agent_id, url, enabled, events, tool_filter, timeout_ms, secret_ciphertext, secret_key_version)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, tenant_id, agent_id, url, enabled, events, tool_filter, generation,
+          timeout_ms, secret_ciphertext, secret_key_version, created_at, updated_at;
 
 -- name: ListPolicyHooks :many
-SELECT id, tenant_id, agent_id, url, enabled, events, timeout_ms,
-       secret_ciphertext, secret_key_version, created_at, updated_at
+SELECT id, tenant_id, agent_id, url, enabled, events, tool_filter, generation,
+       timeout_ms, secret_ciphertext, secret_key_version, created_at, updated_at
 FROM vela.policy_hooks
 WHERE tenant_id = $1
 ORDER BY (agent_id IS NULL), created_at, id;
 
 -- name: GetPolicyHook :one
-SELECT id, tenant_id, agent_id, url, enabled, events, timeout_ms,
-       secret_ciphertext, secret_key_version, created_at, updated_at
+SELECT id, tenant_id, agent_id, url, enabled, events, tool_filter, generation,
+       timeout_ms, secret_ciphertext, secret_key_version, created_at, updated_at
 FROM vela.policy_hooks
 WHERE tenant_id = $1 AND id = $2;
 
@@ -26,20 +26,22 @@ SET agent_id = $3,
     url = $4,
     enabled = $5,
     events = $6,
-    timeout_ms = $7,
-    secret_ciphertext = $8,
-    secret_key_version = $9,
+    tool_filter = $7,
+    generation = generation + 1,
+    timeout_ms = $8,
+    secret_ciphertext = $9,
+    secret_key_version = $10,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, agent_id, url, enabled, events, timeout_ms,
-          secret_ciphertext, secret_key_version, created_at, updated_at;
+RETURNING id, tenant_id, agent_id, url, enabled, events, tool_filter, generation,
+          timeout_ms, secret_ciphertext, secret_key_version, created_at, updated_at;
 
 -- name: DeletePolicyHook :execrows
 DELETE FROM vela.policy_hooks WHERE tenant_id = $1 AND id = $2;
 
 -- name: ResolvePolicyHook :one
-SELECT id, tenant_id, agent_id, url, enabled, events, timeout_ms,
-       secret_ciphertext, secret_key_version, created_at, updated_at
+SELECT id, tenant_id, agent_id, url, enabled, events, tool_filter, generation,
+       timeout_ms, secret_ciphertext, secret_key_version, created_at, updated_at
 FROM vela.policy_hooks
 WHERE tenant_id = $1
   AND enabled

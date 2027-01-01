@@ -327,6 +327,12 @@ func TestValidateDecisionURLAndEvents(t *testing.T) {
 	if _, ok := ValidateEventList([]string{"other"}); ok {
 		t.Fatal("unknown event accepted")
 	}
+	if events, ok := ValidateEventList([]string{"tool.call", "request.input"}); !ok || len(events) != 2 {
+		t.Fatalf("tool.call events = %v ok=%v", events, ok)
+	}
+	if events, ok := ValidateEventList([]string{"tool.call", "tool.call"}); !ok || len(events) != 1 || events[0] != ToolCallEvent {
+		t.Fatalf("deduplicated tool.call events = %v ok=%v", events, ok)
+	}
 	now := time.Now()
 	if !VerifyCallbackTimestamp(strconv.FormatInt(now.Unix(), 10), now) {
 		t.Fatal("valid timestamp rejected")

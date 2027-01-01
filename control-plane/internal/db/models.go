@@ -253,6 +253,8 @@ type VelaPolicyHook struct {
 	URL              string             `json:"url"`
 	Enabled          bool               `json:"enabled"`
 	Events           []string           `json:"events"`
+	ToolFilter       []string           `json:"tool_filter"`
+	Generation       int64              `json:"generation"`
 	TimeoutMs        int32              `json:"timeout_ms"`
 	SecretCiphertext []byte             `json:"secret_ciphertext"`
 	SecretKeyVersion int32              `json:"secret_key_version"`

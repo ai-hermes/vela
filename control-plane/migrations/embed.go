@@ -65,6 +65,7 @@ var FileNames = []string{
 	"050_audit_event_read_role.sql",
 	"051_recovery_dispatch_claim.sql",
 	"052_request_admitted_at.sql",
+	"053_policy_hook_tool_filter.sql",
 }
 
-const Version = 52
+const Version = 53
