@@ -7,7 +7,48 @@ export type RunBudgetConfig = RunBudgetLimits & {
   onExhausted?: "fail" | "pending";
   maxParallel?: number;
 };
-export type BudgetSettlement = { chargedTokens: number; chargedCostNanoUsd: number };
+/** Validate the test-mode §7.4 admission object and return the engine config. */
+export function parseRunBudgetConfig(value: unknown): RunBudgetConfig {
+  const isObject = (item: unknown): item is Record<string, unknown> =>
+    item !== null && typeof item === "object" && !Array.isArray(item);
+  if (!isObject(value)) throw new RangeError("invalid runBudget");
+  const allowed = new Set([
+    "maxTokens", "maxCostNanoUsd", "ceiling", "minOutputTokens", "onExhausted", "maxParallel", "pricing",
+  ]);
+  for (const key of Object.keys(value)) if (!allowed.has(key)) throw new RangeError("invalid runBudget");
+  const positive = (input: unknown): number => {
+    if (typeof input !== "number" || !Number.isSafeInteger(input) || input <= 0) {
+      throw new RangeError("invalid runBudget");
+    }
+    return input;
+  };
+  const limits: RunBudgetLimits = {};
+  if (value.maxTokens !== undefined) limits.maxTokens = positive(value.maxTokens);
+  if (value.maxCostNanoUsd !== undefined) limits.maxCostNanoUsd = positive(value.maxCostNanoUsd);
+  if (limits.maxTokens === undefined && limits.maxCostNanoUsd === undefined) {
+    throw new RangeError("invalid runBudget");
+  }
+  const rawCeiling = value.ceiling === undefined ? limits : value.ceiling;
+  if (!isObject(rawCeiling)) throw new RangeError("invalid runBudget");
+  const ceiling: RunBudgetLimits = {};
+  for (const key of Object.keys(rawCeiling)) {
+    if (key !== "maxTokens" && key !== "maxCostNanoUsd") throw new RangeError("invalid runBudget");
+  }
+  for (const key of ["maxTokens", "maxCostNanoUsd"] as const) {
+    if (limits[key] === undefined && rawCeiling[key] !== undefined) throw new RangeError("invalid runBudget");
+    if (limits[key] !== undefined) ceiling[key] = positive(rawCeiling[key] ?? limits[key]);
+  }
+  const minOutputTokens = value.minOutputTokens === undefined ? 1 : positive(value.minOutputTokens);
+  const onExhausted = value.onExhausted === undefined ? "fail" : value.onExhausted;
+  if (onExhausted !== "fail" && onExhausted !== "pending") throw new RangeError("invalid runBudget");
+  const maxParallel = value.maxParallel === undefined ? 0 : value.maxParallel;
+  if (typeof maxParallel !== "number" || !Number.isSafeInteger(maxParallel) || maxParallel < 0) {
+    throw new RangeError("invalid runBudget");
+  }
+  return { ...limits, ceiling, minOutputTokens, onExhausted, maxParallel };
+}
+
+export type BudgetSettlement = { chargedTokens?: number; chargedCostNanoUsd?: number };
 export type ModelBudgetRequest = {
   callId: string;
   pendingId: string;
@@ -249,10 +290,11 @@ export class RunBudget {
   settleChild(pendingId: string, settlement?: BudgetSettlement): boolean {
     const hold = this.state.children[pendingId];
     if (!hold) return false;
-    this.addCharge(this.state.charged.children, {
-      tokens: integer(settlement ? settlement.chargedTokens : hold.maxTokens ?? 0),
-      cost: integer(settlement ? settlement.chargedCostNanoUsd : hold.maxCostNanoUsd ?? 0),
-    });
+    const tokens = settlement?.chargedTokens !== undefined ? integer(settlement.chargedTokens)
+      : hold.maxTokens !== undefined ? integer(hold.maxTokens) : 0n;
+    const cost = settlement?.chargedCostNanoUsd !== undefined ? integer(settlement.chargedCostNanoUsd)
+      : hold.maxCostNanoUsd !== undefined ? integer(hold.maxCostNanoUsd) : 0n;
+    this.addCharge(this.state.charged.children, { tokens, cost });
     this.state.children[pendingId] = null;
     return true;
   }
