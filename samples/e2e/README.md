@@ -56,9 +56,9 @@ Follow `runtime/deploy/substrate/README.md` and
 Memory MCP is built and released by
 [ai-hermes/vela-apps](https://github.com/ai-hermes/vela-apps) CI; do not build it
 from this repository. The script defaults `MEMORY_IMAGE` to the published digest
-`ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16`
-(tag `0.1.0`). obo-proxy has its own `Dockerfile` here. Manifests reference
-canonical images (`ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0`,
+`ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:c37519a83cb91ab7e808f735c0b8bae9829a09e6cb88f07fe4b320977dd7085a`
+(tag `0.1.1`). obo-proxy has its own `Dockerfile` here. Manifests reference
+canonical images (`ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.1`,
 `ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0`, `python:3.12-alpine`,
 `postgres:18-alpine`). Configure your own mirror with
 `IMAGE_REGISTRY` + `IMAGE_PREFIX` (the script rewrites canonical/ghcr refs via
@@ -72,8 +72,8 @@ docker build -t obo-proxy:lab samples/obo-proxy
 # docker push ...
 # Or mirror from ghcr / Docker Hub with skopeo:
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
-  docker://ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16 \
-  docker://<registry>/<prefix>/vela-apps/memory-mcp:0.1.0
+  docker://ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:c37519a83cb91ab7e808f735c0b8bae9829a09e6cb88f07fe4b320977dd7085a \
+  docker://<registry>/<prefix>/vela-apps/memory-mcp:0.1.1
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://docker.io/python:3.12-alpine \
   docker://<registry>/<prefix>/python:3.12-alpine
