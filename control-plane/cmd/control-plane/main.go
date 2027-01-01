@@ -47,6 +47,7 @@ func main() {
 		store.WithSubagentLimits(cfg.SubagentLimits()),
 		store.WithTenantQuotaDefaults(cfg.TenantQuotaLimits()),
 		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)),
+		store.WithBusinessAudit(cfg.AuditEventsEnabled),
 		store.WithToolAuditCollection(cfg.AuditEventsEnabled && cfg.ToolAuditCollectionEnabled),
 		store.WithLogger(logger))
 	if err != nil {

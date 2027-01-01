@@ -18,6 +18,16 @@ type auditEventStore interface {
 	ListAuditEvents(context.Context, string, *store.AuditEventCursor, int) ([]store.AuditEventRow, error)
 }
 
+type adminAuditFailureRecorder interface {
+	RecordAdminAuditFailure(context.Context, string, string, string, map[string]any)
+}
+
+func (a API) recordAdminAuditFailure(c *gin.Context, tenantID, event, principal string, attrs map[string]any) {
+	if recorder, ok := a.Store.(adminAuditFailureRecorder); ok && a.AuditEventsEnabled {
+		recorder.RecordAdminAuditFailure(c.Request.Context(), tenantID, event, principal, attrs)
+	}
+}
+
 type auditEventResponse struct {
 	ID         uuid.UUID      `json:"id"`
 	Event      string         `json:"event"`

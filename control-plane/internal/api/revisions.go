@@ -337,16 +337,26 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	if !a.writeConfigRevisionError(c, err) {
 		return
 	}
+	approver := adminPrincipal(c)
+	recordFailure := func() {
+		a.recordAdminAuditFailure(c, tenantID, "config_revision.activate", approver,
+			map[string]any{"agentId": agentID, "revisionId": revisionID})
+	}
+	bundleFailure := func(err error) {
+		recordFailure()
+		a.writeBundleActivationError(c, current, err)
+	}
 	if current.Status != domain.ConfigRevisionStatusDraft && current.Status != domain.ConfigRevisionStatusPendingApproval {
 		err := errors.New("revision is not activatable in its current status")
+		recordFailure()
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 			"status", current.Status, "error", audit.Error(err))
 		c.JSON(http.StatusConflict, gin.H{"error": "invalid config revision status transition"})
 		return
 	}
-	approver := adminPrincipal(c)
 	if approver == "" {
+		recordFailure()
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 			"status", current.Status, "error", "admin principal is unavailable")
@@ -354,6 +364,7 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		return
 	}
 	if current.Status == domain.ConfigRevisionStatusPendingApproval && approver == current.CreatedBy {
+		recordFailure()
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 			"status", current.Status, "error", audit.Error(domain.ErrApprovalPrincipal))
@@ -362,11 +373,13 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	}
 	config, err := domain.DecodeAgentConfig(current.Config)
 	if err != nil {
+		recordFailure()
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "stored config revision is invalid"})
 		return
 	}
 	if len(config.RunBudget) != 0 {
 		err := fmt.Errorf("%w: harness does not support run budgets", domain.ErrInvalidConfig)
+		recordFailure()
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 			"digest", current.Digest, "error", audit.Error(err))
@@ -378,12 +391,12 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	if a.ConfigBundles != nil {
 		candidate, ok := revisions.(configBundleActivationStore)
 		if !ok {
-			a.writeBundleActivationError(c, current, errors.New("config bundle activation store unavailable"))
+			bundleFailure(errors.New("config bundle activation store unavailable"))
 			return
 		}
 		needed, err := candidate.AgentNeedsConfigBundle(ctx, tenantID, agentID, a.ConfigBundles.Clusters)
 		if err != nil {
-			a.writeBundleActivationError(c, current, err)
+			bundleFailure(err)
 			return
 		}
 		if needed {
@@ -392,7 +405,7 @@ func (a API) activateConfigRevision(c *gin.Context) {
 			defer cancel()
 			ctx = work
 			if err := a.ConfigBundles.Publisher.ValidateSkills(config.Skills); err != nil {
-				a.writeBundleActivationError(c, current, err)
+				bundleFailure(err)
 				return
 			}
 		}
@@ -401,9 +414,10 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	if len(config.Skills) > 0 {
 		if a.Skills == nil {
 			if publish {
-				a.writeBundleActivationError(c, current, errors.New("skill materializer unavailable"))
+				bundleFailure(errors.New("skill materializer unavailable"))
 				return
 			}
+			recordFailure()
 			audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 				"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 				"error", "skill materializer is unavailable")
@@ -413,9 +427,10 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		result, materializeErr := a.Skills.Materialize(ctx, tenantID, agentID, config.Skills)
 		if materializeErr != nil {
 			if publish {
-				a.writeBundleActivationError(c, current, materializeErr)
+				bundleFailure(materializeErr)
 				return
 			}
+			recordFailure()
 			audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 				"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 				"digest", current.Digest, "error", audit.Error(materializeErr))
@@ -430,17 +445,19 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		}
 		bundle, publishErr := a.ConfigBundles.Publisher.Publish(ctx, tenantID, current.Config, current.Digest, *materialized)
 		if publishErr != nil || ctx.Err() != nil {
-			a.writeBundleActivationError(c, current, errors.Join(publishErr, ctx.Err()))
+			bundleFailure(errors.Join(publishErr, ctx.Err()))
 			return
 		}
 		materialized.ReadyBundle = &domain.ConfigBundleReference{ContentKey: bundle.ContentKey, DiffID: bundle.DiffID}
 	}
 	revision, err := revisions.ActivateConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, approver, materialized)
 	if errors.Is(err, store.ErrConfigBundleNotReady) {
-		a.writeBundleActivationError(c, current, err)
+		bundleFailure(err)
 		return
 	}
-	if !a.writeConfigRevisionError(c, err) {
+	if err != nil {
+		recordFailure()
+		a.writeConfigRevisionError(c, err)
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 			"digest", current.Digest, "error", audit.Error(err))

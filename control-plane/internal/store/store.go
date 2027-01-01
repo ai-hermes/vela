@@ -28,6 +28,7 @@ type Store struct {
 	harvestSteps   []string
 	harvestMu      sync.RWMutex
 	log            *slog.Logger
+	businessAudit  bool
 	toolAudit      bool
 
 	listenerConfig *pgx.ConnConfig
@@ -41,6 +42,7 @@ type openConfig struct {
 	quotaDefaults  domain.TenantQuotaLimits
 	harvestSteps   []string
 	logger         *slog.Logger
+	businessAudit  bool
 	toolAudit      bool
 }
 
@@ -63,6 +65,10 @@ func (s *Store) logger() *slog.Logger {
 
 // OpenOption customizes store construction.
 type OpenOption func(*openConfig)
+
+func WithBusinessAudit(enabled bool) OpenOption {
+	return func(config *openConfig) { config.businessAudit = enabled }
+}
 
 func WithToolAuditCollection(enabled bool) OpenOption {
 	return func(config *openConfig) { config.toolAudit = enabled }
@@ -173,6 +179,7 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		quotaDefaults:  optionsConfig.quotaDefaults,
 		harvestSteps:   optionsConfig.harvestSteps,
 		log:            optionsConfig.logger,
+		businessAudit:  optionsConfig.businessAudit,
 		toolAudit:      optionsConfig.toolAudit,
 		listenerConfig: listenerConfig,
 		listenerCancel: listenerCancel,

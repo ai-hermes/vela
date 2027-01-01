@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -34,6 +36,47 @@ func EnqueueAuditEvent(ctx context.Context, tx pgx.Tx, sourceID string, event Au
 		return fmt.Errorf("enqueue audit event: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) enqueueAdminAudit(ctx context.Context, tx pgx.Tx, tenantID, event, result, principal string, attrs map[string]any) error {
+	if attrs == nil {
+		attrs = make(map[string]any)
+	}
+	attrs["occurredAt"] = time.Now().UTC()
+	if principal != "" {
+		attrs["admin_principal"] = principal
+	}
+	raw, err := json.Marshal(attrs)
+	if err == nil {
+		err = EnqueueAuditEvent(ctx, tx, event+":"+uuid.NewString(), AuditEvent{
+			TenantID: &tenantID, Event: event, Result: result, Actor: "admin", Attrs: raw,
+		})
+	}
+	if err != nil {
+		s.reportBusinessAuditFailure(event)
+	}
+	return err
+}
+
+func (s *Store) reportBusinessAuditFailure(event string) {
+	metrics.AddAuditWriteFailures("control_outbox", 1)
+	s.logger().Error("write control-plane audit outbox failed", "event", event)
+}
+
+// RecordAdminAuditFailure preserves attributable attempts that made no durable
+// business change. The caller must establish tenant ownership first.
+func (s *Store) RecordAdminAuditFailure(ctx context.Context, tenantID, event, principal string, attrs map[string]any) {
+	if !s.businessAudit {
+		return
+	}
+	var enqueueErr error
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		enqueueErr = s.enqueueAdminAudit(ctx, tx, tenantID, event, audit.ResultFailure, principal, attrs)
+		return enqueueErr
+	})
+	if err != nil && enqueueErr == nil {
+		s.reportBusinessAuditFailure(event)
+	}
 }
 
 func auditCreatedAt(now time.Time, previous *time.Time) time.Time {
