@@ -59,6 +59,7 @@ from vela_runtime_sdk.protocol import (
     validate_submission_identity,
 )
 from vela_runtime_sdk.store import FileStateStore, MemoryStateStore, StateStore
+from vela_runtime_sdk.tool_call_policy import ToolCallPolicy
 
 from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
@@ -507,14 +508,21 @@ class LangGraphAdapter(HarnessAdapter):
                         created=False,
                     )
 
-            request.reject_unsupported_tool_call_policy()
             verify_config = self._config.config_revision_mode == "verify"
+            hook_policy = None
+            if request.toolCallPolicy is not Ellipsis:
+                if not (self._config.test_tool_call_policy and verify_config
+                        and self._pending_enabled and self._durable_resume):
+                    request.reject_unsupported_tool_call_policy()
+                hook_policy = ToolCallPolicy.from_dict(request.toolCallPolicy, allow_legacy=False)
             try:
                 config = request.validated_config()
             except HttpError:
                 if verify_config:
                     raise HttpError(400, "invalid config") from None
                 raise
+            if hook_policy is not None and config is None:
+                raise HttpError(400, "toolCallPolicy requires a verified config revision")
             config_bytes = (
                 load_config_snapshot(self._config.config_dir, config.digest)
                 if verify_config and config is not None
@@ -551,6 +559,8 @@ class LangGraphAdapter(HarnessAdapter):
                 except InvalidToolPolicy as error:
                     logger.warning("Invalid tool policy for submission %s: %s", submission_id, error)
                     record["toolPolicy"] = {"allowed": {}, "approvals": []}
+            if hook_policy is not None:
+                record["toolCallPolicy"] = hook_policy.to_dict()
             if snapshot is not None:
                 pricing, data = snapshot
                 record["pricingSnapshot"] = {
@@ -939,6 +949,11 @@ class LangGraphAdapter(HarnessAdapter):
             if entry is None:
                 raise AdapterNotFoundError("pending input not found")
             self._validate_decision_kind(str(entry.get("kind", "")), request.kind)
+            hook = entry["kind"] == "approval"
+            if hook and request.kind == "error" and request.payload["code"] != "expired":
+                raise HttpError(400, "input kind does not match pending kind")
+            if (hook or entry["id"].startswith("tc_human:")) and request.kind == "approve" and request.payload != {}:
+                raise HttpError(400, "arguments cannot be changed for a tool.call policy approval")
             if entry.get("decision") is not None:
                 raise HttpError(409, "input already resolved")
             if record.get("status") in TERMINAL_STATUSES:
@@ -954,6 +969,13 @@ class LangGraphAdapter(HarnessAdapter):
                 "at": self._next_timestamp_locked(),
             }
             entry["decision"] = decision
+            if hook and request.kind == "approve" and (next_kind := entry.get("afterHook")):
+                identity = entry["fingerprint"]
+                target = f"tc_human:{identity}" if next_kind == "tool_approval" else f"pi_{identity}"
+                checkpoint["pending"].append({
+                    **entry, "id": target, "kind": next_kind, "afterHook": None,
+                    "createdAt": decision["at"], "decision": None,
+                })
             unresolved = self._unresolved_entries(checkpoint)
             checkpoint["phase"] = CheckpointPhase.WAITING if unresolved else CheckpointPhase.READY_TO_RESUME
             input_id = f"in_{entry['id']}"
@@ -987,11 +1009,11 @@ class LangGraphAdapter(HarnessAdapter):
     @staticmethod
     def _validate_decision_kind(pending_kind: str, input_kind: str) -> None:
         if input_kind in ("approve", "reject"):
-            allowed = pending_kind in ("tool_approval", "tool_recovery")
+            allowed = pending_kind in ("approval", "tool_approval", "tool_recovery")
         elif input_kind == "result":
             allowed = pending_kind in ("subagent_call", "event")
         elif input_kind == "error":
-            allowed = pending_kind in ("tool_approval", "tool_recovery", "subagent_call", "event")
+            allowed = pending_kind in ("approval", "tool_approval", "tool_recovery", "subagent_call", "event")
         elif input_kind == "message":
             allowed = pending_kind == "clarification"
         elif input_kind == "custom":
@@ -1196,7 +1218,7 @@ class LangGraphAdapter(HarnessAdapter):
                         break
                 if existing is None:
                     recovery_id = descriptor.get("recoveryId")
-                    pending_id = recovery_id or f"pi_{call_id}"
+                    pending_id = f"tc_hook:{fingerprint}" if kind == "approval" else recovery_id or f"pi_{call_id}"
                     existing_ids = {
                         entry.get("id") for entry in pending if isinstance(entry, dict)
                     }
@@ -1219,6 +1241,8 @@ class LangGraphAdapter(HarnessAdapter):
                         "expiresAt": None,
                         "decision": None,
                     }
+                    if descriptor.get("afterHook"):
+                        existing["afterHook"] = descriptor["afterHook"]
                     pending.append(existing)
                     changed = True
                 if existing.get("decision") is None:
@@ -1385,10 +1409,11 @@ class LangGraphAdapter(HarnessAdapter):
 
     def _resume_graph(
         self, graph, config: dict[str, Any], submission_id: int, policy: ToolPolicy | None,
+        hook_policy: ToolCallPolicy | None,
     ) -> dict[str, Any]:
         snapshot = graph.get_state(config)
         plan = (
-            saved_tool_plan(self._config, snapshot.values, self._tool_registry, policy)
+            saved_tool_plan(self._config, snapshot.values, self._tool_registry, policy, hook_policy)
             if snapshot.next == ("tools",) else []
         )
         executions = self._tool_executions(submission_id)
@@ -1478,6 +1503,8 @@ class LangGraphAdapter(HarnessAdapter):
                 config_snapshot = record.get("configBytesBase64")
                 config_version = record.get("configApplicationVersion")
                 policy = record.get("toolPolicy")
+                hook_pin = record.get("toolCallPolicy")
+                hook_policy = ToolCallPolicy.from_dict(hook_pin) if hook_pin is not None else None
             system_texts = (
                 config_system_texts(base64.b64decode(config_snapshot, validate=True), config_version)
                 if config_snapshot is not None
@@ -1485,11 +1512,11 @@ class LangGraphAdapter(HarnessAdapter):
             )
             graph = build_agent_graph(
                 self._config, saver, self, run, tool_identity=identity, system_texts=system_texts,
-                policy=policy,
+                policy=policy, hook_policy=hook_policy,
             )
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:
-                result = self._resume_graph(graph, config, run.submission_id, policy)
+                result = self._resume_graph(graph, config, run.submission_id, policy, hook_policy)
             else:
                 result = graph.invoke(
                     {

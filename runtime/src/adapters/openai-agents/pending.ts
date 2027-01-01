@@ -38,7 +38,18 @@ export interface PendingEntry {
   createdAt: number;
   expiresAt: number | null;
   summary?: string | null;
+  nextApprovalStages?: ("tool_approval" | "subagent_call" | "event")[];
   decision: PendingDecision | null;
+}
+
+export function nextApprovalStage(entry: PendingEntry, at: number): PendingEntry | undefined {
+  const [kind, ...remaining] = entry.nextApprovalStages ?? [];
+  if (kind === undefined) return;
+  const prefix = kind === "tool_approval" ? "tc_human:" : "pi_";
+  return {
+    ...entry, id: prefix + entry.id.slice(entry.id.indexOf(":") + 1), kind,
+    createdAt: at, decision: null, nextApprovalStages: remaining,
+  };
 }
 
 export interface ReceiptEntry {
