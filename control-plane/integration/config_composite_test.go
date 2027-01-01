@@ -162,6 +162,12 @@ func TestPublishConfigComposite(t *testing.T) {
 	if len(descriptor.Layers) != 3 || descriptor.Layers[2].Digest != pricing.DiffID {
 		t.Fatalf("expected the composite to retain the mounted pricing layer, got %+v", descriptor.Layers)
 	}
+	discovered, err := publisher.MountedPricing(ctx, tenant, store.ActorConfigAssignment{
+		CompositeDigest: &pricingManifest, MountedDigests: []string{first, second},
+	})
+	if err != nil || !slices.Equal(discovered, mounted) {
+		t.Fatalf("mounted pricing = %+v, %v, expected %+v", discovered, err, mounted)
+	}
 
 	eight := []string{first, second}
 	for i := range 6 {
@@ -173,7 +179,7 @@ func TestPublishConfigComposite(t *testing.T) {
 		t.Fatalf("revision layers alone should fit at exactly 512 MiB: %v", err)
 	}
 	before = output.counts()
-	if _, err := publisher.PublishComposite(ctx, tenant, eight, mounted); !errors.Is(err, configbundle.ErrCompositeCapacity) {
+	if _, err := publisher.PublishComposite(ctx, tenant, eight, discovered); !errors.Is(err, configbundle.ErrCompositeCapacity) {
 		t.Fatalf("expected mounted pricing to put the composite over 512 MiB, got %v", err)
 	}
 	if output.counts() != before {
@@ -219,6 +225,12 @@ func (r *compositeRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	defer r.mu.Unlock()
 	r.stats.requests++
 	switch req.Method {
+	case http.MethodGet:
+		if body, ok := r.objects[req.URL.Path]; ok {
+			_, _ = w.Write(body)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
 	case http.MethodHead:
 		if _, ok := r.objects[req.URL.Path]; !ok {
 			w.WriteHeader(http.StatusNotFound)

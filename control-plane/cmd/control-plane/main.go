@@ -273,7 +273,7 @@ func main() {
 			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
 		reconciler := &worker.Reconciler{
-			Config: &worker.ConfigReconciler{Store: db, Publisher: publisher, Skills: materializer, Logger: logger,
+			Config: &worker.ConfigReconciler{Store: db, Publisher: publisher, Switch: provisioner, Skills: materializer, Logger: logger,
 				Profiles: profiles, CheckTemplate: provisioner.ConfigTemplateCompatible, BaseStale: provisioner.ConfigBaseStale,
 				TemplateRecheckInterval: cfg.ConfigTemplateRecheckInterval},
 			Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger,

@@ -14,6 +14,12 @@ import (
 )
 
 func TestConfigSwitchPublishesMountedSetWithFenceRelease(t *testing.T) {
+	for _, origin := range []string{"active", "suspended"} {
+		t.Run(origin, func(t *testing.T) { testConfigSwitch(t, origin) })
+	}
+}
+
+func testConfigSwitch(t *testing.T, origin string) {
 	ctx, state, conn := setupNotifyTest(t)
 	check := func(err error) {
 		t.Helper()
@@ -28,7 +34,7 @@ func TestConfigSwitchPublishesMountedSetWithFenceRelease(t *testing.T) {
 	check(err)
 	_, err = state.ActivateConfigRevision(ctx, tenant, agentID, rev.RevisionID, "test", nil)
 	check(err)
-	insertDedicatedBinding(t, ctx, conn, agentID, name, uid, "suspended")
+	insertDedicatedBinding(t, ctx, conn, agentID, name, uid, origin)
 	aggregate, err := state.GetAggregateBinding(ctx, tenant, agentID, "mem-"+name)
 	check(err)
 	binding, err := state.GetBinding(ctx, *aggregate.ActiveBindingID)
@@ -54,10 +60,16 @@ func TestConfigSwitchPublishesMountedSetWithFenceRelease(t *testing.T) {
 				aggregate.State, assignment.Status, assignment.MountedDigests, wantAggregate, wantAssignment, mounted)
 		}
 	}
-	if _, err := state.ClaimConfigSwitch(ctx, binding, plan, 0, time.Minute); !errors.Is(err, domain.ErrAggregateStateChanged) {
-		t.Fatalf("idle suspended binding was eligible: %v", err)
+	composite := "sha256:" + strings.Repeat("a", 64)
+	proof := store.VerifiedConfigMount{ActorUID: uid, HarnessID: binding.HarnessID, Digests: desired,
+		ImageReference: "registry.example/vela/config-bundles@" + composite, TemplateName: "vela-config-next",
+		BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 7}
+	if origin == "suspended" {
+		if _, err := state.ClaimConfigSwitch(ctx, binding, plan, 0, time.Minute, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
+			t.Fatalf("idle suspended binding was eligible: %v", err)
+		}
+		assertState(origin, store.AssignmentPending, nil)
 	}
-	assertState("suspended", store.AssignmentPending, nil)
 	request, created, err := state.CreateRequestWithBinding(ctx, tenant, agentID, binding.ID, "wake-first-switch", binding.AggregateID, "hello")
 	check(err)
 	if !created || request.Status != "queued" {
@@ -65,21 +77,33 @@ func TestConfigSwitchPublishesMountedSetWithFenceRelease(t *testing.T) {
 	}
 	stalePlan := plan
 	stalePlan.Epoch--
-	if _, err := state.ClaimConfigSwitch(ctx, binding, stalePlan, 0, time.Minute); !errors.Is(err, domain.ErrAggregateStateChanged) {
+	if _, err := state.ClaimConfigSwitch(ctx, binding, stalePlan, 0, time.Minute, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
 		t.Fatalf("stale plan was eligible: %v", err)
 	}
-	assertState("suspended", store.AssignmentPending, nil)
-	lease, err := state.ClaimConfigSwitch(ctx, binding, plan, 0, time.Minute)
+	assertState(origin, store.AssignmentPending, nil)
+	lease, err := state.ClaimConfigSwitch(ctx, binding, plan, 0, time.Minute, proof)
 	check(err)
 	if lease.Epoch != 1 {
 		t.Fatalf("successful claim fence epoch = %d, want 1", lease.Epoch)
 	}
 	assertState("config_switching", store.AssignmentApplying, nil)
 
-	composite := "sha256:" + strings.Repeat("a", 64)
-	proof := store.VerifiedConfigMount{ActorUID: uid, HarnessID: binding.HarnessID, Digests: desired,
-		ImageReference: "registry.example/vela/config-bundles@" + composite, TemplateName: "vela-config-next",
-		BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 7}
+	if origin == "active" {
+		phase, err := state.ConfigSwitchPhase(ctx, lease, false)
+		check(err)
+		if phase != "claimed" {
+			t.Fatalf("initial phase = %s, want claimed", phase)
+		}
+		drain, err := state.ClaimConfigDrain(ctx, request, time.Minute)
+		check(err)
+		check(state.SetConfigDrainPhase(ctx, lease, "preparing"))
+		if err := state.CheckConfigDrainClosed(ctx, lease); !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			t.Fatalf("drain closed with an outstanding reader: %v", err)
+		}
+		state.ReleaseConfigDrain(ctx, drain)
+		check(state.CheckConfigDrainClosed(ctx, lease))
+		check(state.SetConfigDrainPhase(ctx, lease, "prepared"))
+	}
 	if err := state.FinishConfigSwitch(ctx, lease, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
 		t.Fatalf("finish before the swap was recorded: %v", err)
 	}
@@ -89,6 +113,24 @@ func TestConfigSwitchPublishesMountedSetWithFenceRelease(t *testing.T) {
 		t.Fatalf("record the swap with a superseded fence epoch: %v", err)
 	}
 	check(state.MarkConfigSwitchUpdated(ctx, lease))
+	old := lease
+	_, err = conn.Exec(ctx, "UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp() WHERE active_binding_id = $1", binding.ID)
+	check(err)
+	expiredIDs, err := state.ExpiredConfigSwitches(ctx, 4)
+	check(err)
+	if len(expiredIDs) != 1 || expiredIDs[0] != binding.ID {
+		t.Fatalf("expired switches = %v", expiredIDs)
+	}
+	lease, err = state.TakeOverConfigSwitch(ctx, binding, "recovery-owner", time.Minute)
+	check(err)
+	phase, err := state.ConfigSwitchPhase(ctx, lease, true)
+	check(err)
+	if phase != "updated" || lease.Epoch != old.Epoch+1 {
+		t.Fatalf("takeover got phase=%s epoch=%d", phase, lease.Epoch)
+	}
+	if err := state.FinishConfigSwitch(ctx, old, proof); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("superseded owner could finish: %v", err)
+	}
 	for _, tc := range []struct {
 		name  string
 		alter func(*store.ConfigSwitchLease, *store.VerifiedConfigMount)

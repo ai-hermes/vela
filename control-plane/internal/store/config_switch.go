@@ -6,7 +6,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -17,7 +19,7 @@ const configSwitchDrained = `NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE 
 
 // ClaimConfigSwitch takes the aggregate fence and freezes the planned set in
 // the same transaction. A suspended binding waits for a nonterminal request.
-func (s *Store) ClaimConfigSwitch(ctx context.Context, b domain.Binding, plan AssignmentLease, aggregateEpoch int64, ttl time.Duration) (ConfigSwitchLease, error) {
+func (s *Store) ClaimConfigSwitch(ctx context.Context, b domain.Binding, plan AssignmentLease, aggregateEpoch int64, ttl time.Duration, target VerifiedConfigMount) (ConfigSwitchLease, error) {
 	if b.ID != plan.BindingID || b.ActorUID != plan.ActorUID || plan.Owner == "" || ttl.Microseconds() <= 0 {
 		return ConfigSwitchLease{}, domain.ErrAggregateStateChanged
 	}
@@ -43,12 +45,14 @@ RETURNING a.config_fence_epoch`, b.ID, plan.Owner, ttl.Microseconds(), aggregate
 		}
 		rows, err := tx.Exec(ctx, `UPDATE vela.actor_config_assignments x
 SET status = 'applying', switch_phase = 'claimed', attempts = attempts + 1,
+    derived_template = $7, base_template = $8, base_uid = $9, base_version = $10,
     lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
 WHERE `+assignmentLeaseGuard+` AND status = 'pending' AND switch_phase IS NULL
   AND NOT (desired_digests <@ mounted_digests)
   AND target_digest IS NOT DISTINCT FROM (SELECT digest FROM vela.agent_config_revisions
     WHERE tenant_id = $5 AND agent_id = $6 AND status = 'active')`,
-			plan.BindingID, plan.ActorUID, plan.Owner, plan.Epoch, b.TenantID, b.AgentID)
+			plan.BindingID, plan.ActorUID, plan.Owner, plan.Epoch, b.TenantID, b.AgentID,
+			target.TemplateName, target.BaseTemplate, target.BaseUID, strconv.FormatInt(target.BaseVersion, 10))
 		if err == nil && rows.RowsAffected() != 1 {
 			return pgx.ErrNoRows
 		}
@@ -58,6 +62,42 @@ WHERE `+assignmentLeaseGuard+` AND status = 'pending' AND switch_phase IS NULL
 		return ConfigSwitchLease{}, fmt.Errorf("claim config switch: %w", aggregateLeaseError(err))
 	}
 	return lease, nil
+}
+
+func (s *Store) ExpiredConfigSwitches(ctx context.Context, limit int) ([]uuid.UUID, error) {
+	rows, err := s.pool.Query(ctx, `SELECT active_binding_id FROM vela.aggregate_bindings
+WHERE state = 'config_switching' AND switch_kind = 'config' AND lease_expires_at <= clock_timestamp()
+ORDER BY lease_expires_at, active_binding_id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+func (s *Store) TakeOverConfigSwitch(ctx context.Context, b domain.Binding, owner string, ttl time.Duration) (ConfigSwitchLease, error) {
+	lease := ConfigSwitchLease{BindingID: b.ID, Owner: owner}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var found bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM vela.aggregate_bindings WHERE active_binding_id = $1
+  AND state = 'config_switching' AND switch_kind = 'config' AND lease_expires_at <= clock_timestamp()
+FOR NO KEY UPDATE`, b.ID).Scan(&found); err != nil {
+			return err
+		}
+		claim, err := db.New(tx).ClaimAggregateConfigSwitching(ctx, db.ClaimAggregateConfigSwitchingParams{
+			TenantID: b.TenantID, AgentID: b.AgentID, AggregateID: b.AggregateID, BindingID: b.ID,
+			LeaseOwner: owner, LeaseMicros: ttl.Microseconds(), SwitchKind: "config",
+		})
+		lease.Epoch = claim.ConfigFenceEpoch
+		return err
+	})
+	return lease, err
+}
+
+func (s *Store) ConfigSwitchPhase(ctx context.Context, lease ConfigSwitchLease, drained bool) (string, error) {
+	var phase string
+	err := s.pool.QueryRow(ctx, `SELECT a.switch_phase FROM vela.aggregate_bindings a WHERE `+configSwitchOwner+
+		` AND (NOT $4::boolean OR (`+configSwitchDrained+`))`, lease.BindingID, lease.Owner, lease.Epoch, drained).Scan(&phase)
+	return phase, aggregateLeaseError(err)
 }
 
 // MarkConfigSwitchUpdated records the confirmed volume update before resume.
@@ -114,7 +154,8 @@ SET status = 'ready', switch_phase = NULL, mounted_digests = desired_digests, co
     derived_template = $5, base_template = $6, base_uid = $7, base_version = $8,
     blocked_reason = NULL, last_error = NULL, retry_at = NULL, attempts = 0,
     updated_at = clock_timestamp()
-WHERE binding_id = $1 AND actor_uid = $2 AND desired_digests = $3
+WHERE binding_id = $1 AND actor_uid = $2 AND desired_digests = $3 AND derived_template = $5
+  AND base_template = $6 AND base_uid = $7 AND base_version = $8
   AND status = 'applying' AND switch_phase = 'claimed'`,
 			lease.BindingID, mount.ActorUID, mount.Digests, image.Digest, mount.TemplateName,
 			mount.BaseTemplate, mount.BaseUID, strconv.FormatInt(mount.BaseVersion, 10))
