@@ -39,6 +39,7 @@ export interface PendingEntry {
   expiresAt: number | null;
   summary?: string | null;
   nextApprovalStages?: ("tool_approval" | "subagent_call" | "event")[];
+  budgetReservation?: ProtocolObject;
   decision: PendingDecision | null;
 }
 
@@ -73,6 +74,8 @@ export interface RunCheckpoint {
   runState: string;
   pending: PendingEntry[];
   receipts: Record<string, ReceiptEntry>;
+  budgetRetry?: boolean;
+  budgetResumeMessage?: string;
 }
 
 /** §6 Q6: `subagent_call` arguments may carry a 32768-char prompt; other kinds stay at 8 KiB. */
@@ -113,6 +116,7 @@ export function toWirePending(entry: PendingEntry): PendingInput {
     ...(entry.summary === undefined || entry.summary === null ? {} : { summary: entry.summary }),
     createdAt: entry.createdAt,
     expiresAt: entry.expiresAt,
+    ...(entry.budgetReservation === undefined ? {} : { budgetReservation: entry.budgetReservation }),
   };
 }
 

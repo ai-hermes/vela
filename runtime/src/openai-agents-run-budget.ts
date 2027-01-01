@@ -16,6 +16,7 @@ type Snapshot = {
   pricedRoutes: string[];
   inFlight: string[];
   terminal?: Terminal;
+  exhaustionGeneration?: number;
 };
 type SaveSnapshot = (snapshot: string, resolution?: Resolution) => Promise<void>;
 type Reservation = ReturnType<RunBudget["reserveModel"]>;
@@ -101,7 +102,12 @@ export class OpenAIAgentsRunBudget {
         maxOutputTokens: Math.min(turn.bounds.maxOutputTokens, request.modelSettings.maxTokens ?? Infinity),
       };
       const result = budget.reserveModel({ ...turn, bounds });
-      if (result.status === "budget_exhausted") this.markExhausted(state);
+      if (result.status === "budget_exhausted") {
+        this.markExhausted(state);
+        this.markExhaustion(state, budget);
+      } else if (result.status === "budget_pending") {
+        this.markExhaustion(state, budget);
+      }
       if (result.status !== "allowed") return result;
       state.inFlight.push(turn.callId);
       return {
@@ -116,9 +122,20 @@ export class OpenAIAgentsRunBudget {
     return this.update((state, budget) => {
       const result = budget.settleModel(callId, outcome);
       if (result.status !== "ignored") state.inFlight = state.inFlight.filter((id) => id !== callId);
-      if (result.status === "budget_exhausted") this.markExhausted(state);
+      if (result.status === "budget_exhausted") {
+        this.markExhausted(state);
+        this.markExhaustion(state, budget);
+      }
       return result;
     });
+  }
+
+  reserveChild(pendingId: string): Promise<ReturnType<RunBudget["reserveChild"]>> {
+    return this.update((_state, budget) => budget.reserveChild(pendingId));
+  }
+
+  settleChild(pendingId: string, settlement?: { chargedTokens?: number; chargedCostNanoUsd?: number }): Promise<boolean> {
+    return this.update((_state, budget) => budget.settleChild(pendingId, settlement));
   }
 
   resolvePending(pendingId: string, decision: BudgetDecision): Promise<false | Resolution> {
@@ -131,6 +148,12 @@ export class OpenAIAgentsRunBudget {
 
   private markExhausted(state: Snapshot): void {
     state.terminal ??= { status: "unanswered", reason: "budget_exhausted" };
+  }
+
+  private markExhaustion(state: Snapshot, budget: RunBudget): void {
+    if (state.exhaustionGeneration === budget.generation) return;
+    state.exhaustionGeneration = budget.generation;
+    console.warn(JSON.stringify({ event: "vela_run_budget_exhausted_total", value: 1 }));
   }
 
   private update<T>(
