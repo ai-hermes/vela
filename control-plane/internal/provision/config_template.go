@@ -119,21 +119,12 @@ func configImageVolume(template *pb.ActorTemplate, containerName string) (*pb.Im
 // configGateForActor combines the runtime probe with the actual template
 // returned by Substrate, which can differ from the profile's base template.
 func configGateForActor(ctx context.Context, client AteAPI, resumed ateapi.Actor, gate domain.BindingConfigGate) (domain.BindingConfigGate, error) {
-	if gate.AllowsMaterialization(gate.SubstrateVersion) && resumed.TemplateAtespace != "" && resumed.TemplateName != "" {
-		reader, ok := client.(interface {
-			GetActorTemplate(context.Context, string, string) (*pb.ActorTemplate, error)
-		})
-		if !ok {
-			return domain.BindingConfigGate{}, errors.New("ate-api client cannot read the Actor template")
-		}
-		if err := actor.CheckLease(ctx); err != nil {
+	if gate.AllowsMaterialization(gate.SubstrateVersion) {
+		compatible, err := actorConfigTemplateCompatible(ctx, client, resumed)
+		if err != nil {
 			return domain.BindingConfigGate{}, err
 		}
-		template, err := reader.GetActorTemplate(ctx, resumed.TemplateAtespace, resumed.TemplateName)
-		if err != nil {
-			return domain.BindingConfigGate{}, fmt.Errorf("load Actor's config template: %w", err)
-		}
-		if _, err := configImageVolume(template, "runtime"); err == nil {
+		if compatible {
 			return gate, nil
 		}
 	}
@@ -141,6 +132,44 @@ func configGateForActor(ctx context.Context, client AteAPI, resumed ateapi.Actor
 	// older verify gate. The store only inserts gates for eligible actors.
 	gate.Mode = ""
 	return gate, nil
+}
+
+func actorConfigTemplateCompatible(ctx context.Context, client AteAPI, current ateapi.Actor) (bool, error) {
+	if current.TemplateAtespace == "" || current.TemplateName == "" {
+		return false, nil
+	}
+	reader, ok := client.(interface {
+		GetActorTemplate(context.Context, string, string) (*pb.ActorTemplate, error)
+	})
+	if !ok {
+		return false, errors.New("ate-api client cannot read the Actor template")
+	}
+	if err := actor.CheckLease(ctx); err != nil {
+		return false, err
+	}
+	template, err := reader.GetActorTemplate(ctx, current.TemplateAtespace, current.TemplateName)
+	if err != nil {
+		return false, fmt.Errorf("load Actor's config template: %w", err)
+	}
+	_, err = configImageVolume(template, "runtime")
+	return err == nil, nil
+}
+
+// ConfigTemplateCompatible checks the actual pinned Actor using only Substrate
+// metadata, so a suspended Actor does not wake during configuration planning.
+func (p *Provisioner) ConfigTemplateCompatible(ctx context.Context, b domain.Binding) (bool, error) {
+	client, err := p.ateFor(p.Profiles[b.ClusterID])
+	if err != nil {
+		return false, err
+	}
+	current, err := client.GetActor(ctx, b.Atespace, b.ActorName)
+	if err != nil {
+		return false, fmt.Errorf("inspect Actor for config eligibility: %w", err)
+	}
+	if current.UID != b.ActorUID {
+		return false, fmt.Errorf("Actor UID changed during config eligibility check: %w", domain.ErrAggregateStateChanged)
+	}
+	return actorConfigTemplateCompatible(ctx, client, current)
 }
 
 func (p *Provisioner) observeConfigGate(ctx context.Context, client AteAPI, resumed ateapi.Actor, binding domain.Binding, measured domain.BindingConfigGate, state, owner string, epoch int64) error {

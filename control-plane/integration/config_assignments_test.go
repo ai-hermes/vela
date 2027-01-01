@@ -110,6 +110,7 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 	b, err := db.GetBinding(ctx, id)
 	check(err)
 	planner := worker.ConfigReconciler{Store: db, Logger: slog.Default(), Profiles: map[string]actor.Profile{"substrate": {SubstrateVersion: fork}},
+		CheckTemplate: func(context.Context, domain.Binding) (bool, error) { return true, nil },
 		BaseStale: func(_ context.Context, b domain.Binding, _ store.ActorConfigAssignment) (bool, error) {
 			if b.ActorUID == "failing" {
 				return false, errors.New("base template unavailable")

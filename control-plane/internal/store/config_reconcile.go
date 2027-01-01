@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
@@ -92,8 +93,47 @@ func (s *Store) ConfigPlanEpoch(ctx context.Context, binding domain.Binding) (in
 	var epoch int64
 	err := s.pool.QueryRow(ctx, `SELECT config_fence_epoch FROM vela.aggregate_bindings
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_id = $4
-  AND state IN ('active', 'suspended')`, binding.TenantID, binding.AgentID, binding.AggregateID, binding.ID).Scan(&epoch)
+  AND state IN ('active', 'suspended')
+  AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())`,
+		binding.TenantID, binding.AgentID, binding.AggregateID, binding.ID).Scan(&epoch)
 	return epoch, err
+}
+
+// MarkConfigTemplateIneligible retires only the observed gate and preserves
+// the mounted set. The aggregate lock serializes this with resume and switch claims.
+func (s *Store) MarkConfigTemplateIneligible(ctx context.Context, lease AssignmentLease, gate domain.BindingConfigGate, aggregateEpoch int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Exec(ctx, `WITH current_binding AS (
+  SELECT a.active_binding_id FROM vela.aggregate_bindings a
+  WHERE a.active_binding_id = $1 AND a.config_fence_epoch = $2 AND a.state IN ('active', 'suspended')
+    AND (a.lease_expires_at IS NULL OR a.lease_expires_at <= clock_timestamp())
+  FOR NO KEY UPDATE OF a
+)
+UPDATE vela.binding_config_gates g SET mode = '' FROM current_binding a
+WHERE g.binding_id = a.active_binding_id AND g.mode = 'verify' AND g.substrate_version = $3 AND g.measured_at = $4`,
+		lease.BindingID, aggregateEpoch, gate.SubstrateVersion, gate.MeasuredAt)
+	if err != nil {
+		return fmt.Errorf("invalidate incompatible config gate: %w", err)
+	}
+	if rows.RowsAffected() != 1 {
+		return pgx.ErrNoRows
+	}
+	rows, err = tx.Exec(ctx, `UPDATE vela.actor_config_assignments
+SET status = 'blocked', blocked_reason = 'incompatible config volume', last_error = 'incompatible config volume',
+    attempts = 0, retry_at = NULL, updated_at = clock_timestamp()
+WHERE `+assignmentLeaseGuard+` AND status NOT IN ('applying', 'retired') AND switch_phase IS NULL`,
+		lease.BindingID, lease.ActorUID, lease.Owner, lease.Epoch)
+	if err != nil {
+		return fmt.Errorf("mark Actor config template ineligible: %w", err)
+	}
+	if rows.RowsAffected() != 1 {
+		return pgx.ErrNoRows
+	}
+	return tx.Commit(ctx)
 }
 
 // SaveConfigPlan writes intent without claiming a mounted set or taking over a switch.
@@ -111,6 +151,7 @@ WHERE `+assignmentLeaseGuard+` AND switch_phase IS NULL AND status NOT IN ('appl
     JOIN vela.binding_config_gates g ON g.binding_id = b.id
     WHERE b.id = x.binding_id AND b.actor_uid = x.actor_uid AND g.mode = 'verify' AND g.substrate_version = $9
       AND a.state IN ('active', 'suspended') AND a.config_fence_epoch = $10
+      AND (a.lease_expires_at IS NULL OR a.lease_expires_at <= clock_timestamp())
       AND (SELECT digest FROM vela.agent_config_revisions r WHERE r.agent_id = b.agent_id
         AND r.tenant_id = b.tenant_id AND r.status = 'active') IS NOT DISTINCT FROM NULLIF($5, '')
     FOR SHARE OF a)`,
