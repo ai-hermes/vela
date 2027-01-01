@@ -249,6 +249,7 @@ export interface OpenAIHarnessAdapter {
     config?: unknown,
     identity?: SubmissionIdentityFields,
     runBudget?: unknown,
+    toolCallPolicy?: unknown,
   ): Promise<SubmitResult>;
   /** Pricing persisted at admission. Older and unbudgeted submissions have no snapshot. */
   pricingTable(submissionId: number): Promise<PricingTable | undefined>;

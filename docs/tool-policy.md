@@ -175,6 +175,8 @@ hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和�
 由 `/input` 创建的子 submission 采用与 revision 相同的继承规则，控制面按收据跟踪路由。
 按 D12 A，指令选择非空 `selectors` 或显式 `{"matchAll":true}` 之一。空过滤器不产生
 指令或等待；遇到无法识别的指令形状，已声明 hook 能力的 runtime 拒绝首次准入。
+识别 `toolCallPolicy` 但未声明 `features.toolCallPolicy` 的 runtime 在查重后对任何携带该字段的
+首次准入返回 `400`，无论字段值是否合法。
 
 **D8 · pending 类型**
 

@@ -175,6 +175,7 @@ class LangGraphAdapter(HarnessAdapter):
     """Real LangGraph agent adapter implementing the SDK ``HarnessAdapter`` seam."""
 
     defer_config_validation = True
+    defer_tool_call_policy_validation = True
 
     def __init__(
         self,
@@ -506,6 +507,7 @@ class LangGraphAdapter(HarnessAdapter):
                         created=False,
                     )
 
+            request.reject_unsupported_tool_call_policy()
             verify_config = self._config.config_revision_mode == "verify"
             try:
                 config = request.validated_config()

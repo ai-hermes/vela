@@ -79,6 +79,8 @@ class HarnessAdapter(ABC):
 
     # Opt in when submit calls request.validated_config() after deduplication.
     defer_config_validation = False
+    # Opt in when submit checks the policy after deduplication.
+    defer_tool_call_policy_validation = False
 
     @property
     @abstractmethod

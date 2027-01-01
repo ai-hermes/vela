@@ -80,6 +80,7 @@ import {
 } from "../../tool-audit.js";
 import { deriveToolContext, hasToolRuntimeIdentity, withStoredToolContext, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, configSystemText, loadConfigBytes } from "../../submission-config.js";
+import { TOOL_CALL_POLICY_UNSUPPORTED } from "../../tool-call-policy.js";
 import {
   applyTracingPolicy,
   ConfigError,
@@ -2780,6 +2781,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       rawConfig?: unknown,
       identityFields: SubmissionIdentityFields = {},
       runBudget?: unknown,
+      toolCallPolicy?: unknown,
     ): Promise<SubmitResult> {
       return serial(async () => {
         readyConfig();
@@ -2798,6 +2800,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const existing = await conversationStore(existingConversationId).findByRequestId(requestId);
           if (existing) return { submissionId: existing.submissionId, requestId };
         }
+        if (toolCallPolicy !== undefined) throw new BadRequestError(TOOL_CALL_POLICY_UNSUPPORTED);
         const { config: configRef, error } = validateConfigRef(rawConfig);
         if (error !== undefined) {
           throw new BadRequestError(configMode === "verify" ? "invalid config" : error);

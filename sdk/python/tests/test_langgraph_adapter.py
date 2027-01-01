@@ -743,6 +743,8 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             pricing.assert_not_called()
 
         self.assertEqual(submit("new", config=ref, runBudget={}), mismatch)
+        self.assertEqual(submit("new", toolCallPolicy={"matchAll": True}),
+                         (400, {"error": "toolCallPolicy is not supported"}))
         _, path = self.mount_revision(empty + b"\n", digest)
         self.assertEqual(submit("new", config=ref), mismatch)
         corrupt_ref, _ = self.mount_revision(b"{")
@@ -770,6 +772,9 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                 self.assertEqual(submit("req-1", config=config, runBudget={}), (202, {
                     "submissionId": 1, "requestId": "req-1", "created": False,
                 }))
+            self.assertEqual(submit("req-1", toolCallPolicy=None), (202, {
+                "submissionId": 1, "requestId": "req-1", "created": False,
+            }))
             status, admitted = submit("plain")
             self.assertEqual(status, 202)
             self.assertNotIn("config", request("GET", f'/submissions/{admitted["submissionId"]}')[1])

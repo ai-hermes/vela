@@ -72,6 +72,7 @@ export interface FrameworkCompatibleAdapter {
   syncToolAudit(submissionId: number): Promise<void>;
   /** Stable harness identity; never changes across a process restart. */
   readonly harnessId: string;
+  readonly deferToolCallPolicyValidation: true;
   capabilities(): Capabilities;
   open(): Promise<AdapterHealth>;
   close(): Promise<void>;
@@ -205,6 +206,7 @@ export function createOpenAIHarnessAdapter(
         rawConfig,
         { tenantId: input.tenantId, agentId: input.agentId },
         input.runBudget,
+        input.toolCallPolicy,
       );
       return { submissionId: result.submissionId, status: "placed" };
     } catch (error) {
@@ -214,6 +216,7 @@ export function createOpenAIHarnessAdapter(
 
   const adapter: FrameworkCompatibleAdapter = {
     harnessId,
+    deferToolCallPolicyValidation: true,
 
     capabilities: () => spike.capabilities(),
     syncToolAudit: (submissionId) => spike.syncToolAudit(submissionId),

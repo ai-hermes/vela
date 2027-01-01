@@ -58,6 +58,7 @@ export const PENDING_INPUT_SIGNAL_NAME = "vela.pending-input";
 export const PENDING_SIGNAL_KEY_APPROVAL = "approval";
 export const PENDING_SIGNAL_KEY_RESOLUTION = "resolution";
 const PENDING_SIGNAL_KEY_RECOVERY = "tool_recovery";
+const PENDING_SIGNAL_KEY_HOOK = "tool_call_hook";
 
 export const PendingInputSignal = defineSignal({
   name: PENDING_INPUT_SIGNAL_NAME,
@@ -77,6 +78,8 @@ export type PendingSignalValue = {
 
 /** Task memo holding the ownership + presentation snapshot of a gated approval call. */
 export const PENDING_META_MEMO = "vela.pending-meta";
+const HOOK_META_MEMO = "vela.tool-call-hook";
+export const TOOL_CALL_HOOK_BLOCK = "vela.tool-call-policy:";
 
 export type PendingMeta = {
   owner: number | null;
@@ -271,16 +274,25 @@ export async function taskToolCallName(
 export interface DerivedPendingInput {
   pending: PendingInput;
   taskId: number;
-  signalKey: typeof PENDING_SIGNAL_KEY_APPROVAL | typeof PENDING_SIGNAL_KEY_RESOLUTION | typeof PENDING_SIGNAL_KEY_RECOVERY;
+  signalKey: typeof PENDING_SIGNAL_KEY_APPROVAL | typeof PENDING_SIGNAL_KEY_RESOLUTION |
+    typeof PENDING_SIGNAL_KEY_RECOVERY | typeof PENDING_SIGNAL_KEY_HOOK;
   pendingKind: PendingInputKind;
+  argumentsLocked?: boolean;
+}
+
+function approvalKind(kind: PendingInputKind): boolean {
+  return kind === "approval" || kind === "tool_approval";
 }
 
 function pendingSignalKey(kind: PendingInputKind): DerivedPendingInput["signalKey"] {
   if (kind === "tool_recovery") return PENDING_SIGNAL_KEY_RECOVERY;
+  if (kind === "approval") return PENDING_SIGNAL_KEY_HOOK;
   return kind === "tool_approval" ? PENDING_SIGNAL_KEY_APPROVAL : PENDING_SIGNAL_KEY_RESOLUTION;
 }
 
 function pendingIdForRecord(record: StoredTask, kind: PendingInputKind): string {
+  if (kind === "approval") return `tc_hook:${record.id}`;
+  if (kind === "tool_approval" && record.memos?.[HOOK_META_MEMO] !== undefined) return `tc_human:${record.id}`;
   const checkpoint = record.state.checkpoint;
   if (kind === "tool_recovery" && isPlainObject(checkpoint) && isPlainObject(checkpoint.checkpoint)) {
     return `tr_${checkpoint.checkpoint.callIdentity}`;
@@ -311,7 +323,8 @@ function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined 
   if (!("checkpoint" in state) || !isPlainObject(state.checkpoint)) return undefined;
   const checkpoint = state.checkpoint;
   if (checkpoint.phase === "call") {
-    return isPlainObject(record.memos?.[PENDING_META_MEMO]) ? "tool_approval" : undefined;
+    if (isPlainObject(record.memos?.[PENDING_META_MEMO])) return "tool_approval";
+    if (isPlainObject(record.memos?.[HOOK_META_MEMO])) return "approval";
   }
   if (checkpoint.phase === "parked") {
     const inner = checkpoint.checkpoint;
@@ -327,8 +340,8 @@ function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined 
 }
 
 function pendingOwnerForRecord(record: StoredTask, kind: PendingInputKind, liveOwner: number | null): number | null {
-  const meta = record.memos?.[PENDING_META_MEMO];
-  if (kind === "tool_approval") {
+  if (approvalKind(kind)) {
+    const meta = record.memos?.[HOOK_META_MEMO] ?? record.memos?.[PENDING_META_MEMO];
     return isPlainObject(meta) && typeof meta.owner === "number" ? meta.owner : liveOwner;
   }
   const checkpoint = record.state.checkpoint;
@@ -356,8 +369,8 @@ async function pendingFromRecord(
     createdAt: typeof record.startedAt === "number" ? record.startedAt : 0,
     expiresAt: null as number | null,
   };
-  if (pendingKind === "tool_approval") {
-    const rawMeta = record.memos?.[PENDING_META_MEMO];
+  if (approvalKind(pendingKind)) {
+    const rawMeta = record.memos?.[pendingKind === "approval" ? HOOK_META_MEMO : PENDING_META_MEMO];
     const meta = isPlainObject(rawMeta) ? rawMeta as Partial<PendingMeta> & Record<string, unknown> : undefined;
     const input = record.input;
     let callId = typeof meta?.callId === "string" ? meta.callId : callIdFromTaskInput(input);
@@ -605,6 +618,8 @@ export function derivePendingInputs(
           pending,
           taskId: record.id,
           signalKey: pendingSignalKey(pendingKind),
+          ...(approvalKind(pendingKind) && record.memos?.[HOOK_META_MEMO] !== undefined
+            ? { argumentsLocked: true } : {}),
           pendingKind,
         });
       }
@@ -631,7 +646,7 @@ export function derivePendingInputs(
 
 /** Whether a pending kind accepts an `/input` kind (§2.4 / §4.1 mapping). */
 export function acceptsInputKind(pendingKind: PendingInputKind, inputKind: InputKind): boolean {
-  if (pendingKind === "tool_approval" || pendingKind === "tool_recovery") {
+  if (approvalKind(pendingKind) || pendingKind === "tool_recovery") {
     return inputKind === "approve" || inputKind === "reject" || inputKind === "error";
   }
   if (pendingKind === "subagent_call" || pendingKind === "event") {
@@ -666,6 +681,30 @@ export interface PendingExtensionOptions {
 const TOO_LARGE_MARKER = "arguments_too_large:";
 const APPROVAL_REQUIRED_MARKER = "approval_required:";
 const EXPIRED_MARKER = "approval error (expired):";
+
+/** Pi keeps the approval snapshot and decision in the tool task's durable memo and signal. */
+export async function beforeToolCallApproval(
+  call: ToolHookCall, api: HookApi, owner: number, durablePending: boolean, context: Context,
+) {
+  const block = (code: string) => ({ block: TOOL_CALL_HOOK_BLOCK + code });
+  if (!durablePending) return block("approval_required");
+  const signal = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_HOOK, context);
+  const memo = await api.memo(HOOK_META_MEMO, context);
+  if (signal !== undefined) {
+    if (signal.kind === "value" && signal.value.kind === "approve" &&
+        isPlainObject(memo) && isPlainObject(memo.arguments)) {
+      return { arguments: memo.arguments as JsonObject };
+    }
+    return block("tool_denied");
+  }
+  const args = toProtocolObject(call.arguments);
+  if (utf8Bytes(args) > pendingArgumentsMaxBytes("approval")) return block("arguments_too_large");
+  if (memo === undefined) {
+    const meta: PendingMeta = { owner, callId: call.id, name: call.name, arguments: args, createdAt: api.now() };
+    await api.memo(HOOK_META_MEMO, copyJson(meta) as unknown as JsonObject, context);
+  }
+  return { sleep: { signals: [PendingInputSignal.key(PENDING_SIGNAL_KEY_HOOK)] } };
+}
 
 export async function toolRecoveryDecision(
   call: { callId: string; callIdentity: string; name: string; arguments: JsonValue; submissionId: number },

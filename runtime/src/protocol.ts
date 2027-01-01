@@ -255,7 +255,7 @@ export interface CancelResponse {
 }
 
 /** §4.1 vocabulary; unknown kinds from a newer producer must be handled as `custom`. */
-export type PendingInputKind = "tool_approval" | "tool_recovery" | "clarification" | "subagent_call" | "event" | "custom";
+export type PendingInputKind = "approval" | "tool_approval" | "tool_recovery" | "clarification" | "subagent_call" | "event" | "custom";
 
 /** §4.1 one durable, unresolved request for external input. */
 export interface PendingInput {

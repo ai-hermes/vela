@@ -12,6 +12,8 @@ export type ToolCallPolicy =
   | { readonly selectors: readonly string[]; readonly matchAll?: never }
   | { readonly matchAll: true; readonly selectors?: never };
 
+export const TOOL_CALL_POLICY_UNSUPPORTED = "toolCallPolicy is not supported";
+
 const TOOL_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 function validSelector(value: unknown): value is string {
