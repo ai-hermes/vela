@@ -522,6 +522,10 @@ func (s *Store) unavailableHarvest() json.RawMessage {
 // the parent wait (if any), and records cancel intent on non-terminal child
 // requests.
 func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInput) error {
+	return s.settleRequest(ctx, input, nil)
+}
+
+func (s *Store) settleRequest(ctx context.Context, input domain.SettleRequestInput, check func(pgx.Tx) error) error {
 	var quotaCharged int64
 	err := retryOnDeadlock(ctx, func() error {
 		quotaCharged = 0
@@ -530,6 +534,11 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 			return fmt.Errorf("begin settle transaction: %w", err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
+		if check != nil {
+			if err := check(tx); err != nil {
+				return err
+			}
+		}
 		q := s.queries.WithTx(tx)
 		locked, err := q.LockHarvestClaim(ctx, input.ID)
 		if errors.Is(err, pgx.ErrNoRows) {

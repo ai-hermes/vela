@@ -32,25 +32,26 @@ type AssignmentKey struct {
 
 type ActorConfigAssignment struct {
 	AssignmentKey
-	Status          AssignmentStatus
-	BlockedReason   *string
-	MountedDigests  []string
-	DesiredDigests  []string
-	BaseTemplate    *string
-	TargetDigest    *string
-	CompositeDigest *string
-	SwitchPhase     *string
-	FenceEpoch      int64
-	DerivedTemplate *string
-	BaseUID         *string
-	BaseVersion     *string
-	LeaseOwner      *string
-	LeaseExpiresAt  *time.Time
-	Attempts        int32
-	RetryAt         *time.Time
-	LastError       *string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	Status            AssignmentStatus
+	BlockedReason     *string
+	MountedDigests    []string
+	DesiredDigests    []string
+	BaseTemplate      *string
+	TargetDigest      *string
+	CompositeDigest   *string
+	SwitchPhase       *string
+	FenceEpoch        int64
+	DerivedTemplate   *string
+	BaseUID           *string
+	BaseVersion       *string
+	LeaseOwner        *string
+	LeaseExpiresAt    *time.Time
+	Attempts          int32
+	BusyWindowSeconds int
+	RetryAt           *time.Time
+	LastError         *string
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 
 	SharedSwitchTarget *SharedConfigSwitchTarget
 }
