@@ -82,6 +82,11 @@ func (s *Store) observeRequestOnce(ctx context.Context, observation domain.Reque
 	if observation.IssuedAt.IsZero() {
 		return domain.ObservationResult{}, errors.New("observation issued_at is required")
 	}
+	// Probe subagent target runtime capabilities before the transaction opens:
+	// /capabilities is runtime network I/O and must never run inside a
+	// transaction. The probe result only narrows which child model is stored;
+	// the transaction below re-resolves aliases, targets and budgets.
+	modelCapabilities := s.resolveSubagentModelCapabilities(ctx, observation)
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("begin observation transaction: %w", err)
@@ -318,7 +323,7 @@ func (s *Store) observeRequestOnce(ctx context.Context, observation domain.Reque
 			// Target unavailability leaves the wait open for a later retry.
 			dispatch, rejection, dispatchErr := dispatchSubagentWaitTx(
 				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits,
-				s.quotaDefaults, quotaLocked)
+				s.quotaDefaults, quotaLocked, modelCapabilities)
 			if dispatchErr != nil {
 				if errors.Is(dispatchErr, domain.ErrSubagentTargetUnavailable) {
 					continue

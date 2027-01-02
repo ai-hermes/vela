@@ -23,6 +23,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type modelSelectionRuntime struct {
@@ -563,55 +564,168 @@ func TestModelSelectionReplayPreservesUnknownOutcomeIntegration(t *testing.T) {
 	}
 }
 
-func TestSubagentChildModelDoesNotInheritParentIntegration(t *testing.T) {
-	ctx, db, conn := setupNotifyTest(t)
+// subagentCapabilityProbe is a store.ModelSelectionCapability fake recording
+// declared modelSelection support per target agent and how often it was probed.
+// Probes run synchronously in the observation call (before its transaction), so
+// the test reads the counters without additional synchronization.
+type subagentCapabilityProbe struct {
+	supported map[uuid.UUID]bool
+	err       map[uuid.UUID]error
+	calls     map[uuid.UUID]int
+}
+
+func (p *subagentCapabilityProbe) probe(_ context.Context, request domain.Request) (bool, error) {
+	p.calls[request.AgentID]++
+	if err := p.err[request.AgentID]; err != nil {
+		return false, err
+	}
+	return p.supported[request.AgentID], nil
+}
+
+// subagentChildModel reads the persisted model of the child request created for
+// one pending on a parent request, decoding NULL/empty as a nil runtime default.
+func subagentChildModel(t *testing.T, ctx context.Context, conn *pgx.Conn, parentID uuid.UUID, pendingID string) *domain.ModelRef {
+	t.Helper()
+	wait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parentID, pendingID))
+	if !wait.ChildRequestID.Valid {
+		t.Fatalf("child request missing for pending %s", pendingID)
+	}
+	var raw []byte
+	if err := conn.QueryRow(ctx, `SELECT model FROM vela.agent_requests WHERE id=$1`, wait.ChildRequestID.UUID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return nil
+	}
+	var ref domain.ModelRef
+	if err := json.Unmarshal(raw, &ref); err != nil {
+		t.Fatalf("decode child model %s: %v", raw, err)
+	}
+	return &ref
+}
+
+func TestSubagentChildModelResolutionIntegration(t *testing.T) {
+	probe := &subagentCapabilityProbe{
+		supported: map[uuid.UUID]bool{},
+		err:       map[uuid.UUID]error{},
+		calls:     map[uuid.UUID]int{},
+	}
+	ctx, db, conn := setupNotifyTest(t, store.WithModelSelectionCapability(probe.probe))
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)
 	agentParent := register(t, server.URL, "integration", "model-subagent-parent")
 	agentPlain := register(t, server.URL, "integration", "model-subagent-plain")
 	agentDefault := register(t, server.URL, "integration", "model-subagent-default")
+	agentNoDefault := register(t, server.URL, "integration", "model-subagent-nodefault")
 	createRevision(t, server.URL, agentParent.Agent.ID, map[string]any{
 		"revisionId": "rev-parent-alias",
 		"config": map[string]any{"subagents": map[string]string{
-			"plain": agentPlain.Agent.ID.String(), "defaulted": agentDefault.Agent.ID.String(),
+			"plain":     agentPlain.Agent.ID.String(),
+			"defaulted": agentDefault.Agent.ID.String(),
+			"nodefault": agentNoDefault.Agent.ID.String(),
 		}},
 	}, 201)
 	call(t, server.URL, "POST", revisionPath("integration", agentParent.Agent.ID)+"/rev-parent-alias/activate", adminToken, nil, 200, nil)
+
 	defaultModel := domain.ModelRef{Provider: "q", ID: "child-default"}
 	activateModelRevision(t, server.URL, agentDefault.Agent.ID, "rev-child", map[string]any{
 		"allowedModels": []map[string]string{modelRefJSON(defaultModel)},
 		"defaultModel":  modelRefJSON(defaultModel),
 	})
+	noDefaultModel := domain.ModelRef{Provider: "q", ID: "child-nodefault"}
+	activateModelRevision(t, server.URL, agentNoDefault.Agent.ID, "rev-nodefault", map[string]any{
+		"allowedModels": []map[string]string{modelRefJSON(noDefaultModel)},
+	})
+	probe.supported[agentDefault.Agent.ID] = true
+	probe.supported[agentNoDefault.Agent.ID] = true
 
 	parentModel := &domain.ModelRef{Provider: "p", ID: "parent-model"}
-	parent, created, err := db.CreateRequest(ctx, "integration", agentParent.Agent.ID, "model-parent", "default", "parent prompt", parentModel)
-	if err != nil || !created {
-		t.Fatalf("create parent created=%v err=%v", created, err)
+	createParent := func(requestID string) uuid.UUID {
+		t.Helper()
+		parent, created, err := db.CreateRequest(ctx, "integration", agentParent.Agent.ID, requestID, "default", "parent prompt", parentModel)
+		if err != nil || !created {
+			t.Fatalf("create parent %s created=%v err=%v", requestID, created, err)
+		}
+		if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests SET status='admitted', actor_submission_id=900 WHERE id=$1`, parent.ID); err != nil {
+			t.Fatal(err)
+		}
+		return parent.ID
 	}
-	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests SET status='admitted', actor_submission_id=900 WHERE id=$1`, parent.ID); err != nil {
-		t.Fatal(err)
-	}
-	issued := dbClock(t, ctx, conn)
-	observeAt(t, ctx, db, conn, parent.ID, 900, issued,
-		subagentPending("p-plain", "plain", "plain child"),
-		subagentPending("p-defaulted", "defaulted", "default child"))
 
-	plainWait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-plain"))
-	defaultWait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-defaulted"))
-	if !plainWait.ChildRequestID.Valid || !defaultWait.ChildRequestID.Valid {
-		t.Fatalf("child requests missing: plain=%+v defaulted=%+v", plainWait, defaultWait)
+	// Scenario 1: parent M1, child with its own default M2 and declared
+	// capability, child with allowedModels but no default, and child with no
+	// revision at all. The child never inherits the parent model; the default
+	// applies only when the child runtime declares the capability.
+	parent1 := createParent("model-parent-1")
+	observePending(t, ctx, db, conn, parent1, 900,
+		subagentPending("p-plain", "plain", "plain child"),
+		subagentPending("p-defaulted", "defaulted", "default child"),
+		subagentPending("p-nodefault", "nodefault", "nodefault child"))
+	if got := subagentChildModel(t, ctx, conn, parent1, "p-defaulted"); got == nil || *got != defaultModel {
+		t.Fatalf("defaulted child model = %+v, want %+v (not parent %+v)", got, defaultModel, parentModel)
 	}
-	var plainModel, defaultStored []byte
-	if err := conn.QueryRow(ctx, `SELECT model FROM vela.agent_requests WHERE id=$1`, plainWait.ChildRequestID.UUID).Scan(&plainModel); err != nil {
-		t.Fatal(err)
+	if got := subagentChildModel(t, ctx, conn, parent1, "p-plain"); got != nil {
+		t.Fatalf("plain child inherited parent model: %+v", got)
 	}
-	if len(bytes.TrimSpace(plainModel)) > 0 && string(bytes.TrimSpace(plainModel)) != "null" {
-		t.Fatalf("plain child inherited parent model: %s", plainModel)
+	if got := subagentChildModel(t, ctx, conn, parent1, "p-nodefault"); got != nil {
+		t.Fatalf("child without default inherited a model: %+v", got)
 	}
-	if err := conn.QueryRow(ctx, `SELECT model FROM vela.agent_requests WHERE id=$1`, defaultWait.ChildRequestID.UUID).Scan(&defaultStored); err != nil {
-		t.Fatal(err)
+	if probe.calls[agentDefault.Agent.ID] != 1 || probe.calls[agentNoDefault.Agent.ID] != 0 || probe.calls[agentPlain.Agent.ID] != 0 {
+		t.Fatalf("capability probes = %+v, want one probe only for the target with a revision default", probe.calls)
 	}
-	var storedRef domain.ModelRef
-	if err := json.Unmarshal(defaultStored, &storedRef); err != nil || storedRef != defaultModel {
-		t.Fatalf("defaulted child model = %s (%v), want %+v", defaultStored, err, defaultModel)
+
+	// Scenario 2: the child runtime does not declare modelSelection, so the
+	// revision default is not persisted (runtime default is used).
+	parent2 := createParent("model-parent-2")
+	probe.supported[agentDefault.Agent.ID] = false
+	observePending(t, ctx, db, conn, parent2, 900,
+		subagentPending("p-undeclared", "defaulted", "undeclared child"))
+	if got := subagentChildModel(t, ctx, conn, parent2, "p-undeclared"); got != nil {
+		t.Fatalf("undeclared-capability child persisted default model: %+v", got)
+	}
+
+	// Scenario 3: a transient capability probe failure is treated as
+	// undeclared and still dispatches with the runtime default model.
+	parent3 := createParent("model-parent-3")
+	probe.err[agentDefault.Agent.ID] = errors.New("capabilities unavailable")
+	observePending(t, ctx, db, conn, parent3, 900,
+		subagentPending("p-probe-error", "defaulted", "probe error child"))
+	if got := subagentChildModel(t, ctx, conn, parent3, "p-probe-error"); got != nil {
+		t.Fatalf("probe-error child persisted default model: %+v", got)
+	}
+	delete(probe.err, agentDefault.Agent.ID)
+
+	// Scenario 4: replay and later capability/config changes never rewrite an
+	// already-created child. The persisted model is immutable.
+	probe.supported[agentDefault.Agent.ID] = true
+	changedDefault := domain.ModelRef{Provider: "q", ID: "child-default-2"}
+	activateModelRevision(t, server.URL, agentDefault.Agent.ID, "rev-child-2", map[string]any{
+		"allowedModels": []map[string]string{modelRefJSON(defaultModel), modelRefJSON(changedDefault)},
+		"defaultModel":  modelRefJSON(changedDefault),
+	})
+	// Re-observe parent1 (children already exist) after the default changed and
+	// the capability dropped: children keep their admission-time models.
+	probe.supported[agentDefault.Agent.ID] = false
+	observePending(t, ctx, db, conn, parent1, 900,
+		subagentPending("p-plain", "plain", "plain child"),
+		subagentPending("p-defaulted", "defaulted", "default child"),
+		subagentPending("p-nodefault", "nodefault", "nodefault child"))
+	if got := subagentChildModel(t, ctx, conn, parent1, "p-defaulted"); got == nil || *got != defaultModel {
+		t.Fatalf("replayed defaulted child model = %+v, want %+v", got, defaultModel)
+	}
+	if got := subagentChildModel(t, ctx, conn, parent1, "p-nodefault"); got != nil {
+		t.Fatalf("replayed nodefault child model = %+v, want nil", got)
+	}
+	// Re-observe parent2 (child created while undeclared) after the capability
+	// and default changed: the existing child stays on the runtime default, and
+	// only a brand-new pending resolves against the new active revision.
+	probe.supported[agentDefault.Agent.ID] = true
+	observePending(t, ctx, db, conn, parent2, 900,
+		subagentPending("p-undeclared", "defaulted", "undeclared child"),
+		subagentPending("p-after", "defaulted", "new child"))
+	if got := subagentChildModel(t, ctx, conn, parent2, "p-undeclared"); got != nil {
+		t.Fatalf("capability change retroactively applied a default: %+v", got)
+	}
+	if got := subagentChildModel(t, ctx, conn, parent2, "p-after"); got == nil || *got != changedDefault {
+		t.Fatalf("new child after config change = %+v, want %+v", got, changedDefault)
 	}
 }
