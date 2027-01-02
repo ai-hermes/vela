@@ -10,14 +10,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ListConfigAssignmentReferences reads request and input pins in one snapshot.
 // Both input delivery paths target the request's submission and write its child
 // ID to the receipt. The request's immutable pin supplies the inherited pair.
 // A local rejection after a claimed delivery can still hide a remote acceptance.
 // A failed request may still have live work after an unconfirmed cancel or Submit.
 // For Q7, wait_delivery_failed replaces cancel_unconfirmed in the terminal result.
-func (s *Store) ListConfigAssignmentReferences(ctx context.Context, bindingID uuid.UUID) (configassign.RevisionReferences, error) {
-	rows, err := s.pool.Query(ctx, `WITH pins AS (
+const configAssignmentReferencesSQL = `WITH pins AS (
     SELECT r.id, r.actor_submission_id, rev.revision_id, rev.digest,
            (r.status IN ('queued', 'dispatching', 'admitted') OR
             (r.status = 'failed' AND (
@@ -40,7 +38,11 @@ WHERE EXISTS (
     WHERE receipt.request_uuid = p.id AND receipt.wait_id IS NULL AND receipt.kind = 'message'
       AND ((receipt.created_submission_id IS NOT NULL AND NOT receipt.child_terminal) OR receipt.state IN ('queued', 'delivering')
            OR (receipt.state = 'rejected' AND receipt.claim_gen > 0 AND p.actor_submission_id IS NOT NULL))
-)
+)`
+
+// ListConfigAssignmentReferences reads request and input pins in one snapshot.
+func (s *Store) ListConfigAssignmentReferences(ctx context.Context, bindingID uuid.UUID) (configassign.RevisionReferences, error) {
+	rows, err := s.pool.Query(ctx, configAssignmentReferencesSQL+`
 ORDER BY input_reference, revision_id, digest`, bindingID)
 	if err != nil {
 		return configassign.RevisionReferences{}, fmt.Errorf("query assignment references: %w", err)

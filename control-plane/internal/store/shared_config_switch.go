@@ -28,6 +28,7 @@ type SharedConfigSwitchProbe struct {
 
 // ClaimSharedConfigSwitch freezes the desired mount and sets the binding fence
 // under the same assignment row lock that serializes ordinary dispatch claims.
+// The target must still cover every live request or input pin at claim time.
 func (s *Store) ClaimSharedConfigSwitch(ctx context.Context, b domain.Binding, lease AssignmentLease,
 	ttl time.Duration, activeDigest string, target SharedConfigSwitchTarget) (AssignmentLease, error) {
 	mount := target.Mount
@@ -59,6 +60,9 @@ FROM locked
 WHERE `+assignmentLeaseGuard+` AND binding_id = locked.id
   AND status NOT IN ('applying', 'retired') AND switch_phase IS NULL
   AND NOT ($7::text[] <@ mounted_digests)
+  AND NOT EXISTS (
+      SELECT FROM (`+configAssignmentReferencesSQL+`) refs WHERE NOT (refs.digest = ANY($7::text[]))
+  )
   AND EXISTS (
       SELECT FROM vela.actor_bindings b
       JOIN vela.binding_config_gates g ON g.binding_id = b.id
