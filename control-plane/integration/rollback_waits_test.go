@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/callback"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
@@ -24,22 +25,23 @@ func TestRollbackInputCompensationKeepsReceipts(t *testing.T) {
 	}
 	agent := env.registerDedicated(t, "rollback-wait")
 	request, binding := dispatchClaimRequest(t, env, agent, "reverted")
+	endpoint := createStoreCallbackEndpoint(t, ctx, db, testPolicyKeyRing(t, 1, 0, 1),
+		"https://example.com/rollback", "integration-secret", 1000, []string{callback.EventWaiting})
+	env.exec(t, "UPDATE vela.agent_requests SET callback_endpoint_id=$2 WHERE id=$1", request.ID, endpoint.ID)
 	const submissionID = 41
 	must(db.MarkAdmitted(ctx, request.ID, submissionID))
 	restored := domain.PendingInput{ID: "pi_restored", Kind: "clarification"}
 	absent := domain.PendingInput{ID: "pi_absent", Kind: "clarification", Arguments: json.RawMessage(`{"question":"old"}`)}
-	observe := func(inputs ...domain.PendingInput) domain.ObservationResult {
+	observe := func(inputs ...domain.PendingInput) {
 		var issuedAt time.Time
 		must(env.execQueryRow(t, "SELECT clock_timestamp()").Scan(&issuedAt))
-		result, err := db.ObserveRequest(ctx, domain.RequestObservation{
+		_, err := db.ObserveRequest(ctx, domain.RequestObservation{
 			RequestID: request.ID, SubmissionID: submissionID, IssuedAt: issuedAt,
 			RuntimeState: "interrupted", PendingInputs: inputs,
 		})
 		must(err)
-		return result
 	}
 	observe(restored, absent)
-
 	resolve := func(target, key string) (domain.TenantInputResult, error) {
 		return db.ResolveTenantInput(ctx, domain.TenantInputParams{
 			TenantID: request.TenantID, RequestUUID: request.ID, Target: target,
@@ -85,7 +87,6 @@ func TestRollbackInputCompensationKeepsReceipts(t *testing.T) {
 	messageReceipt := acceptMessage("no-child", nil)
 	childID := int64(42)
 	childReceipt := acceptMessage("with-child", &childID)
-
 	lease, err := db.ClaimRecoverySwitch(ctx, binding, "recovery", time.Minute, nil)
 	must(err)
 	stale := lease
@@ -116,6 +117,14 @@ func TestRollbackInputCompensationKeepsReceipts(t *testing.T) {
 		}
 	}
 	must(db.FinishRecoverySwitch(ctx, lease, store.DispatchClaim{}))
+	var delivery callback.EventPayload
+	must(env.execQueryRow(t, `SELECT payload FROM (
+SELECT dedupe_key, payload, count(*) OVER () AS total FROM vela.callback_deliveries WHERE request_id=$1 AND event=$2
+) deliveries WHERE dedupe_key=$3 AND total=3`, request.ID, callback.EventWaiting,
+		callback.EventWaiting+":"+request.ID.String()+":"+fresh.String()).Scan(&delivery))
+	if pending := delivery.PendingInput; pending == nil || pending.ID != restored.ID || pending.Kind != restored.Kind || pending.DeadlineAt.IsZero() {
+		t.Fatalf("replacement wait callback has wrong payload: %+v", delivery)
+	}
 
 	if resolved, err := resolve(restored.ID, restored.ID+"-new"); err != nil || resolved.Wait.ID != fresh {
 		t.Fatalf("new key did not resolve replacement wait: wait=%s err=%v", resolved.Wait.ID, err)

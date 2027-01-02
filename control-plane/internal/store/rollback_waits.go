@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
+	"github.com/ai-hermes/vela/control-plane/internal/callback"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -67,12 +68,13 @@ SET payload = '{}'::jsonb WHERE wait_id = $1 AND payload <> '{}'::jsonb`, oldWai
 			if err != nil {
 				return err
 			}
+			deadline := waitDeadline(*pending, now)
 			err = tx.QueryRow(ctx, `INSERT INTO vela.request_waits
     (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
 VALUES ($1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10)
 RETURNING id`, tenantID, agentID, requestID, *submissionID, pendingID,
-				kind, nullableText(pending.Name), nullableText(pending.CallID), display, waitDeadline(*pending, now)).Scan(&newWaitID)
+				kind, nullableText(pending.Name), nullableText(pending.CallID), display, deadline).Scan(&newWaitID)
 			if err != nil {
 				return fmt.Errorf("open rollback wait: %w", err)
 			}
@@ -80,9 +82,18 @@ RETURNING id`, tenantID, agentID, requestID, *submissionID, pendingID,
 			if _, err := insertRollbackNotice(ctx, tx, tenantID, agentID, requestID, lease.BindingID, revertEpoch, notice); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE vela.agent_requests
-SET updated_at = clock_timestamp() WHERE id = $1`, requestID); err != nil {
+			q := s.queries.WithTx(tx)
+			if _, err := q.TouchRequestUpdatedAt(ctx, requestID); err != nil {
 				return fmt.Errorf("advance request updatedAt: %w", err)
+			}
+			request, err := q.GetRequestByID(ctx, requestID)
+			if err != nil {
+				return fmt.Errorf("load request for callback outbox: %w", err)
+			}
+			key := fmt.Sprintf("%s:%s:%s", callback.EventWaiting, requestID, newWaitID)
+			if err := insertCallbackDeliveryTx(ctx, q, request, callback.EventWaiting, key, request.VelaAgentRequest.UpdatedAt.Time,
+				true, &callback.PendingInputPayload{ID: pending.ID, Kind: kind, Name: pending.Name, Summary: pending.Summary, DeadlineAt: deadline}, nil); err != nil {
+				return err
 			}
 		}
 		if !s.businessAudit {
