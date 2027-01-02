@@ -64,6 +64,7 @@ const OPTIONAL_V2_FEATURES = {
   artifacts: (value) => typeof value === "boolean",
   configRevision: (value) => value === false || value === "echo" || value === "verify",
   submissionIdentity: (value) => typeof value === "boolean",
+  modelSelection: (value) => typeof value === "boolean",
 };
 
 function isPlainObject(value) {
