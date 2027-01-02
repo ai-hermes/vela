@@ -31,6 +31,7 @@ type ConfigReconciler struct {
 	TemplateRecheckInterval time.Duration
 	BaseStale               func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error)
 	cursor                  uuid.UUID
+	sharedCursor            uuid.UUID
 
 	templateMu     sync.Mutex
 	templateChecks map[store.AssignmentKey]configTemplateCheck
@@ -96,6 +97,9 @@ func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
 	}
 	if r.Switch != nil {
 		r.reconcileSharedSwitches(ctx, &workers, batch)
+		if r.Publisher != nil && r.Publisher.Pusher != nil {
+			r.reconcileSharedPlans(ctx, &workers, batch)
+		}
 	}
 	workers.Wait()
 	if len(ids) < batch {
@@ -306,9 +310,18 @@ func (r *ConfigReconciler) sweepTemplateChecks(now time.Time) {
 }
 
 func (r *ConfigReconciler) evaluate(ctx context.Context, b domain.Binding, rev domain.ConfigRevision, assignment store.ActorConfigAssignment) (configassign.Decision, bool, error) {
+	decision, err := r.computeConfigDecision(ctx, b, rev, assignment)
+	if err != nil || assignment.BaseUID == nil || decision.BlockedReason != "" {
+		return decision, false, err
+	}
+	stale, err := r.BaseStale(ctx, b, assignment)
+	return decision, stale, err
+}
+
+func (r *ConfigReconciler) computeConfigDecision(ctx context.Context, b domain.Binding, rev domain.ConfigRevision, assignment store.ActorConfigAssignment) (configassign.Decision, error) {
 	refs, err := r.Store.ListConfigAssignmentReferences(ctx, b.ID)
 	if err != nil {
-		return configassign.Decision{}, false, err
+		return configassign.Decision{}, err
 	}
 	in := configassign.Inputs{ActiveDigest: rev.Digest, References: refs, Mounted: assignment.MountedDigests, RevisionBytes: map[string]int64{}}
 	active := domain.ConfigReference{RevisionID: rev.RevisionID, Digest: rev.Digest}
@@ -323,18 +336,13 @@ func (r *ConfigReconciler) evaluate(ctx context.Context, b domain.Binding, rev d
 		if err != nil {
 			if errors.Is(err, domain.ErrSkillSizeLimit) {
 				preflight.BlockedReason = configassign.Capacity
-				return preflight, false, nil
+				return preflight, nil
 			}
-			return preflight, false, err
+			return preflight, err
 		}
 		in.RevisionBytes[ref.Digest] = size
 	}
-	decision, err := configassign.Compute(in, caps)
-	if err != nil || assignment.BaseUID == nil || decision.BlockedReason != "" {
-		return decision, false, err
-	}
-	stale, err := r.BaseStale(ctx, b, assignment)
-	return decision, stale, err
+	return configassign.Compute(in, caps)
 }
 
 func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, ref domain.ConfigReference) (int64, error) {

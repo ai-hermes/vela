@@ -37,18 +37,25 @@ func ResolveConfigTemplate(ctx context.Context, client TemplateAPI, space, baseN
 	if err != nil {
 		return "", nil, err
 	}
+	if err := ensureDerivedConfigTemplate(ctx, client, space, derived); err != nil {
+		return "", nil, err
+	}
+	return derived.Metadata.Name, base.GetMetadata(), nil
+}
+
+func ensureDerivedConfigTemplate(ctx context.Context, client TemplateAPI, space string, derived *pb.ActorTemplate) error {
 	name := derived.Metadata.Name
 	created, err := client.CreateActorTemplate(ctx, derived)
 	if errors.Is(err, ateapi.ErrAlreadyExists) {
 		created, err = client.GetActorTemplate(ctx, space, name)
 	}
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 	if created.GetMetadata().GetName() != name || created.GetMetadata().GetAtespace() != space || !ateapi.SameTemplateSpec(derived, created) {
-		return "", nil, fmt.Errorf("config template %q differs from the derived specification", name)
+		return fmt.Errorf("config template %q differs from the derived specification", name)
 	}
-	return name, base.GetMetadata(), nil
+	return nil
 }
 
 func BaseTemplateStale(pinned, current *pb.ResourceMetadata) bool {

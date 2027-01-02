@@ -134,7 +134,7 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 	if err != nil {
 		return Actor{}, fmt.Errorf("read next actor template: %w", err)
 	}
-	if !onlyConfigImageChanged(old, next) {
+	if !OnlyConfigImageChanged(old, next) {
 		return Actor{}, fmt.Errorf("%w: %w: template change is not limited to the config image reference", ErrConfigUpdateRejected, ErrActorPrecondition)
 	}
 	request := proto.CloneOf(current)
@@ -160,7 +160,8 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 	return actorFromProto(updated, space, name)
 }
 
-func onlyConfigImageChanged(old, next *pb.ActorTemplate) bool {
+// OnlyConfigImageChanged checks that the template change is limited to the config image reference.
+func OnlyConfigImageChanged(old, next *pb.ActorTemplate) bool {
 	old = proto.CloneOf(old)
 	for _, volume := range next.GetVolumes() {
 		if volume.GetName() != ConfigVolumeName || volume.GetImage().GetReference() == "" {

@@ -213,6 +213,7 @@ type phase2ActorStub struct {
 	submissions   map[int64]*stubSubmission
 	behaviors     map[string]stubRequestBehavior
 	uids          map[string]string
+	configModes   map[string]string
 }
 
 func newPhase2ActorStub(t *testing.T, atespace, token string) *phase2ActorStub {
@@ -350,10 +351,16 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			"state": "ready", "harnessId": "test:" + s.atespace + "/" + actorName,
 		})
 	case r.Method == http.MethodGet && path == "/capabilities":
+		features := map[string]any{"cancel": "cooperative"}
+		s.mu.Lock()
+		if mode := s.configModes[actorName]; mode != "" {
+			features["configRevision"] = mode
+		}
+		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"protocolVersion": "2",
 			"harness":         domain.HarnessAdapterPiDurable,
-			"features":        map[string]any{"cancel": "cooperative"},
+			"features":        features,
 		})
 	case r.Method == http.MethodPost && path == "/prepare-sleep":
 		s.mu.Lock()

@@ -329,6 +329,28 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 	return b, nil
 }
 
+// ProbeConfigWithoutWake measures config capability on the pinned running Actor.
+func (r *Resolver) ProbeConfigWithoutWake(ctx context.Context, b domain.Binding, adapter string) (domain.BindingConfigGate, error) {
+	var gate domain.BindingConfigGate
+	c, err := r.clientFor(b)
+	if err != nil {
+		return gate, err
+	}
+	defer c.Close()
+	c.expected = &b
+	if err := c.ReadyWithoutWake(ctx); err != nil {
+		return gate, err
+	}
+	caps, err := c.Capabilities(ctx)
+	if err != nil {
+		return gate, err
+	}
+	if caps.Harness != adapter {
+		return gate, ErrHarnessConflict
+	}
+	return caps.Features.configGate(r.profiles[b.ClusterID].SubstrateVersion), nil
+}
+
 func (r *Resolver) cachedClientLocked(b domain.Binding, expectedHarness string) (*Client, error) {
 	if entry := r.cache[b.ID]; entry != nil {
 		cached := entry.Value.(cachedClient)
