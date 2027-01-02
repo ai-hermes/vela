@@ -1313,6 +1313,15 @@ func (p *Provisioner) suspendActiveBinding(
 	if err := bindings.CheckAggregateLease(opCtx, l); err != nil {
 		return binding, 0, err
 	}
+	if recorder, ok := bindings.(interface {
+		SetSuspendWorker(context.Context, uuid.UUID, string) error
+	}); ok {
+		if current, getErr := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName); getErr == nil && current.WorkerName != "" {
+			if recordErr := recorder.SetSuspendWorker(opCtx, binding.ID, current.WorkerName); recordErr != nil {
+				p.logger().Warn("record suspend worker", "binding_id", binding.ID, "error", recordErr)
+			}
+		}
+	}
 	suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		restore()

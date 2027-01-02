@@ -36,7 +36,7 @@ func TestMigrationFileListMatchesEmbeddedSQL(t *testing.T) {
 			t.Fatalf("FileNames[%d] %q is not embedded: %v", i, name, err)
 		}
 	}
-	if Version != 63 || FileNames[42] != "043_config_bundles.sql" ||
+	if Version != 64 || FileNames[42] != "043_config_bundles.sql" ||
 		FileNames[43] != "044_actor_config_assignments.sql" ||
 		FileNames[44] != "045_aggregate_config_switching.sql" ||
 		FileNames[45] != "046_config_bundle_format.sql" || FileNames[46] != "047_config_reconciliation.sql" ||
@@ -55,7 +55,8 @@ func TestMigrationFileListMatchesEmbeddedSQL(t *testing.T) {
 		FileNames[59] != "060_rollback_targeted_waits.sql" ||
 		FileNames[60] != "061_ready_skill_license_basis.sql" ||
 		FileNames[61] != "062_shared_config_switch_target.sql" ||
-		FileNames[62] != "063_config_busy_windows.sql" {
+		FileNames[62] != "063_config_busy_windows.sql" ||
+		FileNames[63] != "064_rollback_recovery.sql" {
 		t.Fatalf("unexpected migration version/list tail: %d %q", Version, FileNames[42:])
 	}
 }
