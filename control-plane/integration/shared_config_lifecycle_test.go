@@ -24,12 +24,16 @@ func TestApplySharedConfigSwitch(t *testing.T) {
 	ctx, db := env.ctx, env.db
 	conn := openPhase2Conn(t, env)
 	defer conn.Close(ctx)
+	_, err := db.UpdateTenantQuota(ctx, "integration", domain.TenantQuotaPatch{
+		MaxConcurrent: domain.TenantQuotaOverridePatch{Set: true, Value: int64Ptr(30)},
+	}, "test")
+	mustTestErr(t, err)
 	const version = domain.ConfigImageVolumeVersion
 	profile := env.profiles["substrate"]
 	profile.SubstrateVersion = version
 	env.profiles["substrate"] = profile
 	latestImage := "registry.example/vela/config@" + "sha256:" + strings.Repeat("a", 64)
-	for _, mode := range []string{"busy", "busy-timeout", "snapshot-pending", "snapshot-fallback", "update-failed", "update-rejected", "update-unknown", "probe-mismatch"} {
+	for _, mode := range []string{"busy", "busy-timeout", "snapshot-pending", "snapshot-fallback", "snapshot-input", "update-failed", "update-rejected", "update-unknown", "probe-mismatch"} {
 		t.Run(mode, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -97,7 +101,7 @@ WHERE id = $1`, expired.ID)
 			if err := apply(); !errors.Is(err, domain.ErrAggregateStateChanged) || ate.reads != 0 {
 				t.Fatalf("Actor contacted before claim drained: reads=%d err=%v", ate.reads, err)
 			}
-			if mode == "snapshot-pending" {
+			if mode == "snapshot-pending" || mode == "snapshot-input" {
 				if ok, err := db.UpdateClaimedDispatch(ctx, dispatch, 51); err != nil || !ok {
 					t.Fatalf("admit old dispatch: %t, %v", ok, err)
 				}
@@ -114,7 +118,7 @@ WHERE id = $1`, expired.ID)
 				p.Prober = configGateProber{stubProber{env.actorStub}, "echo", version}
 			}
 			err = apply()
-			if (err == nil) != (busy || mode == "snapshot-pending") {
+			if (err == nil) != (busy || mode == "snapshot-pending" || mode == "snapshot-input") {
 				t.Fatalf("unexpected first result for %s: %v", mode, err)
 			}
 			a, err := db.EnsureActorConfigAssignment(ctx, key)
@@ -137,8 +141,8 @@ WHERE id = $1`, expired.ID)
 				return
 			}
 			wantPhase := map[string]string{"busy": "draining", "busy-timeout": "draining", "snapshot-pending": "snapshot_wait",
-				"snapshot-fallback": "snapshot_wait",
-				"update-unknown":    "updating", "probe-mismatch": "updated"}[mode]
+				"snapshot-fallback": "snapshot_wait", "snapshot-input": "snapshot_wait",
+				"update-unknown": "updating", "probe-mismatch": "updated"}[mode]
 			if a.SwitchPhase == nil || *a.SwitchPhase != wantPhase {
 				t.Fatalf("phase after first attempt: %+v, want %q", a, wantPhase)
 			}
@@ -248,6 +252,30 @@ WHERE id = $1 RETURNING created_at`, waiting.ID).Scan(&created))
 				_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET lease_expires_at = clock_timestamp() WHERE binding_id = $1`, b.ID)
 				check(err)
 				lease = takeLease("snapshot-recheck")
+			case "snapshot-input":
+				if ate.updates != 0 || ate.resumes != 0 {
+					t.Fatalf("Actor changed without compatible wake demand: %+v", ate)
+				}
+				oldSubmission, err := db.GetRequestByID(ctx, request.ID)
+				check(err)
+				runtime := &inputTestRuntime{}
+				server := newInputTestServer(t, db, runtime, env.logger)
+				insertSubmissionWait(t, ctx, conn, oldSubmission, "pending", "tool_approval", `{}`, time.Now().Add(time.Hour))
+				status, raw := doInputHTTP(t, server.URL, oldSubmission.ID, testAPIToken, map[string]any{
+					"idempotencyKey": "wake-old", "target": "pending", "kind": "approve", "payload": map[string]any{},
+				}, nil)
+				if status != http.StatusAccepted || decodeInputResponse(t, raw).Accepted || len(runtime.calls()) != 0 {
+					t.Fatalf("targeted input bypassed snapshot fence: %d %s", status, raw)
+				}
+				check(apply())
+				a, err = db.EnsureActorConfigAssignment(ctx, key)
+				check(err)
+				if a.SwitchPhase != nil || a.Status != store.AssignmentRetryWait || a.RetryAt == nil ||
+					!slices.Equal(a.MountedDigests, []string{old.Digest}) || ate.resumes != 1 ||
+					ate.updates != 0 || ate.current.TemplateName != "old" {
+					t.Fatalf("pending input did not resume the old template and schedule retry: %+v Actor=%+v", a, ate)
+				}
+				return
 			case "snapshot-fallback":
 				if ate.updates != 0 || ate.resumes != 1 || ate.current.TemplateName != "old" {
 					t.Fatalf("did not resume old template while awaiting verification: %+v", ate)
@@ -338,7 +366,7 @@ func (a *sharedLifecycleAte) SuspendActorForConfigSwitch(ctx context.Context, _,
 		a.suspends++
 		a.current.State = "ACTOR_STATE_SUSPENDED"
 	}
-	if a.mode == "snapshot-pending" || a.mode == "snapshot-fallback" {
+	if a.mode == "snapshot-pending" || a.mode == "snapshot-fallback" || a.mode == "snapshot-input" {
 		return nil, nil, context.DeadlineExceeded
 	}
 	return &pb.Actor{ActorTemplate: &pb.ObjectRef{Atespace: a.current.TemplateAtespace, Name: a.current.TemplateName}}, nil, nil

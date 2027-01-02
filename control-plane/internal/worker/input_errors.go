@@ -6,7 +6,13 @@ import (
 	"strings"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 )
+
+// IsInputDeferred reports a lifecycle or mount gate that preserves delivery attempts.
+func IsInputDeferred(err error) bool {
+	return IsAggregateDeferred(err) || errors.Is(err, store.ErrDispatchConfigNotMounted)
+}
 
 // InputFailureClass is the shared delivery outcome classification used by
 // both the immediate tenant API path and the background wait/message worker.

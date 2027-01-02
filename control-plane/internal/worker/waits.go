@@ -16,6 +16,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -65,7 +66,7 @@ type BindingGetter interface {
 
 // SubmissionInputHandler delivers a submission_input wait as a runtime
 // POST /submissions/:id/input through the pinned Actor route, waking a
-// suspended dedicated Actor first when needed.
+// suspended Actor first when allowed by the binding's lifecycle.
 type SubmissionInputHandler struct {
 	Store    BindingGetter
 	Resolver actor.RequestResolver
@@ -78,11 +79,11 @@ type RuntimeInputHandler interface {
 	DeliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error)
 }
 
-// DeliverInput resolves the pinned Actor, resumes a suspended dedicated Actor,
+// DeliverInput resolves the pinned Actor, wakes it when allowed,
 // waits for readiness, and sends one runtime /input request. It returns the
 // resolved runtime so targeted waits can verify unproven 409 conflicts.
 func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error) {
-	return h.deliverInput(ctx, request, submissionID, input, false)
+	return h.deliverInput(ctx, request, submissionID, input, false, nil)
 }
 
 // DeliverInputImmediate is the tenant-HTTP path variant: it never wakes or
@@ -90,7 +91,7 @@ func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain
 // error immediately so the wait worker can wake them later) and never runs the
 // recovery fallback. The caller bounds the whole attempt with a short timeout.
 func (h SubmissionInputHandler) DeliverInputImmediate(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error) {
-	return h.deliverInput(ctx, request, submissionID, input, true)
+	return h.deliverInput(ctx, request, submissionID, input, true, nil)
 }
 
 // AggregateBindingStateGetter reports the lifecycle state of a dedicated
@@ -99,7 +100,8 @@ type AggregateBindingStateGetter interface {
 	GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 }
 
-func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest, immediate bool) (actor.Runtime, actor.InputResult, error) {
+func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain.Request, submissionID int64,
+	input actor.InputRequest, immediate bool, verifyConflict func(context.Context, actor.Runtime) error) (actor.Runtime, actor.InputResult, error) {
 	if request.Status != "admitted" {
 		return nil, actor.InputResult{}, permanentDelivery(fmt.Errorf("request %s is %s", request.ID, request.Status))
 	}
@@ -117,6 +119,7 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 		return nil, actor.InputResult{}, fmt.Errorf("resolve actor for wait delivery: %w", err)
 	}
 	dedicated := false
+	op := DrainRPC{Context: ctx}
 	aggregateID := request.AggregateID
 	var binding domain.Binding
 	if h.Store != nil && request.BindingID != uuid.Nil {
@@ -127,6 +130,18 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 		binding = loaded
 		aggregateID = binding.AggregateID
 		dedicated = binding.AggregateID != ""
+		if persistence, ok := h.Store.(*store.Store); !dedicated && ok {
+			var version string
+			if profiles, ok := h.Resolver.(interface{ SubstrateVersion(string) string }); ok {
+				version = profiles.SubstrateVersion(binding.ClusterID)
+			}
+			op, err = beginSharedConfigRPC(ctx, persistence, request, binding, submissionID, version)
+			if err != nil {
+				return runtime, actor.InputResult{}, err
+			}
+			defer op.Close()
+			ctx = op.Context
+		}
 		if dedicated {
 			if immediate {
 				if _, ok := h.Store.(AggregateFenceStore); ok {
@@ -154,7 +169,7 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 			}
 		}
 	}
-	if readyErr := runtime.Ready(ctx); readyErr != nil {
+	if readyErr := readyForInput(op, runtime, immediate); readyErr != nil {
 		if errors.Is(readyErr, actor.ErrHarnessConflict) {
 			return runtime, actor.InputResult{}, permanentDelivery(readyErr)
 		}
@@ -179,13 +194,35 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 	if len(bytes.TrimSpace(input.Payload)) == 0 {
 		input.Payload = json.RawMessage(`{}`)
 	}
+	if err := op.Check(); err != nil {
+		return runtime, actor.InputResult{}, err
+	}
 	result, err := inputRuntime.Input(ctx, submissionID, input)
+	if verifyConflict != nil && errors.Is(err, actor.ErrInputConflict) {
+		if err := op.Check(); err != nil {
+			return runtime, result, err
+		}
+		err = verifyConflict(ctx, runtime)
+	}
 	if err == nil && dedicated {
 		if touchErr := touchAggregateAfterSuccess(ctx, h.Store, request, binding); touchErr != nil {
 			return runtime, result, touchErr
 		}
 	}
 	return runtime, result, err
+}
+
+func readyForInput(op DrainRPC, runtime actor.Runtime, immediate bool) error {
+	if !immediate || op.store == nil {
+		return op.Ready(runtime)
+	}
+	if err := op.Check(); err != nil {
+		return err
+	}
+	if client, ok := runtime.(interface{ ReadyWithoutWake(context.Context) error }); ok {
+		return client.ReadyWithoutWake(op.Context)
+	}
+	return actor.ErrInputUnavailable
 }
 
 func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.RequestWait, request domain.Request) error {
@@ -222,16 +259,7 @@ func (h SubmissionInputHandler) deliver(ctx context.Context, wait domain.Request
 		}
 		key = "tc:" + wait.ID.String() + ":hook"
 	}
-	runtime, _, err := h.deliverInput(ctx, request, submissionID, actor.InputRequest{
-		IdempotencyKey: key,
-		Target:         *wait.PendingID,
-		Kind:           *wait.ResolutionKind,
-		Payload:        payload,
-	}, immediate)
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, actor.ErrInputConflict) && runtime != nil {
+	verifyConflict := func(ctx context.Context, runtime actor.Runtime) error {
 		raw, status, queryErr := runtime.Query(ctx, submissionID)
 		if queryErr != nil {
 			return fmt.Errorf("%w: verify pending after conflict: %v", actor.ErrInputConflict, queryErr)
@@ -249,6 +277,12 @@ func (h SubmissionInputHandler) deliver(ctx context.Context, wait domain.Request
 		}
 		return fmt.Errorf("%w: pending target %s no longer listed (status %s)", ErrWaitTargetDisappeared, *wait.PendingID, status)
 	}
+	_, _, err := h.deliverInput(ctx, request, submissionID, actor.InputRequest{
+		IdempotencyKey: key,
+		Target:         *wait.PendingID,
+		Kind:           *wait.ResolutionKind,
+		Payload:        payload,
+	}, immediate, verifyConflict)
 	return err
 }
 
@@ -508,7 +542,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	if ctx.Err() != nil {
 		return
 	}
-	if IsAggregateDeferred(err) {
+	if IsInputDeferred(err) {
 		attempts := wait.DeliveryAttempts + 1
 		next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
 		written, retryErr := d.Store.RetryWaitConflict(ctx, wait.ID, claim.ClaimGen, next, err.Error())
@@ -520,7 +554,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "deferred")
 			return
 		}
-		logger.Info("wait delivery deferred while dedicated aggregate suspends",
+		logger.Info("wait delivery deferred by Actor lifecycle or mount",
 			"claim_gen", claim.ClaimGen, "next_attempt_at", next)
 		d.auditDelivery(wait, "retry", wait.DeliveryAttempts, audit.ResultFailure)
 		metrics.IncWaitDelivery("retry")
@@ -728,7 +762,7 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 	if ctx.Err() != nil {
 		return
 	}
-	if IsAggregateDeferred(err) {
+	if IsInputDeferred(err) {
 		next := d.now().Add(deliveryBackoff(receipt.DeliveryAttempts+1, d.RetryBase, d.RetryMax))
 		written, retryErr := store.DeferMessageInput(ctx, receipt.ID, claim.ClaimGen, next, err.Error())
 		if retryErr != nil {
@@ -739,7 +773,7 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 			logger.Info("stale message claim result ignored", "claim_gen", claim.ClaimGen, "result", "deferred")
 			return
 		}
-		logger.Info("message input deferred while dedicated aggregate suspends",
+		logger.Info("message input deferred by Actor lifecycle or mount",
 			"claim_gen", claim.ClaimGen, "next_attempt_at", next)
 		d.auditMessageInput(receipt, request, "retry", audit.ResultFailure, "retry")
 		return

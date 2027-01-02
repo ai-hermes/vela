@@ -28,6 +28,30 @@ SELECT FROM vela.actor_config_assignments x WHERE x.binding_id = $1 AND x.actor_
 	return demand, err
 }
 
+// SharedConfigSnapshotInputDemand reports durable input work for admitted
+// submissions the current template can serve after a normal resume.
+func (s *Store) SharedConfigSnapshotInputDemand(ctx context.Context, key AssignmentKey) (bool, error) {
+	var demand bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+    SELECT FROM vela.actor_config_assignments x
+    JOIN vela.agent_requests r ON r.binding_id = x.binding_id
+    LEFT JOIN vela.request_config_pins p ON p.request_id = r.id
+    LEFT JOIN vela.agent_config_revisions rev ON rev.id = p.config_revision_id
+    WHERE x.binding_id = $1 AND x.actor_uid = $2
+      AND r.status = 'admitted' AND r.actor_submission_id IS NOT NULL
+      AND (p.request_id IS NULL OR rev.digest = ANY(x.mounted_digests))
+      AND (EXISTS (
+        SELECT FROM vela.request_waits w WHERE w.request_uuid = r.id
+          AND w.subject_type = 'submission_input' AND w.state IN ('resolved', 'delivering')
+          AND (w.submission_id IS NULL OR w.submission_id = r.actor_submission_id)
+      ) OR EXISTS (
+        SELECT FROM vela.request_input_receipts i WHERE i.request_uuid = r.id
+          AND i.wait_id IS NULL AND i.kind = 'message' AND i.state IN ('queued', 'delivering')
+      ))
+)`, key.BindingID, key.ActorUID).Scan(&demand)
+	return demand, err
+}
+
 const sharedSnapshotWaitOwner = sharedSwitchGuard + ` AND switch_phase = 'snapshot_wait' AND ` + configSwitchDrained
 
 func (s *Store) SettleExpiredSharedSnapshotWaits(ctx context.Context, lease AssignmentLease) error {
