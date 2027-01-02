@@ -481,14 +481,19 @@ func (d *Dispatcher) handleConfigMismatch(ctx context.Context, message stream.Me
 			return
 		}
 	}
-	d.markConfigAssignmentStale(ctx, binding, logger)
 	configWait := d.hasMaterializableConfig(ctx, request, binding)
-	if configWait && (d.configWaitExpired(request) || d.configLayerFailed(ctx, request)) &&
+	if !configWait {
+		d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", actor.ErrConfigMismatch))
+		return
+	}
+	d.markConfigAssignmentStale(ctx, binding, logger)
+	if (d.configWaitExpired(request) || d.configLayerFailed(ctx, request)) &&
 		d.failConfigRevisionUnavailable(ctx, message, request, logger) {
 		return
 	}
 	next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
-	if deadline := d.configWaitDeadline(request); configWait && !deadline.IsZero() && next.After(deadline) {
+	if deadline := d.configWaitDeadline(request); !d.configWaitExpired(request) &&
+		!deadline.IsZero() && next.After(deadline) {
 		next = deadline
 	}
 	deferred, err := d.Store.DeferDispatch(ctx, request, next)
@@ -597,11 +602,17 @@ func (d *Dispatcher) configWaitExpired(request domain.Request) bool {
 
 func (d *Dispatcher) failConfigRevisionUnavailable(ctx context.Context, message stream.Message,
 	request domain.Request, logger *slog.Logger) bool {
-	if err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
-		ID: request.ID, Status: "failed", OnlyQueued: true,
+	err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
 		Result:    json.RawMessage(`{"status":"actor_failed","reason":"config_revision_unavailable"}`),
 		LastError: configWaitFailedError,
-	}); err != nil {
+	})
+	if errors.Is(err, store.ErrDispatchOutcomeUnknown) {
+		logger.Info("config wait deadline reached with unknown dispatch outcome; leaving to replay",
+			"request_id", request.ID)
+		return false
+	}
+	if err != nil {
 		logger.Error("settle request with unavailable config revision", "error", err)
 		return false
 	}

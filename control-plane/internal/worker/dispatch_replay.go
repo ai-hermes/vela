@@ -30,7 +30,7 @@ func (r *Reconciler) replayConfigMismatch(ctx context.Context, s *store.Store,
 	now := time.Now()
 	if !request.CreatedAt.IsZero() && !now.Before(request.CreatedAt.Add(10*time.Minute)) {
 		return s.SettleRequest(ctx, domain.SettleRequestInput{
-			ID: request.ID, Status: "failed", OnlyQueued: true,
+			ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
 			Result:    json.RawMessage(`{"status":"actor_failed","reason":"config_revision_unavailable"}`),
 			LastError: "config revision unavailable",
 		})

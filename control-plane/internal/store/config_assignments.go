@@ -83,11 +83,9 @@ func (s *Store) MarkConfigAssignmentStale(ctx context.Context, bindingID uuid.UU
 		reason = ConfigMismatchReason
 	}
 	result, err := s.pool.Exec(ctx, `UPDATE vela.actor_config_assignments
-SET status = 'stale', blocked_reason = NULL, retry_at = NULL, attempts = 0,
-    last_error = $3, updated_at = clock_timestamp()
-WHERE binding_id = $1 AND actor_uid = $2 AND status NOT IN ('retired', 'applying') AND switch_phase IS NULL
-  AND NOT (status = 'stale' AND last_error LIKE $4 || '%')`,
-		bindingID, actorUID, reason, ConfigSwitchFailurePrefix)
+SET status = 'stale', blocked_reason = NULL, last_error = $3, updated_at = clock_timestamp()
+WHERE binding_id = $1 AND actor_uid = $2 AND status IN ('ready', 'pending') AND switch_phase IS NULL`,
+		bindingID, actorUID, reason)
 	if err != nil {
 		return false, fmt.Errorf("mark actor config assignment stale: %w", err)
 	}

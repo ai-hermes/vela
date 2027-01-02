@@ -12,6 +12,10 @@ import (
 )
 
 var ErrDispatchConfigNotMounted = errors.New("pinned dispatch config is not mounted")
+
+// ErrDispatchOutcomeUnknown means a possible Submit or an outstanding dispatch
+// claim exists, so the request cannot be settled as confirmed non-admitted.
+var ErrDispatchOutcomeUnknown = errors.New("dispatch outcome is unknown")
 var ErrSharedConfigNotOptedIn = errors.New("shared binding has not opted into config switching")
 
 type DispatchClaim struct {

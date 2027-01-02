@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -89,6 +90,65 @@ SET status = 'stale', last_error = $3, attempts = 4 WHERE binding_id = $1 AND ac
 		*assignment.LastError != permanent || assignment.Attempts != 4 {
 		t.Fatalf("permanent switch failure was overwritten: updated=%t assignment=%+v", updated, assignment)
 	}
+	retryAt := time.Now().Add(time.Minute)
+	_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments
+SET status = 'retry_wait', retry_at = $3, attempts = 3, last_error = $4 WHERE binding_id = $1 AND actor_uid = $2`,
+		bindingID, actorUID, retryAt, store.ConfigMismatchReason)
+	check(err)
+	updated, err = db.MarkConfigAssignmentStale(ctx, bindingID, actorUID, store.ConfigMismatchReason)
+	check(err)
+	assignment, err = db.EnsureActorConfigAssignment(ctx, store.AssignmentKey{BindingID: bindingID, ActorUID: actorUID})
+	check(err)
+	if updated || assignment.Status != store.AssignmentRetryWait || assignment.RetryAt == nil ||
+		!assignment.RetryAt.After(time.Now()) || assignment.Attempts != 3 {
+		t.Fatalf("retry_wait backoff was reset: updated=%t assignment=%+v", updated, assignment)
+	}
+}
+
+func TestConfigWaitSettlementRequiresConfirmedNonAdmission(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	check(err)
+	const actorName, actorUID = "q12-guard", "q12-guard-uid"
+	insertDedicatedBinding(t, ctx, conn, agentID, actorName, actorUID, "active")
+	var bindingID uuid.UUID
+	check(conn.QueryRow(ctx, `SELECT id FROM vela.actor_bindings WHERE actor_uid = $1`, actorUID).Scan(&bindingID))
+	request, _, err := db.CreateRequestWithBinding(ctx, "integration", agentID, bindingID, "q12-guard", "mem-"+actorName, "hello")
+	check(err)
+	settle := func() error {
+		return db.SettleRequest(ctx, domain.SettleRequestInput{
+			ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
+			Result:    []byte(`{"status":"actor_failed","reason":"config_revision_unavailable"}`),
+			LastError: "config revision unavailable",
+		})
+	}
+	_, err = conn.Exec(ctx, `INSERT INTO vela.dispatch_claims (request_id, binding_id, owner, fence_epoch, expires_at)
+VALUES ($1, $2, $3, 0, clock_timestamp() + interval '1 minute')`, request.ID, bindingID, uuid.New())
+	check(err)
+	if err := settle(); !errors.Is(err, store.ErrDispatchOutcomeUnknown) {
+		t.Fatalf("settle with dispatch claim = %v, want ErrDispatchOutcomeUnknown", err)
+	}
+	_, err = conn.Exec(ctx, `DELETE FROM vela.dispatch_claims WHERE request_id = $1`, request.ID)
+	check(err)
+	_, err = conn.Exec(ctx, `UPDATE vela.agent_requests SET dedicated_dispatch_started = true WHERE id = $1`, request.ID)
+	check(err)
+	if err := settle(); !errors.Is(err, store.ErrDispatchOutcomeUnknown) {
+		t.Fatalf("settle with possible Submit = %v, want ErrDispatchOutcomeUnknown", err)
+	}
+	_, err = conn.Exec(ctx, `UPDATE vela.agent_requests SET dedicated_dispatch_started = false WHERE id = $1`, request.ID)
+	check(err)
+	check(settle())
+	current, err := db.GetRequestByID(ctx, request.ID)
+	check(err)
+	if current.Status != "failed" || current.LastError == nil || *current.LastError != "config revision unavailable" {
+		t.Fatalf("settled request = %+v", current)
+	}
 }
 
 func TestConfigMismatchRemountWithMountedDesiredForcesCycle(t *testing.T) {
@@ -143,8 +203,8 @@ func TestConfigMismatchRemountWithMountedDesiredForcesCycle(t *testing.T) {
 	probe := &configExitProbe{binding: b}
 	p.Prober = probe
 	must(p.ApplyConfigSwitch(ctx, env.db, b, lease))
-	if fake.updates != 1 || fake.resumes != 1 || probe.calls != 1 {
-		t.Fatalf("remount cycle updates=%d resumes=%d probes=%d, want 1/1/1", fake.updates, fake.resumes, probe.calls)
+	if fake.updates != 0 || fake.resumes != 1 || probe.calls != 1 {
+		t.Fatalf("remount cycle updates=%d resumes=%d probes=%d, want 0/1/1", fake.updates, fake.resumes, probe.calls)
 	}
 	assignment, err := env.db.EnsureActorConfigAssignment(ctx, key)
 	must(err)

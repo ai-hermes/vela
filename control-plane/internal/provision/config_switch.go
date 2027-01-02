@@ -108,12 +108,8 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 		return fail("Actor no longer uses confirmed template", nil, false)
 	}
 	forceRemount := a.LastError != nil && strings.HasPrefix(*a.LastError, store.ConfigMismatchReason)
-	if forceRemount && updated && phase != "updated" && phase != "updating" {
-		// A typed 409 means the volume content cannot be trusted even when the
-		// template name already matches. Force suspend/update/resume to remount.
-		updated = false
-	}
-	if !updated {
+	sameTemplateRemount := forceRemount && updated && phase != "updated" && phase != "updating"
+	if !updated || sameTemplateRemount {
 		switch phase {
 		case "updating":
 			return fail("interrupted volume update", nil, true)
@@ -131,15 +127,18 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 		if _, _, err := lifecycle.SuspendActorForConfigSwitch(ctx, b.Atespace, b.ActorName, b.ActorUID, drained); err != nil {
 			return fail("durable suspension unavailable", err, !permanentConfigRPC(err))
 		}
+		current.State = "ACTOR_STATE_SUSPENDED"
 		if err := s.SetConfigSwitchVolumePhase(ctx, lease, "updating"); err != nil {
 			return err
 		}
-		current, err = lifecycle.UpdateActorConfigImage(ctx, b.Atespace, b.ActorName, b.ActorUID, *a.DerivedTemplate, drained)
-		if err != nil {
-			if permanentConfigRPC(err) {
-				return fail("volume update rejected", err, false)
+		if !sameTemplateRemount {
+			current, err = lifecycle.UpdateActorConfigImage(ctx, b.Atespace, b.ActorName, b.ActorUID, *a.DerivedTemplate, drained)
+			if err != nil {
+				if permanentConfigRPC(err) {
+					return fail("volume update rejected", err, false)
+				}
+				return fail("volume update failed", err, true)
 			}
-			return fail("volume update failed", err, true)
 		}
 	}
 	if err := s.SetConfigSwitchVolumePhase(ctx, lease, "updated"); err != nil {
