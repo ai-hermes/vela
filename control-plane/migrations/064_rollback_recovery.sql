@@ -5,6 +5,7 @@ CREATE TABLE vela.binding_rollback_states (
     binding_id uuid PRIMARY KEY REFERENCES vela.actor_bindings(id) ON DELETE CASCADE,
     revert_epoch bigint NOT NULL DEFAULT 0 CHECK (revert_epoch >= 0),
     reconciled_epoch bigint NOT NULL DEFAULT 0 CHECK (reconciled_epoch >= 0 AND reconciled_epoch <= revert_epoch),
+    revert_pending boolean NOT NULL DEFAULT false,
     suspend_worker text NULL,
     suspend_worker_uid text NULL,
     suspend_lease_owner text NULL,
