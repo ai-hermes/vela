@@ -35,6 +35,11 @@ var ErrActorBusy = errors.New("actor still has outstanding work")
 // registering a new Agent against an Actor of the other harness.
 var ErrHarnessConflict = errors.New("actor harness does not match the requested harnessAdapter")
 
+// ErrConfigMismatch means POST /submissions answered 409 config mismatch: the
+// runtime does not have the pinned config digest mounted, and no submission
+// was created. Callers must re-verify the bundle and mount before retrying.
+var ErrConfigMismatch = errors.New("actor config mismatch")
+
 var ErrPinnedIdentityMismatch = errors.New("actor identity does not match pinned binding")
 
 // ErrCapabilitiesUnavailable means /capabilities could not be read (non-200,
@@ -286,6 +291,15 @@ func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, e
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusAccepted {
+		if response.StatusCode == http.StatusConflict {
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&payload) == nil &&
+				strings.TrimSpace(payload.Error) == "config mismatch" {
+				return Submission{}, fmt.Errorf("%w: %s", ErrConfigMismatch, strings.TrimSpace(payload.Error))
+			}
+		}
 		return Submission{}, fmt.Errorf("actor admission returned %d", response.StatusCode)
 	}
 	var submission Submission

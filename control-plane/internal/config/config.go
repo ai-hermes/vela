@@ -26,6 +26,10 @@ type Config struct {
 	CallbackAllowlist              []string
 	CallbackPerEndpointConcurrency int
 
+	// CredentialEnvExemptionsFile is the operator-maintained approved legacy
+	// CredentialEnv list with expiry (P7c). Empty denies all legacy use.
+	CredentialEnvExemptionsFile string
+
 	ProfilesFile        string
 	BootstrapFile       string
 	DatabaseURL         string
@@ -152,8 +156,9 @@ type Config struct {
 	ConfigTemplateRecheckInterval                        time.Duration
 	ConfigBundleApprovedSkills                           []string
 	// CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED enables the B.2
-	// skill redistribution policy. It defaults off until legacy ready-layer
-	// grandfathering (B3) is available. CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES
+	// skill redistribution policy. It defaults off until operators finish the B3
+	// legacy ready-layer inventory and backfill (operations-runbook §8).
+	// CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES
 	// lists exact parsed registry/repository names trusted for annotated skills.
 	ConfigBundleSkillLicenseEnforcementEnabled bool
 	ConfigBundleTrustedSkillRepositories       []string
@@ -221,6 +226,7 @@ func Load() (Config, error) {
 		ArtifactDir:                env("CONTROL_ARTIFACT_DIR", "/var/lib/vela/artifacts"),
 	}
 	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
+	cfg.CredentialEnvExemptionsFile = os.Getenv("CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE")
 	cfg.ConfigBundleRegistry = os.Getenv("CONTROL_CONFIG_BUNDLE_REGISTRY")
 	cfg.ConfigBundleRepositoryPrefix = env("CONTROL_CONFIG_BUNDLE_REPOSITORY_PREFIX", "vela")
 	cfg.ConfigBundleCredentialsFile = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE")

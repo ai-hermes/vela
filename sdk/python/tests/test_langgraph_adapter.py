@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -2004,6 +2005,46 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             reopened.wake()
         finally:
             reopened.close()
+
+    def test_budget_resume_clear_reloads_checkpoint_under_lock(self) -> None:
+        adapter = self.make_adapter(pending=True, approvals="bash")
+        try:
+            submission_id = 777
+            checkpoint = adapter._new_checkpoint(submission_id, "budget resume")
+            checkpoint["budgetResume"] = True
+            with adapter._lock:
+                adapter._save_checkpoint_locked(submission_id, checkpoint)
+            original_load = adapter._load_checkpoint_locked
+            loads = 0
+
+            def load(sid):
+                nonlocal loads
+                value = original_load(sid)
+                loads += 1
+                if loads == 1 and isinstance(value, dict):
+                    concurrent = dict(value)
+                    concurrent["concurrentMarker"] = True
+                    adapter._store.save_checkpoint(sid, concurrent)
+                    return value
+                return value
+
+            class Graph:
+                def get_state(self, config):
+                    return SimpleNamespace(next=(), values={}, interrupts=())
+
+                def invoke(self, *args, **kwargs):
+                    return {"answer": "done", "messages": [], "usage": []}
+
+            with patch.object(adapter, "_load_checkpoint_locked", side_effect=load):
+                adapter._resume_graph(
+                    Graph(), {"configurable": {"thread_id": str(submission_id)}},
+                    submission_id, None, None,
+                )
+            stored = adapter._load_checkpoint_locked(submission_id)
+            self.assertIs(stored.get("budgetResume"), False)
+            self.assertTrue(stored.get("concurrentMarker"))
+        finally:
+            adapter.close()
 
     def test_submission_identity_tool_key_on_park_resume_and_file_store_replay(self) -> None:
         tenant_id = " tenant-\ud800 "

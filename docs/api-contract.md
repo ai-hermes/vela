@@ -228,9 +228,10 @@ completion, or other failure such as `cancel_unconfirmed` omits the field.
 | `unanswered` | `result.status = "unanswered"` | `result.reason`, or `"unspecified"` |
 | `unknown_submission` | `result.status = "unknown_submission"` | omitted, or `"snapshot_rollback"` when the loss was confirmed during a snapshot Revert |
 | `actor_failed` | Proposed #186 budget dispatch failure. The Actor lacks the required capability or cannot load the pinned pricing snapshot. | `"budget_unsupported"` |
-| `actor_failed` | any other failed row | omitted |
+| `actor_failed` | Q12 config materialization wait failure: a request pinned to a config revision was not materialized and mounted within 10 minutes of creation (or its bundle failed permanently), and admission was confirmed not accepted. | `"config_revision_unavailable"` |
+| `actor_failed` | any other failed row | `result.reason` when present; otherwise omitted |
 
-The Actor's `detail` payload is never exposed; it stays in operator logs.
+Config-wait failures carry readable `lastError: "config revision unavailable"` and remain distinguishable from `budget_unsupported`. The Actor's `detail` payload is never exposed; it stays in operator logs.
 `unknown_submission` surfaces `reason: "snapshot_rollback"` only when the
 control plane settled the request after confirming the restored snapshot lost
 the submission; otherwise `reason` stays omitted.
@@ -1648,6 +1649,10 @@ Create request:
 - `pending_approval` is resolved by the admin `activate`/`reject` endpoints in this batch
   only; no `request_waits` row is created (`config_revision` wait is deferred, Q18) and the
   handler remains an explicit unsupported placeholder for a later batch.
+- A queued request pinned to a revision waits at most 10 minutes from request creation for
+  materialization and mount (Q12). If it is confirmed not admitted, it settles as `failed` with
+  `failure:{"kind":"actor_failed","reason":"config_revision_unavailable"}` and
+  `lastError:"config revision unavailable"`.
 - OCI registry pulls use `CONTROL_SKILL_REGISTRY_ALLOWLIST`, force HTTPS unless an explicit
   `http://` allowlist entry permits that origin (test/internal), reject private/loopback/
   link-local/unspecified/multicast IPs at connect time (DNS rebinding safe; an explicit

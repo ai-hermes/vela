@@ -72,7 +72,7 @@ func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
 	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding), agents: make(map[uuid.UUID]domain.Agent)}
 	resolver, err := NewResolver(store, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func forwardingRouter(t *testing.T, backend string) (net.Listener, *RouterTLS) {
 func TestResolverCacheBound(t *testing.T) {
 	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
 	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding), agents: make(map[uuid.UUID]domain.Agent)}
-	r, err := NewResolver(store, map[string]Profile{"test": {RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}}, time.Second, newTestPKI(t).routerTLS)
+	r, err := NewResolver(store, map[string]Profile{"test": {RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}}, time.Second, newTestPKI(t).routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestResolverClientForBindingCachesAndPinsIdentity(t *testing.T) {
 	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,19 +319,19 @@ func TestNewResolverRejectsInvalidAdapterTemplates(t *testing.T) {
 		profile := base
 		profile.AdapterTemplates = templates
 		if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
-			map[string]Profile{"test": profile}, time.Second, newTestPKI(t).routerTLS); err == nil {
+			map[string]Profile{"test": profile}, time.Second, newTestPKI(t).routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t))); err == nil {
 			t.Fatalf("NewResolver accepted adapterTemplates %v", templates)
 		}
 	}
 	if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
-		map[string]Profile{"test": base}, time.Second, newTestPKI(t).routerTLS); err != nil {
+		map[string]Profile{"test": base}, time.Second, newTestPKI(t).routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t))); err != nil {
 		t.Fatalf("NewResolver rejected a profile without adapterTemplates: %v", err)
 	}
 	// Custom adapter keys are operator-defined and accepted when well-formed.
 	custom := base
 	custom.AdapterTemplates = map[string]string{"custom-adapter": "runtime-custom-v1"}
 	if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
-		map[string]Profile{"test": custom}, time.Second, newTestPKI(t).routerTLS); err != nil {
+		map[string]Profile{"test": custom}, time.Second, newTestPKI(t).routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t))); err != nil {
 		t.Fatalf("NewResolver rejected custom adapterTemplates: %v", err)
 	}
 }
@@ -370,7 +370,7 @@ func TestResolverProbeHarnessAdapterMatch(t *testing.T) {
 	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestResolverProbeHarnessAdapterMismatchFailsClosed(t *testing.T) {
 	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestResolverProbeCapabilitiesUnavailable(t *testing.T) {
 			resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
 				RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 				CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-			}}, time.Second, routerTLS)
+			}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -438,7 +438,7 @@ func TestResolverProbeCustomAdapterTemplateAccepted(t *testing.T) {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv:    map[string]string{"vela": "TEST_ACTOR_TOKEN"},
 		AdapterTemplates: map[string]string{"custom-adapter": "runtime-custom-v1"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestResolverProbeUnconfiguredAdapterRejected(t *testing.T) {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv:    map[string]string{"vela": "TEST_ACTOR_TOKEN"},
 		AdapterTemplates: map[string]string{"openai-agents": "runtime-openai-v1"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

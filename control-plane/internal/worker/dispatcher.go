@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	defaultMaxAttempts = 5
-	defaultRetryBase   = 2 * time.Second
-	defaultRetryMax    = time.Minute
-	retryNotice        = "dispatch deferred; retrying the pinned Actor"
+	defaultMaxAttempts    = 5
+	defaultRetryBase      = 2 * time.Second
+	defaultRetryMax       = time.Minute
+	defaultConfigWait     = 10 * time.Minute
+	retryNotice           = "dispatch deferred; retrying the pinned Actor"
+	configWaitFailedError = "config revision unavailable"
 )
 
 var errBudgetAdmissionUnavailable = errors.New("budgeted dispatch awaiting pricing snapshot support")
@@ -43,10 +45,10 @@ const dispatchClaimTTL = 2 * time.Minute
 
 type dispatchClaimStore interface {
 	ClaimDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
-	ClaimOptedInSharedDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
 	DispatchClaimCurrent(context.Context, store.DispatchClaim) (bool, error)
 	UpdateClaimedDispatch(context.Context, store.DispatchClaim, int64) (bool, error)
 	ReleaseDispatchClaim(context.Context, store.DispatchClaim) (bool, error)
+	ReleaseRejectedDispatch(context.Context, store.DispatchClaim) (bool, error)
 }
 
 // DedicatedResumer resumes suspended per-aggregate Actors before dispatch.
@@ -63,16 +65,18 @@ type DispatchStream interface {
 }
 
 type Dispatcher struct {
-	Store       DispatchStore
-	Stream      DispatchStream
-	Resolver    actor.RequestResolver
-	Resumer     DedicatedResumer
-	MinIdle     time.Duration
-	Logger      *slog.Logger
-	MaxAttempts int
-	RetryBase   time.Duration
-	RetryMax    time.Duration
-	Now         func() time.Time
+	Canceler        *Canceler
+	Store           DispatchStore
+	Stream          DispatchStream
+	Resolver        actor.RequestResolver
+	Resumer         DedicatedResumer
+	MinIdle         time.Duration
+	Logger          *slog.Logger
+	MaxAttempts     int
+	RetryBase       time.Duration
+	RetryMax        time.Duration
+	ConfigWaitLimit time.Duration
+	Now             func() time.Time
 }
 
 func (d *Dispatcher) Run(ctx context.Context) error {
@@ -219,29 +223,17 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 	}
 	if claimed {
-		acquire := claims.ClaimDispatch
-		if !dedicated {
-			acquire = claims.ClaimOptedInSharedDispatch
-		}
-		version := ""
-		if profiles, ok := d.Resolver.(interface{ SubstrateVersion(string) string }); ok {
-			version = profiles.SubstrateVersion(binding.ClusterID)
-		}
+		version := d.substrateVersion(binding.ClusterID)
 		budget := time.Now().Add(dispatchClaimTTL - time.Second)
-		claim, err = acquire(ctx, request, binding, version, dispatchClaimTTL)
+		claim, err = claims.ClaimDispatch(ctx, request, binding, version, dispatchClaimTTL)
 		switch {
-		case errors.Is(err, store.ErrSharedConfigNotOptedIn):
-			claimed = false
 		case errors.Is(err, pgx.ErrNoRows):
 			if !dedicated {
 				d.skipEmergencyDispatch(ctx, request, message.ID, logger)
 			}
 			return
 		case err != nil:
-			if errors.Is(err, store.ErrDispatchConfigNotMounted) || errors.Is(err, domain.ErrAggregateStateChanged) {
-				err = domain.ErrAggregateConfigSwitching
-			}
-			if !d.deferFencedDispatch(ctx, request, logger, err) {
+			if !d.deferFencedDispatch(ctx, message, request, binding, logger, err, !submitStarted) {
 				logger.Warn("claim dispatch", "error", err)
 			}
 			return
@@ -267,7 +259,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 		if _, ok := d.Store.(AggregateFenceStore); ok {
 			if err := fenceDedicatedAggregate(ctx, d.Store, d.Resumer, request, binding, true); err != nil {
-				if d.deferFencedDispatch(ctx, request, logger, err) {
+				if d.deferFencedDispatch(ctx, message, request, binding, logger, err, !submitStarted) {
 					return
 				}
 				logger.Warn("aggregate fence before dispatch", "error", err)
@@ -276,7 +268,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			}
 		} else if canWake {
 			if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
-				if d.deferFencedDispatch(ctx, request, logger, err) {
+				if d.deferFencedDispatch(ctx, message, request, binding, logger, err, !submitStarted) {
 					return
 				}
 				logger.Warn("resume dedicated actor before dispatch", "error", err)
@@ -309,7 +301,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 					return
 				}
 				readyErr = runtime.Ready(ctx)
-			} else if d.deferFencedDispatch(ctx, request, logger, recoverErr) {
+			} else if d.deferFencedDispatch(ctx, message, request, binding, logger, recoverErr, !submitStarted) {
 				return
 			} else {
 				logger.Warn("recover dedicated actor after readiness failure", "error", recoverErr)
@@ -380,7 +372,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		if err != nil {
 			logger.Warn("record possible Submit", "error", err)
 		}
-		submitStarted = submitStarted || ok
+		// An ambiguous authorization commit must survive for replay or lease cleanup.
+		submitStarted = submitStarted || ok || err != nil
 		return ok && err == nil && ctx.Err() == nil
 	}
 	if !begin() {
@@ -397,7 +390,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		TenantID: binding.TenantID, AgentID: binding.AgentID, Config: config, Model: model,
 	}
 	submission, err := runtime.Submit(ctx, input)
-	if err != nil && canWake {
+	if err != nil && !errors.Is(err, actor.ErrConfigMismatch) && canWake {
 		if !begin() {
 			return
 		}
@@ -406,14 +399,16 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 				return
 			}
 			submission, err = runtime.Submit(ctx, input)
-		} else if d.deferFencedDispatch(ctx, current, logger, recoverErr) {
+		} else if d.deferFencedDispatch(ctx, message, current, binding, logger, recoverErr, !submitStarted) {
 			return
 		} else {
 			logger.Warn("recover dedicated actor after admission failure", "error", recoverErr)
 		}
 	}
 	if err != nil {
-		if claimed {
+		if errors.Is(err, actor.ErrConfigMismatch) {
+			d.handleConfigMismatch(ctx, message, current, binding, claim, claimed, claims, logger)
+		} else if claimed {
 			logger.Warn("Submit outcome is unknown", "error", err)
 		} else {
 			d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", err))
@@ -422,10 +417,18 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	if claimed {
 		ok, err := claims.UpdateClaimedDispatch(ctx, claim, submission.SubmissionID)
-		if err != nil || !ok {
+		if err != nil {
 			logger.Warn("record claimed admission", "error", err)
 			return
 		}
+		if !ok {
+			if d.handleAdmissionRace(ctx, runtime, id, message, submission, logger) {
+				return
+			}
+			logger.Warn("record claimed admission", "updated", false)
+			return
+		}
+		d.Canceler.cancelAfterAdmission(ctx, id)
 	} else if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
 		if d.handleAdmissionRace(ctx, runtime, id, message, submission, logger) {
 			return
@@ -443,22 +446,182 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 }
 
-func (d *Dispatcher) deferFencedDispatch(ctx context.Context, request domain.Request, logger *slog.Logger, cause error) bool {
-	if !IsAggregateDeferred(cause) {
+func (d *Dispatcher) deferFencedDispatch(ctx context.Context, message stream.Message, request domain.Request,
+	binding domain.Binding, logger *slog.Logger, cause error, allowConfigFailure bool) bool {
+	if !IsAggregateDeferred(cause) && !errors.Is(cause, store.ErrDispatchConfigNotMounted) &&
+		!errors.Is(cause, domain.ErrAggregateStateChanged) {
 		return false
 	}
+	configWait := allowConfigFailure && d.isConfigWait(ctx, request, binding, cause)
+	if configWait && (d.configWaitExpired(request) || d.configLayerFailed(ctx, request)) &&
+		d.failConfigRevisionUnavailable(ctx, message, request, logger) {
+		return true
+	}
 	next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
+	if deadline := d.configWaitDeadline(request); configWait && !d.configWaitExpired(request) &&
+		!deadline.IsZero() && next.After(deadline) {
+		next = deadline
+	}
 	deferred, err := d.Store.DeferDispatch(ctx, request, next)
 	if err != nil {
 		logger.Error("defer dispatch while binding fence settles", "error", err)
 	} else if deferred {
 		logger.Info("dispatch deferred while binding fence settles", "next_attempt_at", next)
 		reason := "suspending"
-		if errors.Is(cause, domain.ErrAggregateConfigSwitching) {
+		if errors.Is(cause, domain.ErrAggregateConfigSwitching) || errors.Is(cause, store.ErrDispatchConfigNotMounted) {
 			reason = "config_switching"
 		}
 		metrics.IncDispatchDeferred(reason)
 	}
+	return true
+}
+
+func (d *Dispatcher) handleConfigMismatch(ctx context.Context, message stream.Message, request domain.Request,
+	binding domain.Binding, claim store.DispatchClaim, claimed bool, claims dispatchClaimStore, logger *slog.Logger) {
+	if claimed {
+		released, err := claims.ReleaseRejectedDispatch(ctx, claim)
+		if err != nil || !released {
+			logger.Warn("release config mismatch dispatch claim", "error", err, "released", released)
+			return
+		}
+	}
+	configWait := d.hasMaterializableConfig(ctx, request, binding)
+	if !configWait {
+		d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", actor.ErrConfigMismatch))
+		return
+	}
+	d.markConfigAssignmentStale(ctx, binding, logger)
+	if (d.configWaitExpired(request) || d.configLayerFailed(ctx, request)) &&
+		d.failConfigRevisionUnavailable(ctx, message, request, logger) {
+		return
+	}
+	next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
+	if deadline := d.configWaitDeadline(request); !d.configWaitExpired(request) &&
+		!deadline.IsZero() && next.After(deadline) {
+		next = deadline
+	}
+	deferred, err := d.Store.DeferDispatch(ctx, request, next)
+	if err != nil {
+		logger.Error("defer dispatch after actor config mismatch", "error", err)
+		return
+	}
+	if deferred {
+		logger.Warn("dispatch deferred after actor config mismatch", "next_attempt_at", next)
+		metrics.IncDispatchDeferred("admission")
+	}
+}
+
+func (d *Dispatcher) markConfigAssignmentStale(ctx context.Context, binding domain.Binding, logger *slog.Logger) {
+	marker, ok := d.Store.(interface {
+		MarkConfigAssignmentStale(context.Context, uuid.UUID, string, string) (bool, error)
+	})
+	if !ok {
+		return
+	}
+	updated, err := marker.MarkConfigAssignmentStale(ctx, binding.ID, binding.ActorUID, store.ConfigMismatchReason)
+	if err != nil {
+		logger.Warn("mark config assignment stale after config mismatch", "error", err)
+		return
+	}
+	if updated {
+		logger.Info("marked config assignment stale after config mismatch")
+	}
+}
+
+func (d *Dispatcher) substrateVersion(clusterID string) string {
+	if profiles, ok := d.Resolver.(interface{ SubstrateVersion(string) string }); ok {
+		return profiles.SubstrateVersion(clusterID)
+	}
+	return ""
+}
+
+func (d *Dispatcher) hasMaterializableConfig(ctx context.Context, request domain.Request, binding domain.Binding) bool {
+	pin, err := d.Store.GetRequestConfigPin(ctx, request.ID)
+	if err != nil || pin == nil {
+		return false
+	}
+	gateStore, ok := d.Store.(interface {
+		GetBindingConfigGate(context.Context, uuid.UUID) (domain.BindingConfigGate, error)
+	})
+	if !ok {
+		return false
+	}
+	gate, err := gateStore.GetBindingConfigGate(ctx, binding.ID)
+	return err == nil && gate.AllowsMaterialization(d.substrateVersion(binding.ClusterID))
+}
+
+func (d *Dispatcher) isConfigWait(ctx context.Context, request domain.Request, binding domain.Binding, cause error) bool {
+	if !errors.Is(cause, store.ErrDispatchConfigNotMounted) && !errors.Is(cause, domain.ErrAggregateConfigSwitching) {
+		return false
+	}
+	if !d.hasMaterializableConfig(ctx, request, binding) {
+		return false
+	}
+	if errors.Is(cause, store.ErrDispatchConfigNotMounted) {
+		return true
+	}
+	kindStore, ok := d.Store.(interface {
+		ConfigSwitchKind(context.Context, uuid.UUID) (string, error)
+	})
+	if !ok {
+		return false
+	}
+	kind, err := kindStore.ConfigSwitchKind(ctx, binding.ID)
+	return err == nil && kind == "config"
+}
+
+func (d *Dispatcher) configLayerFailed(ctx context.Context, request domain.Request) bool {
+	checker, ok := d.Store.(interface {
+		ConfigLayerFailed(context.Context, string, string) (bool, error)
+	})
+	if !ok {
+		return false
+	}
+	pin, err := d.Store.GetRequestConfigPin(ctx, request.ID)
+	if err != nil || pin == nil {
+		return false
+	}
+	failed, err := checker.ConfigLayerFailed(ctx, request.TenantID, pin.Digest)
+	return err == nil && failed
+}
+
+func (d *Dispatcher) configWaitLimit() time.Duration {
+	if d.ConfigWaitLimit > 0 {
+		return d.ConfigWaitLimit
+	}
+	return defaultConfigWait
+}
+
+func (d *Dispatcher) configWaitDeadline(request domain.Request) time.Time {
+	if request.CreatedAt.IsZero() {
+		return time.Time{}
+	}
+	return request.CreatedAt.Add(d.configWaitLimit())
+}
+
+func (d *Dispatcher) configWaitExpired(request domain.Request) bool {
+	deadline := d.configWaitDeadline(request)
+	return !deadline.IsZero() && !d.now().Before(deadline)
+}
+
+func (d *Dispatcher) failConfigRevisionUnavailable(ctx context.Context, message stream.Message,
+	request domain.Request, logger *slog.Logger) bool {
+	err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
+		Result:    json.RawMessage(`{"status":"actor_failed","reason":"config_revision_unavailable"}`),
+		LastError: configWaitFailedError,
+	})
+	if errors.Is(err, store.ErrDispatchOutcomeUnknown) {
+		logger.Info("config wait deadline reached with unknown dispatch outcome; leaving to replay",
+			"request_id", request.ID)
+		return false
+	}
+	if err != nil {
+		logger.Error("settle request with unavailable config revision", "error", err)
+		return false
+	}
+	logger.Warn("request failed waiting for config revision", "request_id", request.ID)
+	d.ack(ctx, message.ID, logger, "ack unavailable config revision request")
 	return true
 }
 

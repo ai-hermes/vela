@@ -124,6 +124,8 @@ func TestPresentRequestFailureDerivation(t *testing.T) {
 		{"unknown_submission", `{"status":"unknown_submission"}`, "unknown_submission", ""},
 		{"actor_failed", `{"status":"failed","detail":"internal"}`, "actor_failed", ""},
 		{"actor_failed_reason", `{"status":"actor_failed","reason":"actor_lost"}`, "actor_failed", "actor_lost"},
+		{"actor_failed_budget", `{"status":"actor_failed","reason":"budget_unsupported"}`, "actor_failed", "budget_unsupported"},
+		{"actor_failed_config", `{"status":"actor_failed","reason":"config_revision_unavailable"}`, "actor_failed", "config_revision_unavailable"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

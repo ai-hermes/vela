@@ -77,7 +77,7 @@ func newCapabilitiesTestResolver(t *testing.T, agentAdapter string, capabilities
 	resolver, err := NewResolver(store, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, time.Second, routerTLS)
+	}}, time.Second, routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

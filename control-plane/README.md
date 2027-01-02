@@ -63,6 +63,7 @@ tests cover the client with generated certificates.
 docker compose up -d --wait
 export CONTROL_ALLOW_INSECURE_PG=1
 export CONTROL_ACTOR_PROFILES_FILE="$PWD/deploy/profiles.local.json"
+export CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE="$PWD/deploy/credential-env-exemptions.local.json"
 # Supply CONTROL_ACTOR_TOKEN and CONTROL_ADMIN_TOKEN through your secret
 # manager. Admin token must be >=32 characters and distinct from tenant keys.
 CONTROL_MODE=migrate go run ./cmd/control-plane
@@ -658,6 +659,14 @@ deletion are handled by the reconciler; use the admin `suspend`/`resume`/
 
 `CONTROL_ACTOR_PROFILES_FILE` maps cluster IDs to a fixed router, port,
 atespace allowlist, and credential-reference → environment-variable mapping.
+Legacy `credentialEnv` use is fail-closed: it loads only for profile/ref pairs
+on the operator-approved list with expiry, read from
+`CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE` (JSON array of
+`{"profile","keys","expiresAt"}`). Without that file the control plane
+refuses to start any profile that still uses `credentialEnv`. The local
+quickstart ships `deploy/credential-env-exemptions.local.json` approving only
+the sample `substrate`/`vela` pair until `2028-01-01T00:00:00Z`; renew or
+migrate to `credentialFiles` before then (docs/credential-obo-governance.md §5.1).
 Dedicated actors add the optional profile fields `ateApiAddr`, `actorTemplate`,
 `adapterTemplates`, and `egressRules` (two `tlsPassthrough` rules: PostgreSQL
 5432 exact SNI and LLM host 443 exact hostname). `adapterTemplates` maps a

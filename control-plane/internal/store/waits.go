@@ -541,6 +541,18 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
 			return domain.ErrHarvestPending
 		}
+		if input.OnlyUnadmitted {
+			var unknown bool
+			err := tx.QueryRow(ctx, `SELECT r.status = 'queued' AND (r.dedicated_dispatch_started OR EXISTS (
+    SELECT FROM vela.dispatch_claims c WHERE c.request_id = r.id))
+FROM vela.agent_requests r WHERE r.id = $1 FOR UPDATE`, input.ID).Scan(&unknown)
+			if err != nil {
+				return fmt.Errorf("check dispatch outcome for request %s: %w", input.ID, err)
+			}
+			if unknown {
+				return ErrDispatchOutcomeUnknown
+			}
+		}
 		quotaCharged, err = s.settleRequestTx(ctx, q, input, nil, false)
 		if err != nil {
 			return err

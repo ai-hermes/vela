@@ -1772,11 +1772,15 @@ class LangGraphAdapter(HarnessAdapter):
                 {"messages": [HumanMessage(content=prompt)], "answer": "", "usage": []},
                 config, durability="sync",
             )
-        pending = [entry for entry in checkpoint.get("pending", []) if isinstance(entry, dict)]
         budget_resume = checkpoint.get("budgetResume") is True
         if budget_resume:
-            checkpoint["budgetResume"] = False
-            self._save_checkpoint_locked(submission_id, checkpoint)
+            with self._lock:
+                current = self._load_checkpoint_locked(submission_id)
+                if isinstance(current, dict):
+                    current["budgetResume"] = False
+                    self._save_checkpoint_locked(submission_id, current)
+                    checkpoint = current
+        pending = [entry for entry in checkpoint.get("pending", []) if isinstance(entry, dict)]
         pending_for_step = False
         for item in plan:
             fingerprint = item["fingerprint"]

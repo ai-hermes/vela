@@ -160,6 +160,7 @@ jobs:
           TCK_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55439/vela
           TCK_TOOL_CALL_POLICY_VERIFY: "1"
           TCK_RUN_BUDGET_VERIFY: "1"
+          TCK_RUN_BUDGET_REQUIRED: "openai-agents,langgraph,pi-durable"
 
   python-sdk:
     name: Python SDK (compile, unittest, Python ${{ matrix.python-version }})
@@ -219,6 +220,7 @@ jobs:
         env:
           TCK_TOOL_CALL_POLICY_VERIFY: "1"
           TCK_RUN_BUDGET_VERIFY: "1"
+          TCK_RUN_BUDGET_REQUIRED: "openai-agents,langgraph,pi-durable"
 
       - name: Build and smoke test the stock LangGraph Actor image
         run: |

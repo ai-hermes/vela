@@ -145,8 +145,11 @@ WHERE tenant_id = sqlc.arg(tenant_id) AND root_request_id = sqlc.arg(root_reques
 INSERT INTO vela.request_waits
     (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
-VALUES (sqlc.arg(tenant_id), sqlc.arg(agent_id), 'submission_input', sqlc.arg(request_uuid), sqlc.arg(submission_id), sqlc.arg(pending_id), sqlc.arg(kind), sqlc.arg(name), sqlc.arg(call_id), sqlc.arg(display), 'open', sqlc.arg(deadline_at))
-ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING
+SELECT sqlc.arg(tenant_id), sqlc.arg(agent_id), 'submission_input', sqlc.arg(request_uuid), sqlc.arg(submission_id), sqlc.arg(pending_id), sqlc.arg(kind), sqlc.arg(name), sqlc.arg(call_id), sqlc.arg(display), 'open', sqlc.arg(deadline_at)
+WHERE NOT EXISTS (SELECT FROM vela.request_waits
+    WHERE request_uuid = sqlc.arg(request_uuid) AND pending_id = sqlc.arg(pending_id)
+      AND subject_type = 'submission_input' AND state = 'void')
+ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' AND state <> 'void' DO NOTHING
 RETURNING id;
 
 -- name: InsertSubagentRequest :execrows

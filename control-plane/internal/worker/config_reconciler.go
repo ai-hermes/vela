@@ -94,11 +94,34 @@ func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
 			}
 		}()
 	}
+	if r.Switch != nil {
+		r.reconcileSharedSwitches(ctx, &workers, batch)
+	}
 	workers.Wait()
 	if len(ids) < batch {
 		r.cursor = uuid.Nil
 	}
 	return nil
+}
+
+func (r *ConfigReconciler) reconcileSharedSwitches(ctx context.Context, workers *sync.WaitGroup, batch int) {
+	leases, err := r.Store.ClaimDrainedSharedConfigSwitches(ctx, uuid.NewString(), time.Minute, batch)
+	if err != nil {
+		r.Logger.Warn("scan shared config switches", "error", err)
+		return
+	}
+	for _, lease := range leases {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			op, cancel := context.WithTimeout(ctx, 55*time.Second)
+			defer cancel()
+			if err := r.Switch.ApplySharedConfigSwitch(op, r.Store, lease); err != nil &&
+				!errors.Is(err, domain.ErrAggregateStateChanged) {
+				r.Logger.Warn("reconcile shared config switch", "binding_id", lease.BindingID, "fence_epoch", lease.Epoch, "error", err)
+			}
+		}()
+	}
 }
 
 func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
@@ -136,12 +159,13 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	if assignment.Status == store.AssignmentStale && assignment.LastError != nil && strings.HasPrefix(*assignment.LastError, store.ConfigSwitchFailurePrefix) {
 		return nil
 	}
+	mismatchStale := configMismatchStale(assignment)
 	work, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
 	compatible, err := r.checkTemplate(work, b, gate, epoch, time.Now())
 	if err != nil {
 		return errors.Join(err, r.Store.SaveConfigPlan(ctx, lease, rev.Digest, nil,
-			store.AssignmentRetryWait, "config template inspection unavailable", version, epoch))
+			store.AssignmentRetryWait, configPlanReason(mismatchStale, "config template inspection unavailable"), version, epoch))
 	}
 	if !compatible {
 		return r.Store.MarkConfigTemplateIneligible(ctx, lease, gate, epoch)
@@ -149,13 +173,25 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	decision, stale, err := r.evaluate(work, b, rev, assignment)
 	if err != nil {
 		return errors.Join(err, r.Store.SaveConfigPlan(ctx, lease, rev.Digest, decision.Desired,
-			store.AssignmentRetryWait, "config plan unavailable", version, epoch))
+			store.AssignmentRetryWait, configPlanReason(mismatchStale, "config plan unavailable"), version, epoch))
+	}
+	retrySwitch := assignment.Status == store.AssignmentRetryWait && assignment.LastError != nil &&
+		strings.HasPrefix(*assignment.LastError, store.ConfigSwitchFailurePrefix)
+	if retrySwitch && !decision.SwitchNeeded {
+		mismatchStale = true
+	}
+	if (mismatchStale || retrySwitch) && decision.BlockedReason == "" {
+		// A runtime 409 means the mounted set cannot be trusted. Re-plan a
+		// switch with the same desired set while the old mounted set stays
+		// persisted until the remount succeeds.
+		decision.SwitchNeeded = true
+		decision.NextMounted = append([]string{}, decision.Desired...)
 	}
 	status, reason := store.AssignmentPending, ""
 	switch {
 	case decision.BlockedReason != "":
 		status, reason = store.AssignmentBlocked, decision.BlockedReason
-	case stale || assignment.Status == store.AssignmentStale:
+	case stale || (assignment.Status == store.AssignmentStale && !mismatchStale):
 		status, reason = store.AssignmentStale, "base template drift"
 	case !decision.SwitchNeeded:
 		status = store.AssignmentReady
@@ -168,8 +204,11 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 		case errors.Is(targetErr, configbundle.ErrCompositeCapacity):
 			status, reason, targetErr = store.AssignmentBlocked, configassign.Capacity, nil
 		case targetErr != nil:
-			status, reason = store.AssignmentRetryWait, "config switch target unavailable"
+			status, reason = store.AssignmentRetryWait, configPlanReason(mismatchStale, "config switch target unavailable")
 		}
+	}
+	if status == store.AssignmentPending && mismatchStale && reason == "" {
+		reason = store.ConfigMismatchReason
 	}
 	if err := r.Store.SaveConfigPlan(ctx, lease, rev.Digest, append([]string{}, decision.Desired...), status, reason, version, epoch); err != nil || targetErr != nil {
 		return errors.Join(targetErr, err)
@@ -182,6 +221,17 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 		return r.applySwitch(ctx, b, switchLease)
 	}
 	return nil
+}
+
+func configMismatchStale(assignment store.ActorConfigAssignment) bool {
+	return assignment.LastError != nil && strings.HasPrefix(*assignment.LastError, store.ConfigMismatchReason)
+}
+
+func configPlanReason(mismatchStale bool, reason string) string {
+	if mismatchStale && reason != "" && !strings.HasPrefix(reason, store.ConfigMismatchReason) {
+		return store.ConfigMismatchReason + ": " + reason
+	}
+	return reason
 }
 
 func (r *ConfigReconciler) configSwitchTarget(ctx context.Context, b domain.Binding, assignment store.ActorConfigAssignment, desired []string) (store.VerifiedConfigMount, error) {
@@ -288,13 +338,22 @@ func (r *ConfigReconciler) evaluate(ctx context.Context, b domain.Binding, rev d
 }
 
 func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, ref domain.ConfigReference) (int64, error) {
-	status, size, err := r.Store.ConfigLayer(ctx, b.TenantID, ref.Digest)
+	status, size, contentKey, manifestDigest, err := r.Store.ConfigLayer(ctx, b.TenantID, ref.Digest)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return 0, err
 	}
 	enforcesLicense := r.Publisher != nil && r.Publisher.EnforcesSkillLicense()
 	if status == "ready" && size > 0 && !enforcesLicense {
 		return size, nil
+	}
+	if status == "ready" && size > 0 && enforcesLicense {
+		historical, err := r.Store.HasReadySkillLicenseBasis(ctx, b.TenantID, b.AgentID, ref.RevisionID, ref.Digest, contentKey, manifestDigest)
+		if err != nil {
+			return 0, err
+		}
+		if historical {
+			return size, nil
+		}
 	}
 	if status == "failed" || r.Publisher == nil {
 		return 0, errors.New("config layer unavailable")
@@ -309,11 +368,14 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	}
 	var authorization registry.SkillAuthorization
 	if enforcesLicense {
-		authorization, err = r.Publisher.AuthorizeSkills(ctx, r.Skills, config.Skills)
+		authorization, err = r.Publisher.AuthorizeSkills(ctx, r.Skills, b.TenantID, b.AgentID, ref, config.Skills)
 		if err != nil {
 			return 0, err
 		}
 		if status == "ready" && size > 0 {
+			if err := r.Store.RecordReadySkillLicenseBasis(ctx, b.TenantID, b.AgentID, ref.RevisionID, ref.Digest, contentKey, store.ReadySkillLicenseBasisPolicy); err != nil {
+				return 0, err
+			}
 			return size, nil
 		}
 	} else if err := r.Publisher.ValidateSkills(config.Skills); err != nil {
