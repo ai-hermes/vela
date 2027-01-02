@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createOpenAISpikeHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { FileSessionStore } from "../src/adapters/openai-agents/store.js";
+import { OpenAIAgentsRunBudget } from "../src/openai-agents-run-budget.js";
 import type { OpenAIAdapterOptions } from "../src/adapters/openai-agents/index.js";
 import type { OpenAIHarnessAdapter, SubmissionStatus } from "../src/adapters/openai-agents/types.js";
 import { createMockModelServer, type MockModelServer, type MockResponder } from "./openai-agents-mock.js";
@@ -140,3 +142,70 @@ test("provider error settles unknown usage and finalises as error", async (t) =>
   assert.equal(stored.status, "error");
 });
 
+
+async function simulateBudgetWriteBeforeCrash(
+  root: string, submissionId: number, decision: Parameters<OpenAIAgentsRunBudget["resolvePending"]>[1],
+) {
+  const store = new FileSessionStore(join(root, "workspace"), join(root, "state"), "default");
+  const record = await store.findBySubmissionId(submissionId);
+  assert.ok(record?.budgetSnapshot, "budget snapshot must exist");
+  const gate = await OpenAIAgentsRunBudget.restore(record.budgetSnapshot, async (snapshot) => {
+    const latest = (await store.findBySubmissionId(submissionId)) ?? record;
+    await store.updateSubmission({ ...latest, budgetSnapshot: snapshot, updatedAt: Date.now() });
+  });
+  const pending = gate.view.pending;
+  assert.ok(pending, "budget pending must be open");
+  const resolved = await gate.resolvePending(pending.id, decision);
+  assert.ok(resolved, "simulated budget write must succeed");
+  return pending.id;
+}
+
+test("budget decision already written before checkpoint CAS is treated as applied", async (t) => {
+  const { adapter, mock, pricing, root } = await setup(t, () => ({ text: "recovered after budget write" }));
+  const { submissionId } = await adapter.submit("budget-crash-approve", "run", "default", undefined, {}, {
+    maxTokens: 1,
+    ceiling: { maxTokens: 100000 },
+    minOutputTokens: 1,
+    onExhausted: "pending",
+    pricing,
+  });
+  await waitPending(adapter, submissionId, "budget");
+  const pendingId = await simulateBudgetWriteBeforeCrash(root, submissionId, {
+    kind: "approve",
+    arguments: { maxTokens: 100000 },
+  });
+  const accepted = await adapter.input(submissionId, {
+    idempotencyKey: "retry-after-crash",
+    kind: "approve",
+    target: pendingId,
+    payload: { arguments: { maxTokens: 100000 } },
+  });
+  assert.equal(accepted.inputId, `in_${pendingId}`);
+  const done = await waitTerminal(adapter, submissionId);
+  assert.equal(done.status, "done", JSON.stringify(done));
+  assert.equal(done.answer, "recovered after budget write");
+  assert.equal(mock.calls.length, 1);
+});
+
+test("budget rejection written before checkpoint CAS resumes with the synthetic message", async (t) => {
+  const { adapter, mock, pricing, root } = await setup(t, () => ({ text: "unexpected" }));
+  const { submissionId } = await adapter.submit("budget-crash-reject", "run", "default", undefined, {}, {
+    maxTokens: 1,
+    ceiling: { maxTokens: 100000 },
+    minOutputTokens: 1,
+    onExhausted: "pending",
+    pricing,
+  });
+  await waitPending(adapter, submissionId, "budget");
+  const pendingId = await simulateBudgetWriteBeforeCrash(root, submissionId, { kind: "reject" });
+  await adapter.input(submissionId, {
+    idempotencyKey: "retry-after-crash-reject",
+    kind: "reject",
+    target: pendingId,
+    payload: {},
+  });
+  const terminal = await waitTerminal(adapter, submissionId);
+  assert.equal(terminal.status, "unanswered", JSON.stringify(terminal));
+  assert.equal(terminal.error, "budget_exhausted");
+  assert.equal(mock.calls.length, 0);
+});
