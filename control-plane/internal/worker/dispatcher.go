@@ -45,7 +45,6 @@ const dispatchClaimTTL = 2 * time.Minute
 
 type dispatchClaimStore interface {
 	ClaimDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
-	ClaimOptedInSharedDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
 	DispatchClaimCurrent(context.Context, store.DispatchClaim) (bool, error)
 	UpdateClaimedDispatch(context.Context, store.DispatchClaim, int64) (bool, error)
 	ReleaseDispatchClaim(context.Context, store.DispatchClaim) (bool, error)
@@ -66,6 +65,7 @@ type DispatchStream interface {
 }
 
 type Dispatcher struct {
+	Canceler        *Canceler
 	Store           DispatchStore
 	Stream          DispatchStream
 	Resolver        actor.RequestResolver
@@ -223,16 +223,10 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 	}
 	if claimed {
-		acquire := claims.ClaimDispatch
-		if !dedicated {
-			acquire = claims.ClaimOptedInSharedDispatch
-		}
 		version := d.substrateVersion(binding.ClusterID)
 		budget := time.Now().Add(dispatchClaimTTL - time.Second)
-		claim, err = acquire(ctx, request, binding, version, dispatchClaimTTL)
+		claim, err = claims.ClaimDispatch(ctx, request, binding, version, dispatchClaimTTL)
 		switch {
-		case errors.Is(err, store.ErrSharedConfigNotOptedIn):
-			claimed = false
 		case errors.Is(err, pgx.ErrNoRows):
 			if !dedicated {
 				d.skipEmergencyDispatch(ctx, request, message.ID, logger)
@@ -377,7 +371,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		if err != nil {
 			logger.Warn("record possible Submit", "error", err)
 		}
-		submitStarted = submitStarted || ok
+		// An ambiguous authorization commit must survive for replay or lease cleanup.
+		submitStarted = submitStarted || ok || err != nil
 		return ok && err == nil && ctx.Err() == nil
 	}
 	if !begin() {
@@ -421,10 +416,18 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	if claimed {
 		ok, err := claims.UpdateClaimedDispatch(ctx, claim, submission.SubmissionID)
-		if err != nil || !ok {
+		if err != nil {
 			logger.Warn("record claimed admission", "error", err)
 			return
 		}
+		if !ok {
+			if d.handleAdmissionRace(ctx, runtime, id, message, submission, logger) {
+				return
+			}
+			logger.Warn("record claimed admission", "updated", false)
+			return
+		}
+		d.Canceler.cancelAfterAdmission(ctx, id)
 	} else if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
 		if d.handleAdmissionRace(ctx, runtime, id, message, submission, logger) {
 			return

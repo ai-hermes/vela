@@ -441,6 +441,9 @@ P3c2 新 migration 给 `agent_requests` 增加可空 `admitted_at`，`MarkAdmitt
 - **无 target message**。snapshot 后已受理的 `cpi:<receipt>` 一律按丢失处理。原收据仍可原样重放，
   保留 `inputId` 及 `createdSubmissionId` 的原值或缺省。记录审计和租户通知，说明消息可能未生效，
   由租户决定是否用新 key 重发。无论 payload 是否仍存在，都禁止自动执行或用 `POST /input` 探测。
+  若快照边界不可用、消息已确认受理且没有 `createdSubmissionId`，父 submission 的 GET 无法证明
+  消息仍在快照内。保留原收据，按原 receipt 写入 `snapshot_rollback` 通知，告知租户消息可能丢失。
+  其余引用完成 GET 核对及适用补偿后，恢复常规派发。
   见 `docs/runtime-protocol-v2.md:493-499`、`control-plane/internal/worker/waits.go:698-706`。
 - **§6 子 submission（R6-6、R7-2）**。原 `createdSubmissionId` 经已验证 Actor 的 `GET` 确认 404 时，控制面记录
   `status=failed`、`failure.kind=unknown_submission`、`failure.reason=snapshot_rollback` 并审计。

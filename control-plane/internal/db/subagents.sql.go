@@ -431,8 +431,10 @@ const openSubagentWait = `-- name: OpenSubagentWait :one
 INSERT INTO vela.request_waits
     (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
-VALUES ($1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10)
-ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING
+SELECT $1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10
+WHERE NOT EXISTS (SELECT FROM vela.request_waits
+    WHERE request_uuid = $3 AND pending_id = $5 AND subject_type = 'submission_input' AND state = 'void')
+ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' AND state <> 'void' DO NOTHING
 RETURNING id
 `
 

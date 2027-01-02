@@ -91,6 +91,9 @@ func (r *Reconciler) replayDispatch(ctx context.Context) error {
 		}
 		return fmt.Errorf("replay pinned Submit: %w", err)
 	}
-	_, err = s.UpdateClaimedDispatch(work, claim, result.SubmissionID)
+	updated, err := s.UpdateClaimedDispatch(work, claim, result.SubmissionID)
+	if updated && err == nil {
+		r.Canceler.cancelAfterAdmission(ctx, request.ID)
+	}
 	return err
 }

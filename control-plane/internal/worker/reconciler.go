@@ -48,6 +48,7 @@ const (
 )
 
 type Reconciler struct {
+	Canceler  *Canceler
 	Store     ReconcileStore
 	Resolver  actor.RequestResolver
 	Lifecycle Lifecycle

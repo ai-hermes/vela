@@ -255,8 +255,8 @@ const dueQueuedCancellations = `-- name: DueQueuedCancellations :many
 SELECT id, tenant_id, agent_id, actor_submission_id, cancel_reason
 FROM vela.agent_requests
 WHERE cancel_requested_at IS NOT NULL AND status = 'queued'
-  AND (cancel_reason = 'emergency_stop' OR NOT EXISTS (
-      SELECT FROM vela.dispatch_claims c WHERE c.request_id = agent_requests.id))
+  AND (cancel_reason = 'emergency_stop' OR (NOT dedicated_dispatch_started AND NOT EXISTS (
+      SELECT FROM vela.dispatch_claims c WHERE c.request_id = agent_requests.id)))
 ORDER BY cancel_requested_at, id
 FOR UPDATE SKIP LOCKED
 LIMIT $1
@@ -295,6 +295,7 @@ WITH due AS (
     SELECT id
     FROM vela.agent_requests
     WHERE cancel_requested_at IS NOT NULL
+      AND ($3::uuid IS NULL OR id = $3)
       AND status = 'admitted'
       AND cancel_accepted_at IS NULL
       AND (cancel_next_attempt_at IS NULL OR cancel_next_attempt_at <= clock_timestamp())
@@ -317,8 +318,8 @@ RETURNING r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash
           r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts
 `
 
-func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, limit int32) ([]VelaAgentRequest, error) {
-	rows, err := q.db.Query(ctx, claimCancelCandidates, leaseMicros, limit)
+func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, limit int32, target uuid.NullUUID) ([]VelaAgentRequest, error) {
+	rows, err := q.db.Query(ctx, claimCancelCandidates, leaseMicros, limit, target)
 	if err != nil {
 		return nil, err
 	}

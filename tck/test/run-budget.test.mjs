@@ -299,6 +299,13 @@ for (const adapter of configuredTargets()) {
         if (probe.status === 202) {
           await target.client.waitForTerminal(probe.body.submissionId).catch(() => {});
         }
+        const required = (process.env.TCK_RUN_BUDGET_REQUIRED ?? "")
+          .split(",").map((item) => item.trim()).filter(Boolean);
+        if (required.includes(adapter)) {
+          assert.fail(
+            `adapter ${adapter} is listed in TCK_RUN_BUDGET_REQUIRED but test-mode run budget admission is unavailable (probe status ${probe.status})`,
+          );
+        }
         t.skip("target does not support test-mode run budget admission");
         return;
       }

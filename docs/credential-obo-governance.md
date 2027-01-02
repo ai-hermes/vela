@@ -103,6 +103,12 @@ Actor → per-Actor EgressPolicy / Substrate 网关 → 集群内 OBO HTTP 代�
 `VELA_API_TOKEN` 是当前 Runtime 入站验证配置。内置 Runtime 和第三方部署可能依赖 env 装载。D6 须裁定是否分开交付 Resolver 去 env 与 Runtime 去 env，以及兼容装载的契约边界；在明确前保留现有入站鉴权。PostgreSQL、LLM 等现有依赖若仍持有长期凭据，按用途登记并逐项迁移，不能据 OBO 验收宣称整个 Actor 的进程环境已经无密钥。
 [Runtime v1 鉴权](runtime-protocol.md) · [内置 Runtime 装载](../runtime/src/server.ts)
 
+**P7c（#188）批准清单实现**：启动时从 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE`（JSON 数组，元素为 `{"profile","keys","expiresAt"}`，严格解码拒绝未知字段）读取运维维护的存量名单；未配置该文件时默认拒绝一切 `credentialEnv` 使用（fail-closed）。profile 的每个 `credentialEnv` 引用都必须出现在名单对应 profile 的 `keys` 中且 `expiresAt`（RFC3339）未过，否则 control-plane 启动失败；为存量新增引用或重新启用已到期引用同样拒绝。告警与指标沿用本节 `credential_env_in_use`、`vela_credential_env_profiles`、`vela_credential_env_in_use_total`，拒绝与告警均不包含引用名、环境变量名或值。
+
+**升级与运维操作（P7c）**：任何仍使用 `credentialEnv` 的部署在升级前必须配置 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE`，否则 api/dispatcher/reconciler（及带 bootstrap 的 migrate）启动失败。仓库随附配置仅批准现有 `substrate`/`vela` 一对，`expiresAt` 为 `2028-01-01T00:00:00Z`（本规范未设数字上限，仓库清单取 12 个月窗口）：本地 quickstart 使用 `control-plane/deploy/credential-env-exemptions.local.json`（见 `control-plane/README.md` 导出步骤）；Kubernetes 使用 `control-plane-credential-env-exemptions` ConfigMap，挂载到 `/etc/control-plane-exemptions` 并通过 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE=/etc/control-plane-exemptions/credential-env-exemptions.json` 指向它（api/dispatcher/reconciler Deployment 与 migrate Job 均已接线）。存量部署升级时需应用新 ConfigMap 与更新后的 Deployment/Job；到期前运维必须续期新的带日期条目或迁移到 `credentialFiles`，否则到期后启动失败。
+
+**CredentialFiles 格式规则与运维注意（P7b，#392）**：`credentialFiles` 把 credential reference 映射到控制面进程可读的只读文件路径（相对控制面工作目录解释，通常由挂载提供），仅启动装载 profile 时读取一次。文件必须是常规文件且大小 ≤64KiB；内容去除首尾空白后即为入站 bearer token，长度 ≥16 字符，且不得包含 CR/LF/NUL。任一条件不满足（含引用或路径为空、路径含 NUL）都按"该引用未配置"处理，profile 装载失败，错误不泄露路径或值。回滚与轮换注意：合入 #392 之前的旧版本控制面对 profile 严格解码，遇到未知字段 `credentialFiles` 会拒绝整个 profile，回滚前必须先移除或迁移该配置；凭据文件只在启动时读取，Secret 轮换后必须重启 control-plane 才生效。
+
 ### 5.2 受支持组件清单与 Lab 验收
 
 - 受支持组件复用样例的 OIDC 验签、受限出站及 OAuth 换票能力，在代理内部使用换票结果。发布清单包括版本化镜像、集群内 Service、Deployment、最小权限 ServiceAccount/RBAC、网络策略、非密钥 ConfigMap、按引用提供的 Secret/TLS/CA、监控和运维手册。样例已有 Deployment、Service 和配置模板可供复用。运维手册覆盖配置发布、凭据轮换、灰度、撤销及回滚。
@@ -116,19 +122,32 @@ Actor → per-Actor EgressPolicy / Substrate 网关 → 集群内 OBO HTTP 代�
 | Actor env 无该凭据 | 使用独一的测试凭据与派生 token。受控探针分别检查真实 Runtime 进程环境与工具子进程环境，以及模板/挂载、工具结果和日志，仅输出匹配计数。首次启动、重建及正常唤醒后匹配均为零。 |
 | 跨租户拒绝 | A、B 分别使用真实绑定，A 的路由/凭据只授权给 A。B 请求同一目标并附带 A 的身份提示仍被拒绝，A 的上游计数不变；只在 B 的链记录安全拒绝事件。另用集成 fixture 断言过期 JWT、失效 UID、未授权路径和域名及缺 Secret 均无上游流量。 |
 
+### 5.3 P7d 退出检查清单
+
+P7d（删除 `Profile.CredentialEnv` 及 Resolver 的 env 解析、兼容名单与相应引用，严格解码拒绝旧字段，更新基线文档）只有在以下门槛全部在 Lab 上以可观测证据通过后才可开工。观测沿用 §5.2 的 Lab 设施与 D1–D3 的取证模式（`samples/e2e/`，每次运行记录证据 JSON 并给出 run id）。发布周期按仓库现行发布节奏取一个完整周期，须覆盖至少一次配置重载、一次 control-plane 重启与 Actor 休眠/唤醒。
+
+| 门槛 | Lab 观测方法 | 通过条件 |
+| --- | --- | --- |
+| 存量名单为空 | 以 P7c 的 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE` 配置空名单（或仅含已迁移 profile 的名单），启动 control-plane 并抓取启动日志与 `/metrics` | 启动日志无任何 `credential_env_in_use`（WARN/ERROR）事件；`vela_credential_env_profiles{status="approved_active"}`、`{status="expired"}`、`{status="unapproved"}` 均为 0；无 profile 因 fail-closed 被拒 |
+| gauge 连续一个发布周期为零 | 在 Lab control-plane 的 `/metrics` 端点按固定间隔连续抓取 `vela_credential_env_profiles` 与 `vela_credential_env_in_use_total`，覆盖配置重载、重启、Actor 休眠与唤醒 | 连续一个完整发布周期内三个 status 的 gauge 恒为 0，且 `vela_credential_env_in_use_total` 不再增长；采样间隔 ≤ 告警窗口，留存带时间戳的采样序列 |
+| 回滚版本可读新配置 | 保留 P7d 之前的 control-plane 镜像作为回滚候选，用移除 `credentialEnv` 后的新配置启动它；若回滚目标为 #392 之前的版本（严格解码拒绝 `credentialFiles`），先按回滚 runbook 还原/移除 `credentialFiles` 配置再启动 | 回滚版本能正常启动并服务，或文档化的降级步骤在 Lab 演练通过并留证；反向同样验证：P7d 新二进制对仍含 `credentialEnv` 的旧配置严格解码拒绝，升级失败模式写入运维文档 |
+| 入站 bearer 迁移验证 | 把 `control-plane/deploy/` 的 profile 指向 `credentialFiles` 并挂载 Secret，跑注册、派发、探活、休眠与恢复的 Lab 用例 | 新入站凭据来源在注册、派发、探活、休眠与恢复全路径可用，v1 wire 行为不变（#392 已验证的端到端行为在 Lab 复现） |
+
 ## 六、后续实现 PR 与显式授权
 
 设计定稿并取得维护者显式授权后，按下表提交单一目的 PR（各自含聚焦测试，目标 ≤500 行）。涉及既有 migration 的调整只通过新增 migration 实现。冻结契约若仍存在冲突或歧义，由维护者先定规范。
 
-| PR | 可独立验证的增量 | 需显式授权的边界 |
-| --- | --- | --- |
-| P1 | OBO 专用绑定投影及拒绝旧 UID、禁用和 Shared 多归属测试 | 服务鉴权；若增加内部端点，先确认接口契约 |
-| P2 | 代理的可信网关身份校验和 HTTP 路由，使用 fixture 验证目标和路径约束 | 网关身份信任与认证；任何 Substrate 或 egress 配置改动另进 P6 |
-| P3a / P3b | 两个 PR 分别验证授权版本发布/撤销，以及 Secret 装载/轮换与缓存失效 | 凭据装载及网络访问安全基线，真实 Secret 配置由运维授权 |
-| P4a / P4b | 两个 PR 分别验证 #189 受限接收与幂等接入，以及代理的每次注入审计、租户投影与失败降级 | 审计接收鉴权、#189 新事件及租户字段白名单评审 |
-| P5 | #177 HTTP MCP 引用接线与 schema/digest 校验，验收旧 revision 的实时授权 | #177 与配置物化就绪；涉及公共契约则先评审 |
-| P6a / P6b | 两个 PR 分别交付受支持组件清单与探针，以及 Shared/Dedicated egress 接入与 Lab 三项验收 | P6a 触及 `control-plane/deploy/` 和集群配置；P6b 触及 egress policy、Substrate 及 `runtime/deploy/substrate/`，若改 profile 模板还触及 `control-plane/deploy/` |
-| P7a / P7b / P7c / P7d | 四个 PR 依次交付加载告警与指标、兼容的入站凭据新来源、存量名单和默认拒绝新增、删除旧字段及更新基线文档 | 安全基线、入站鉴权/凭据；如换部署配置或 Runtime 模板，明确授权 `control-plane/deploy/` 与相应 Runtime 部署目录 |
+下表“状态”列为截至 2027-01-02 的交付快照（PR 链接），P7d 为当前唯一未开工的行；其开工门槛见 §5.3，剩余拆分与顺序见 §8。
+
+| PR | 可独立验证的增量 | 需显式授权的边界 | 状态（2027-01-02） |
+| --- | --- | --- | --- |
+| P1 | OBO 专用绑定投影及拒绝旧 UID、禁用和 Shared 多归属测试 | 服务鉴权；若增加内部端点，先确认接口契约 | ✅ 合入 [#386](https://github.com/ai-hermes/vela/pull/386)（VELA-176）；投影端点/服务鉴权与逐请求反查接线仍未开工 |
+| P2 | 代理的可信网关身份校验和 HTTP 路由，使用 fixture 验证目标和路径约束 | 网关身份信任与认证；任何 Substrate 或 egress 配置改动另进 P6 | ⚠️ 核心包随 [#330](https://github.com/ai-hermes/vela/pull/330) 合入（来源 [#306](https://github.com/ai-hermes/vela/pull/306)，`samples/obo-proxy/internal/httproute`）；代理入口与受限出站传输接线、网关投影 Lab 验证未开工 |
+| P3a / P3b | 两个 PR 分别验证授权版本发布/撤销，以及 Secret 装载/轮换与缓存失效 | 凭据装载及网络访问安全基线，真实 Secret 配置由运维授权 | ⚠️ 核心包随 [#330](https://github.com/ai-hermes/vela/pull/330) 合入（来源 [#310](https://github.com/ai-hermes/vela/pull/310) `policycache`、[#312](https://github.com/ai-hermes/vela/pull/312) `upstreamauth`）；PG 策略发布与代理接线、真实集群投影/多副本轮换验收未开工 |
+| P4a / P4b | 两个 PR 分别验证 #189 受限接收与幂等接入，以及代理的每次注入审计、租户投影与失败降级 | 审计接收鉴权、#189 新事件及租户字段白名单评审 | ⚠️ 核心包随 [#330](https://github.com/ai-hermes/vela/pull/330) 合入（来源 [#315](https://github.com/ai-hermes/vela/pull/315) `auditoutbox`）；#189 受限接收服务与 DB 事务、容量告警、租户查询接线及代理入口接入未开工 |
+| P5 | #177 HTTP MCP 引用接线与 schema/digest 校验，验收旧 revision 的实时授权 | #177 与配置物化就绪；涉及公共契约则先评审 | ⚠️ schema/digest 部分随 [#330](https://github.com/ai-hermes/vela/pull/330) 合入（来源 [#309](https://github.com/ai-hermes/vela/pull/309)，`mcpServers` 校验入 JCS digest）；mcpServers → OBO 路由接线与旧 revision 实时授权验收未开工 |
+| P6a / P6b | 两个 PR 分别交付受支持组件清单与探针，以及 Shared/Dedicated egress 接入与 Lab 三项验收 | P6a 触及 `control-plane/deploy/` 和集群配置；P6b 触及 egress policy、Substrate 及 `runtime/deploy/substrate/`，若改 profile 模板还触及 `control-plane/deploy/` | ⬜ 未开工（样例部署清单与 `/healthz`、`/readyz`、Lab e2e 脚本已存在，但发布级清单、RBAC/网络策略/监控与三项验收未交付）；P6 尚未获维护者授权，见 [#190 维护者备注](https://github.com/ai-hermes/vela/issues/190) |
+| P7a / P7b / P7c / P7d | 四个 PR 依次交付加载告警与指标、兼容的入站凭据新来源、存量名单和默认拒绝新增、删除旧字段及更新基线文档 | 安全基线、入站鉴权/凭据；如换部署配置或 Runtime 模板，明确授权 `control-plane/deploy/` 与相应 Runtime 部署目录 | P7a ✅ 随 [#330](https://github.com/ai-hermes/vela/pull/330) 合入（来源 [#308](https://github.com/ai-hermes/vela/pull/308)，告警与 `vela_credential_env_profiles`/`vela_credential_env_in_use_total`）；P7b ✅ 合入 [#392](https://github.com/ai-hermes/vela/pull/392)（VELA-184，D6=A）；P7c 🟡 开放 [#398](https://github.com/ai-hermes/vela/pull/398)（VELA-188，review 中）；P7d ⬜ 未开工（本准备卡 VELA-200 前置） |
 
 ## 七、维护者待决项
 
@@ -139,4 +158,31 @@ Actor → per-Actor EgressPolicy / Substrate 网关 → 集群内 OBO HTTP 代�
 | D3 · Secret 后端 | A. K8s Secret 投影，依赖少，需验证多副本更新与版本切换。B. 外部 Secret Manager，集中权限与轮换，增加后端和服务身份依赖。 | A 作为首版，接口按版本读取以保留 B。 |
 | D4 · #189 写入与租户投影 | A. 受限接收后持久入 outbox，再注入，租户只见最小投影。B. 代理本地持久队列后异步汇入，降低依赖延迟，需要持久卷、重放及丢失治理。C. 与 A 同步入队，首版仅运营侧可见，租户查询延后。 | A。确认平台事件、字段白名单和过载阈值。 |
 | D5 · legacy 淘汰节奏 | A. 审批存量名单并设置到期，用指标验收后删除。B. 固定版本一次强制迁移，兼容代码更少，遗留部署切换和回滚压力更大。 | A。确定存量名单负责人、到期日和发布门槛。 |
-| D6 · 入站 bearer 迁移边界 | A. 先移除 Resolver env 来源并保持 v1 wire，单独评审各 Runtime 用受控文件或凭据提供器校验。B. 删除 `credentialEnv` 与删除 Actor 入站 bearer env 同批完成，需等待所有受支持 Runtime 和部署适配。 | A。批准入站来源的兼容契约后再实施相应阶段，并验证第三方 Runtime。 |
+| D6 · 入站 bearer 迁移边界 | Resolver 侧已裁定 A（[#190 维护者评论](https://github.com/ai-hermes/vela/issues/190)，2027-01-01）并随 P7b 实现（[#392](https://github.com/ai-hermes/vela/pull/392)）：先移除 Resolver env 来源、保持 v1 wire、隔离兼容装载器。Runtime 侧（`VELA_API_TOKEN` 入站 bearer env）仍待裁定，选项见 §7.1。 | Resolver 侧按 A 实施；Runtime 侧推荐 §7.1 的 A2（P7d 只做 Resolver 侧，Runtime 去 env 单独后续卡）。 |
+
+### 7.1 D6 Runtime 侧选项（VELA-200 待裁定）
+
+Resolver 侧已经按维护者裁定（#190 评论，2027-01-01）为 A 并随 [#392](https://github.com/ai-hermes/vela/pull/392)（P7b）实现：`Profile.CredentialFiles` 受控文件新来源已上线，Resolver env 来源隔离为兼容装载器，v1 wire 不变。§7 D6 表中“未定”的剩余部分是 **Runtime 侧**：`VELA_API_TOKEN`（`runtime/src/server.ts`、适配器、SDK 与第三方部署经 env 装载的 Actor 入站 bearer）何时、以何种契约移除。
+
+| 选项 | 取舍 |
+| --- | --- |
+| A1 · 随 P7d 同批移除 | 一次切干净，基线文档一次更新；但 P7d 范围变大，触及 `runtime/deploy/substrate/`、适配器与 `control-plane/deploy/`（授权边界扩大），所有受支持 Runtime 与第三方部署须同步适配，回滚面大，与 §5.3 的“回滚版本可读新配置”门槛相互牵扯 |
+| A2 · 先 Resolver 后 Runtime（推荐） | P7d 只做 Resolver 侧（删除 `Profile.CredentialEnv` 与 Resolver env 解析、兼容名单与引用，严格解码拒绝旧字段）；`VELA_API_TOKEN` env 保留并文档化为已知遗留，Runtime 去 env 作为单独后续卡、逐 Runtime 评审受控装载契约后开工。P7d 三门槛（§5.3）全部可在不动 Runtime 部署的情况下于 Lab 观测，回滚窗口小；代价是 Actor 进程环境在一段窗口内仍含入站 bearer env，安全基线需明确“入站 bearer env 为已知遗留、上游出站凭据已禁止”的边界，P7d 的“彻底移除 Actor 进程长期入站 bearer env”验收项顺延到后续卡 |
+| B · 同批完成（保留原选项） | 删除 `credentialEnv` 与删除 Actor 入站 bearer env 同批，需等待所有受支持 Runtime 与部署适配；兼容代码最少、基线一次到位，但阻塞所有前置 Runtime/部署改造，升级与回滚压力最大，且与 #190 已裁定的 A 冲突 |
+
+推荐 A2：与 #190 维护者裁定（D6=A）和 #392 已实现方向一致；P7d 的观测门槛不依赖 Runtime 侧改造；Runtime 侧改动按 AGENTS.md 需要显式授权 `runtime/deploy/substrate/` 与适配器，单独成卡评审更稳。
+
+## 八、剩余 PR 拆分与顺序（2027-01-02 审计）
+
+按 §6 状态与 §5.3 门槛，P7d 开工前及并行推进的剩余工作如下。OBO 代理路径（P2–P6）与 credentialEnv 迁移路径（P7c/P7d）相互独立可并行；P7d 只依赖 P7a/b/c 与 §5.3 门槛，不依赖代理路径。
+
+| 序 | PR | 内容 | 依赖与门槛 |
+| --- | --- | --- | --- |
+| 1 | 合入 [#398](https://github.com/ai-hermes/vela/pull/398)（P7c，VELA-188） | 存量名单 + 默认拒绝新增（fail-closed） | 已在 review；合入后运维须配置 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE`，否则仍用 `credentialEnv` 的部署启动失败 |
+| 2 | 新 PR · P2 接线 | 把 `httproute` 核心接入代理入口：可信网关身份接线、受限出站传输、Lab 网关投影验证 | P1 投影的内部接口/服务鉴权评审（#386 未新增端点）；网关身份信任授权 |
+| 3 | 新 PR · P3 接线 | PG 策略发布与代理接线（P3a）；真实集群 Secret 投影与多副本轮换验收（P3b） | 凭据装载安全基线；真实 Secret 由运维授权 |
+| 4 | 新 PR · P4 接线 | #189 受限接收服务 + DB 事务 + 容量告警 + 租户查询接线（P4a）；每次注入审计接入代理入口与失败降级（P4b） | #189 新事件与租户字段白名单评审；审计接收鉴权 |
+| 5 | 新 PR · P5 | mcpServers → OBO 路由接线，验收旧 revision 的实时授权 | #177 与配置物化就绪（schema/digest 已随 #330 合入）；涉及公共契约先评审 |
+| 6 | 新 PR · P6a | 受支持组件发布清单与探针（版本化镜像、RBAC、网络策略、监控、运维手册） | P6 显式授权（触及 `control-plane/deploy/` 与集群配置）；样例清单已有，整理为发布清单 |
+| 7 | 新 PR · P6b | Shared/Dedicated egress 接入 + §5.2 Lab 三项验收 | P6 显式授权；前置：P2–P4 接线完成；触及 egress policy 与 `runtime/deploy/substrate/` |
+| 8 | 新 PR · P7d | 删除 `Profile.CredentialEnv` 与 Resolver env 解析、兼容名单与引用，严格解码拒绝旧字段，更新基线文档 | 前置：§5.3 三门槛（+入站 bearer 迁移验证）在 Lab 全部通过；D6 Runtime 侧裁定（§7.1）；若按 A2 只动 Resolver 侧，无需 Runtime 部署授权 |
