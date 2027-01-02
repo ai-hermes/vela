@@ -36,6 +36,8 @@ ARTIFACT_REF_MAX_BYTES = 2 * 1024
 ARTIFACTS_MAX_ITEMS = 64
 CONFIG_REF_FIELD_MAX_CHARS = 256
 MODEL_REF_FIELD_MAX_BYTES = 128
+MODEL_SELECTION_ERROR_INVALID = "invalid model"
+MODEL_SELECTION_ERROR_UNAVAILABLE = "model not available"
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 
 DEFAULT_TOOL_PAGE_LIMIT = 50
@@ -717,17 +719,17 @@ def validate_submission_identity(request: SubmitRequest) -> tuple[str, str] | No
 def parse_model_ref(value: Any) -> ModelRef:
     """Validate a v2 §7.6 ModelRef without normalizing its exact strings."""
     if not is_plain_object(value) or set(value) != {"provider", "id"}:
-        raise HttpError(400, "invalid model")
+        raise HttpError(400, MODEL_SELECTION_ERROR_INVALID)
     fields: dict[str, str] = {}
     for name in ("provider", "id"):
         field_value = value.get(name)
         if not isinstance(field_value, str) or not field_value.strip():
-            raise HttpError(400, "invalid model")
+            raise HttpError(400, MODEL_SELECTION_ERROR_INVALID)
         try:
             if utf8_len(field_value) > MODEL_REF_FIELD_MAX_BYTES:
-                raise HttpError(400, "invalid model")
+                raise HttpError(400, MODEL_SELECTION_ERROR_INVALID)
         except UnicodeEncodeError:
-            raise HttpError(400, "invalid model") from None
+            raise HttpError(400, MODEL_SELECTION_ERROR_INVALID) from None
         fields[name] = field_value
     return ModelRef(provider=fields["provider"], id=fields["id"])
 

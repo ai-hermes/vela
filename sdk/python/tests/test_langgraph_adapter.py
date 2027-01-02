@@ -843,10 +843,18 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         selected = {"provider": "openai", "id": "mock-model-a"}
         status, admitted = submit("selected", selected)
         self.assertEqual(status, 202, admitted)
-        # A replay returns the original admission before looking at the invalid model.
-        self.assertEqual(submit("selected", None), (202, {
-            "submissionId": admitted["submissionId"], "requestId": "selected", "created": False,
-        }))
+        # A replay returns the original admission before looking at any model value.
+        for replay_model in (
+            None,
+            {"provider": "", "id": ""},
+            {"provider": "openai", "id": "not-configured"},
+            {"provider": "other", "id": "mock-model"},
+        ):
+            with self.subTest(replay_model=replay_model):
+                self.assertEqual(submit("selected", replay_model), (202, {
+                    "submissionId": admitted["submissionId"], "requestId": "selected",
+                    "created": False,
+                }))
         status, record = request("GET", f'/submissions/{admitted["submissionId"]}')
         self.assertEqual((status, record["model"]), (200, selected))
         done = wait_terminal(adapter, admitted["submissionId"])
@@ -858,6 +866,67 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         reopened = self.make_adapter(store=FileStateStore(self.state_dir))
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.status(done.submissionId).model, selected)
+
+    def test_model_is_rejected_with_memory_store(self) -> None:
+        adapter = self.make_adapter(
+            store=MemoryStateStore(), available_models="mock-model,mock-model-a",
+        )
+        self.addCleanup(adapter.close)
+        self.assertIs(adapter.capabilities().features["modelSelection"], False)
+        token = "test-token-1234567890"
+        server = RuntimeServer(adapter, token=token, port=0).start()
+        self.addCleanup(server.stop)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(connection.close)
+
+        def request(method, path, body=None):
+            connection.request(
+                method, path, json.dumps(body) if body is not None else None,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        def submit(request_id, model=Ellipsis):
+            body = {"requestId": request_id, "prompt": "hello"}
+            if model is not Ellipsis:
+                body["model"] = model
+            return request("POST", "/submissions", body)
+
+        self.assertEqual(
+            submit("mem-model", {"provider": "openai", "id": "mock-model-a"}),
+            (400, {"error": "model not available"}),
+        )
+        self.assertEqual(
+            submit("mem-invalid", {"provider": ""}),
+            (400, {"error": "invalid model"}),
+        )
+        self.assertEqual(adapter._store.list("submissions"), {})
+        self.assertEqual(adapter._store.list("requests"), {})
+        self.assertIsNone(adapter._store.get("meta", "nextSubmissionId"))
+        self.assertEqual(request("GET", "/submissions/1"), (404, {"error": "submission not found"}))
+
+        # Direct admission follows the same capability and dedup contract.
+        with self.assertRaises(HttpError) as ctx:
+            adapter.submit(SubmitRequest("mem-direct", "p", model=ModelRef("openai", "mock-model-a")))
+        self.assertEqual((ctx.exception.status, str(ctx.exception)), (400, "model not available"))
+
+        # An existing requestId replays before any model validation.
+        status, admitted = submit("mem-replay")
+        self.assertEqual(status, 202, admitted)
+        self.assertEqual(
+            submit("mem-replay", {"provider": ""}),
+            (202, {
+                "submissionId": admitted["submissionId"], "requestId": "mem-replay",
+                "created": False,
+            }),
+        )
+        status, record = request("GET", f'/submissions/{admitted["submissionId"]}')
+        self.assertEqual(status, 200)
+        self.assertNotIn("model", record)
+        done = wait_terminal(adapter, admitted["submissionId"])
+        self.assertEqual(done.status, "done")
+        self.assertEqual(self.mock.calls[-1]["body"]["model"], "mock-model")
 
     def test_model_switches_per_submission_within_one_conversation(self) -> None:
         adapter = self.make_adapter(available_models="mock-model,mock-model-a,mock-model-b")

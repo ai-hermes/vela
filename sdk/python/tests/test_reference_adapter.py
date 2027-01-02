@@ -112,6 +112,7 @@ class ReferenceAdapterLifecycleTests(unittest.TestCase):
         ):
             self.assertNotIn(key, default_features)
         self.assertFalse(default_features["durableResume"])
+        self.assertIs(default_features["modelSelection"], False)
         self.assertNotIn("submissionIdentity", default_features)
 
     def test_capabilities_are_static_before_open(self) -> None:
@@ -169,6 +170,50 @@ class ReferenceAdapterSubmissionTests(unittest.TestCase):
         self.assertNotIn("artifacts", record.to_dict())
         self.assertIsNone(adapter.status(999))
         adapter.close()
+
+    def test_model_requires_model_selection_capability_and_replays_first(self) -> None:
+        adapter = ReferenceAdapter()
+        adapter.open()
+        self.addCleanup(adapter.close)
+        selected = ModelRef(provider="reference", id="chosen-model")
+        with self.assertRaises(HttpError) as ctx:
+            adapter.submit(SubmitRequest("mem-model", "p", model=selected))
+        self.assertEqual((ctx.exception.status, str(ctx.exception)), (400, "model not available"))
+        with self.assertRaises(HttpError) as ctx:
+            adapter.submit(SubmitRequest("mem-invalid", "p", model={"provider": ""}))
+        self.assertEqual((ctx.exception.status, str(ctx.exception)), (400, "invalid model"))
+        # First rejection leaves no submission or request index behind.
+        self.assertIsNone(adapter.status(1))
+        self.assertEqual(adapter._store.list("submissions"), {})
+        self.assertEqual(adapter._store.list("requests"), {})
+        self.assertIsNone(adapter._store.get("meta", "nextSubmissionId"))
+
+        # Existing requestId replays before model validation, even with an invalid model.
+        admitted = adapter.submit(SubmitRequest("mem-replay", "p"))
+        replay = adapter.submit(
+            SubmitRequest("mem-replay", "ignored", model={"invalid": True}),
+        )
+        self.assertFalse(replay.created)
+        self.assertEqual(replay.submissionId, admitted.submissionId)
+        wait_terminal(adapter, admitted.submissionId)
+
+    def test_durable_reference_declares_model_selection_and_persists_model(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            adapter = ReferenceAdapter(store=FileStateStore(temp), script=[{"text": "ok"}])
+            adapter.open()
+            self.assertIs(adapter.capabilities().features["modelSelection"], True)
+            selected = ModelRef("reference", "chosen-model")
+            admitted = adapter.submit(SubmitRequest("durable-model", "p", model=selected))
+            done = wait_terminal(adapter, admitted.submissionId)
+            self.assertEqual(done.model, selected.to_dict())
+            self.assertEqual(done.usage[0]["model"], "chosen-model")
+            adapter.close()
+
+            reopened = ReferenceAdapter(store=FileStateStore(temp))
+            reopened.open()
+            self.addCleanup(reopened.close)
+            restored = reopened.status(admitted.submissionId)
+            self.assertEqual(restored.model, selected.to_dict())
 
     def test_default_duplicate_request_id_replays_existing_submission(self) -> None:
         adapter = ReferenceAdapter()
