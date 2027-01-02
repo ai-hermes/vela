@@ -142,6 +142,19 @@ type ConfigMaterialization struct {
 	ReadyBundle *ConfigBundleReference
 	Path        string
 	Skills      []MaterializedSkill
+
+	SkillLicenseDecisions []SkillLicenseAuditDecision `json:"-"`
+}
+
+// SkillLicenseAuditDecision contains only evidence safe for the internal audit chain.
+type SkillLicenseAuditDecision struct {
+	Image         string `json:"image"`
+	LeafDigest    string `json:"leafDigest"`
+	Source        string `json:"source"`
+	SPDXID        string `json:"spdxId,omitempty"`
+	PolicyVersion string `json:"policyVersion"`
+	Decision      string `json:"decision"`
+	ReasonCode    string `json:"reasonCode"`
 }
 
 type ConfigBundleReference struct {

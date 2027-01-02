@@ -370,6 +370,9 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	if enforcesLicense {
 		authorization, err = r.Publisher.AuthorizeSkills(ctx, r.Skills, b.TenantID, b.AgentID, ref, config.Skills)
 		if err != nil {
+			r.Store.RecordConfigBundleLicenseDenial(ctx, b.TenantID, store.ConfigBundleSkillLicenseAudit{
+				AgentID: b.AgentID, Ref: ref, Decisions: authorization.AuditDecisions(),
+			})
 			return 0, err
 		}
 		if status == "ready" && size > 0 {
@@ -388,6 +391,6 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	if err != nil {
 		return 0, err
 	}
-	bundle, err := r.Publisher.Publish(ctx, b.TenantID, canonical, ref.Digest, materialized, authorization)
+	bundle, err := r.Publisher.PublishForReconcile(ctx, b.TenantID, canonical, ref.Digest, materialized, authorization)
 	return bundle.UnpackedBytes, err
 }

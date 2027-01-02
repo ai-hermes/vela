@@ -346,9 +346,11 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		return
 	}
 	approver := adminPrincipal(c)
+	ref := domain.ConfigReference{RevisionID: revisionID, Digest: current.Digest}
+	var decisions []domain.SkillLicenseAuditDecision
 	recordFailure := func() {
 		a.recordAdminAuditFailure(c, tenantID, "config_revision.activate", approver,
-			map[string]any{"agentId": agentID, "revisionId": revisionID})
+			store.SkillLicenseAuditAttrs(agentID, ref, decisions))
 		if a.AuditEventsEnabled {
 			if recorder, ok := a.Store.(revisionBudgetFailureRecorder); ok {
 				recorder.RecordRunBudgetFailure(c.Request.Context(), tenantID, agentID, revisionID, approver, current.Config)
@@ -424,8 +426,8 @@ func (a API) activateConfigRevision(c *gin.Context) {
 			ctx = work
 		}
 		if publish || a.ConfigBundles.Publisher.EnforcesSkillLicense() {
-			authorization, err = a.ConfigBundles.Publisher.AuthorizeSkills(ctx, a.Skills, tenantID, agentID,
-				domain.ConfigReference{RevisionID: revisionID, Digest: current.Digest}, config.Skills)
+			authorization, err = a.ConfigBundles.Publisher.AuthorizeSkills(ctx, a.Skills, tenantID, agentID, ref, config.Skills)
+			decisions = authorization.AuditDecisions()
 			if err != nil {
 				bundleFailure(err)
 				return
@@ -471,6 +473,9 @@ func (a API) activateConfigRevision(c *gin.Context) {
 			return
 		}
 		materialized.ReadyBundle = &domain.ConfigBundleReference{ContentKey: bundle.ContentKey, DiffID: bundle.DiffID}
+	}
+	if materialized != nil {
+		materialized.SkillLicenseDecisions = decisions
 	}
 	revision, err := revisions.ActivateConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, approver, materialized)
 	if errors.Is(err, store.ErrConfigBundleNotReady) {

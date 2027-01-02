@@ -25,10 +25,9 @@ type Publisher struct {
 	TrustedSkillRepositories []string
 }
 
-// SkillAuthorization binds verified license decisions to the exact skill refs
-// and revision reference that were checked. Its fields are private so only
-// AuthorizeSkills can create one, and Publish rejects a missing or mismatched
-// authorization when enforcement is enabled.
+// SkillAuthorization binds license decisions to the exact skill refs and
+// revision that were checked. Only a complete set of allowances permits
+// publication. A denial accompanies the policy error for auditing.
 type SkillAuthorization struct {
 	enforced   bool
 	tenantID   string
@@ -41,6 +40,14 @@ type SkillAuthorization struct {
 
 func (p *Publisher) EnforcesSkillLicense() bool { return p.EnforceSkillLicense }
 
+func (a SkillAuthorization) AuditDecisions() []domain.SkillLicenseAuditDecision {
+	var evidence []domain.SkillLicenseAuditDecision
+	for _, decision := range a.decisions {
+		evidence = append(evidence, decision.AuditEvidence())
+	}
+	return evidence
+}
+
 func (p *Publisher) ValidateSkills(refs []domain.SkillRef) error {
 	for _, ref := range refs {
 		if !slices.Contains(p.ApprovedSkills, ref.Image) {
@@ -51,8 +58,8 @@ func (p *Publisher) ValidateSkills(refs []domain.SkillRef) error {
 }
 
 // AuthorizeSkills re-reads and verifies each selected skill manifest against
-// the publisher's current policy. An empty authorization is returned only
-// when enforcement is disabled (legacy exact-approval validation still runs).
+// the publisher's current policy. With enforcement disabled it uses legacy
+// exact-approval validation, which has no verified license decisions.
 func (p *Publisher) AuthorizeSkills(ctx context.Context, materializer *skills.Materializer, tenantID string, agentID uuid.UUID, ref domain.ConfigReference, refs []domain.SkillRef) (SkillAuthorization, error) {
 	if !p.EnforceSkillLicense {
 		return SkillAuthorization{}, p.ValidateSkills(refs)
@@ -82,10 +89,10 @@ func (p *Publisher) AuthorizeSkills(ctx context.Context, materializer *skills.Ma
 			return SkillAuthorization{}, err
 		}
 		decision := policy.Decide(evidence)
-		if !decision.Allowed() {
-			return SkillAuthorization{}, fmt.Errorf("%w: skill license policy denied (%s)", domain.ErrSkillInvalidArtifact, decision.Reason)
-		}
 		authorization.decisions = append(authorization.decisions, decision)
+		if !decision.Allowed() {
+			return authorization, fmt.Errorf("%w: skill license policy denied (%s)", domain.ErrSkillInvalidArtifact, decision.Reason)
+		}
 	}
 	return authorization, nil
 }
@@ -113,6 +120,14 @@ func (p *Publisher) verifyAuthorization(tenant string, canonical []byte, digest 
 }
 
 func (p *Publisher) Publish(ctx context.Context, tenant string, canonical []byte, digest string, materialized domain.ConfigMaterialization, authorization ...SkillAuthorization) (configbundle.Bundle, error) {
+	return p.publish(ctx, tenant, canonical, digest, materialized, false, authorization)
+}
+
+func (p *Publisher) PublishForReconcile(ctx context.Context, tenant string, canonical []byte, digest string, materialized domain.ConfigMaterialization, authorization SkillAuthorization) (configbundle.Bundle, error) {
+	return p.publish(ctx, tenant, canonical, digest, materialized, true, []SkillAuthorization{authorization})
+}
+
+func (p *Publisher) publish(ctx context.Context, tenant string, canonical []byte, digest string, materialized domain.ConfigMaterialization, reconcile bool, authorization []SkillAuthorization) (configbundle.Bundle, error) {
 	var auth SkillAuthorization
 	if p.EnforceSkillLicense {
 		if len(authorization) != 1 {
@@ -148,7 +163,15 @@ func (p *Publisher) Publish(ctx context.Context, tenant string, canonical []byte
 	}
 	result, err := p.Pusher.Push(ctx, bundle)
 	if err == nil {
-		err = p.Store.MarkConfigBundleReady(ctx, lease, result.Repository, result.LayerBlobDigest, result.ManifestDigest, result.SizeBytes)
+		if reconcile && len(auth.decisions) > 0 {
+			evidence := store.ConfigBundleSkillLicenseAudit{
+				AgentID: auth.agentID, Ref: domain.ConfigReference{RevisionID: auth.revisionID, Digest: auth.digest},
+				Decisions: auth.AuditDecisions(),
+			}
+			err = p.Store.MarkConfigBundleReadyWithLicenseAudit(ctx, lease, result.Repository, result.LayerBlobDigest, result.ManifestDigest, result.SizeBytes, evidence)
+		} else {
+			err = p.Store.MarkConfigBundleReady(ctx, lease, result.Repository, result.LayerBlobDigest, result.ManifestDigest, result.SizeBytes)
+		}
 	}
 	if err == nil {
 		err = p.recordReadyBasis(ctx, tenant, digest, bundle, auth)

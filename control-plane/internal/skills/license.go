@@ -14,6 +14,7 @@ import (
 const (
 	spdxAnnotation            = "org.opencontainers.image.licenses"
 	redistributableAnnotation = "io.vela.skill.redistributable"
+	skillLicensePolicyVersion = "v1"
 )
 
 // LicenseReason is a stable, log-safe outcome code for redistribution policy.
@@ -53,6 +54,21 @@ type LicenseDecision struct {
 // Allowed reports whether the policy authorizes redistribution.
 func (d LicenseDecision) Allowed() bool {
 	return d.Reason == LicenseAllowedByManifest || d.Reason == LicenseAllowedByApproval
+}
+
+func (d LicenseDecision) AuditEvidence() domain.SkillLicenseAuditDecision {
+	evidence := domain.SkillLicenseAuditDecision{
+		Image: d.Image, LeafDigest: d.LeafDigest, SPDXID: d.SPDXID,
+		Source: "oci_manifest", PolicyVersion: skillLicensePolicyVersion,
+		Decision: "deny", ReasonCode: string(d.Reason),
+	}
+	if d.Allowed() {
+		evidence.Decision = "allow"
+	}
+	if d.Reason == LicenseAllowedByApproval {
+		evidence.Source = "operations_approval"
+	}
+	return evidence
 }
 
 // Decide evaluates the verified evidence against the policy supplied for this call.

@@ -307,8 +307,13 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 		revision.Aliases = aliases
 	}
 	if s.businessAudit {
-		if err := s.enqueueAdminAudit(ctx, tx, tenantID, "config_revision.activate", audit.ResultSuccess, approver,
-			map[string]any{"agentId": agentID, "revisionId": revisionID}); err != nil {
+		const event = "config_revision.activate"
+		var decisions []domain.SkillLicenseAuditDecision
+		if materialized != nil {
+			decisions = materialized.SkillLicenseDecisions
+		}
+		attrs := SkillLicenseAuditAttrs(agentID, domain.ConfigReference{RevisionID: revisionID, Digest: revision.Digest}, decisions)
+		if err := s.enqueueAdminAuditWithSource(ctx, tx, event+":"+revision.ID.String(), tenantID, event, audit.ResultSuccess, approver, attrs); err != nil {
 			return domain.ConfigRevision{}, err
 		}
 		if err := s.enqueueRunBudgetAudit(ctx, tx, tenantID, agentID, revisionID, approver, beforeBudget, afterBudget); err != nil {
