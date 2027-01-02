@@ -91,6 +91,26 @@ func main() {
 			os.Exit(1)
 		}
 		defer resolver.Close()
+		// Subagent child admission resolves the child's default model from its
+		// own revision, gated on the target runtime's declared capabilities.
+		// The store invokes this probe outside its observation transactions.
+		db.SetModelSelectionCapability(func(ctx context.Context, request domain.Request) (bool, error) {
+			runtime, resolveErr := resolver.Resolve(ctx, request)
+			if resolveErr != nil {
+				return false, resolveErr
+			}
+			provider, ok := runtime.(interface {
+				Capabilities(context.Context) (actor.Capabilities, error)
+			})
+			if !ok {
+				return false, nil
+			}
+			capabilities, capErr := provider.Capabilities(ctx)
+			if capErr != nil {
+				return false, capErr
+			}
+			return capabilities.Features.ModelSelection, nil
+		})
 	}
 	if cfg.Mode == "migrate" {
 		var mappings []domain.Bootstrap

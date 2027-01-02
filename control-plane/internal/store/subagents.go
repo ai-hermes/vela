@@ -29,6 +29,10 @@ type subagentDispatcher struct {
 	now      time.Time
 	limits   domain.SubagentLimits
 	parent   db.GetSubagentParentContextRow
+	// modelCapabilities holds runtime capabilities probed before the
+	// observation transaction opened, keyed by target binding id. Missing
+	// entries mean undeclared/unsupported and resolve to the runtime default.
+	modelCapabilities map[uuid.UUID]bool
 }
 
 // dispatchSubagentWaitTx performs the subagent_call dispatch steps inside the
@@ -43,7 +47,8 @@ type subagentDispatcher struct {
 // attempts cannot leak reservations.
 func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantID string,
 	parentRequestID, waitID uuid.UUID, pending domain.PendingInput, now time.Time,
-	limits domain.SubagentLimits, quotaDefaults domain.TenantQuotaLimits, quotaLocked bool) (domain.SubagentDispatched, *domain.SubagentRejection, error) {
+	limits domain.SubagentLimits, quotaDefaults domain.TenantQuotaLimits, quotaLocked bool,
+	modelCapabilities map[uuid.UUID]bool) (domain.SubagentDispatched, *domain.SubagentRejection, error) {
 	parent, err := q.GetSubagentParentContext(ctx, db.GetSubagentParentContextParams{
 		ID: parentRequestID, TenantID: tenantID,
 	})
@@ -53,6 +58,7 @@ func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenan
 	d := &subagentDispatcher{
 		ctx: ctx, tx: tx, q: q, tenantID: tenantID, waitID: waitID,
 		pending: pending, now: now, limits: limits, parent: parent,
+		modelCapabilities: modelCapabilities,
 	}
 	args, err := domain.ParseCallAgentArguments(pending.Arguments)
 	if err != nil {
@@ -307,12 +313,19 @@ func (d *subagentDispatcher) insertChild(args domain.CallAgentArguments, targetA
 	if len(args.Artifacts) > 0 {
 		artifacts = append([]byte(nil), args.ArtifactsJSON...)
 	}
+	// Resolve the child's own default model from its active revision (pinned to
+	// this child request in the same transaction) and the child runtime's known
+	// modelSelection capability. call_agent never inherits the parent model,
+	// and an unsupported or undeclared runtime keeps the runtime default (nil)
+	// instead of silently binding a model the runtime cannot honor.
 	var childModel *domain.ModelRef
 	revision, revisionErr := d.q.GetActiveConfigRevision(d.ctx, db.GetActiveConfigRevisionParams{
 		TenantID: d.parent.TenantID, AgentID: targetAgentID,
 	})
 	if revisionErr == nil {
-		childModel = domain.ModelParamsFromConfig(revision.Config).DefaultModel
+		if d.modelCapabilities[bindingID] {
+			childModel = domain.ModelParamsFromConfig(revision.Config).DefaultModel
+		}
 	} else if !errors.Is(revisionErr, pgx.ErrNoRows) {
 		return domain.SubagentDispatched{}, nil, fmt.Errorf("load child agent active revision for wait %s: %w", d.waitID, revisionErr)
 	}
@@ -409,6 +422,99 @@ SELECT $1, version, digest FROM vela.request_pricing_pins WHERE request_id = $2`
 		WaitID: d.waitID, PendingID: d.pending.ID, ChildRequestID: childID,
 		ChildRequestKey: requestID, TargetAgentID: targetAgentID,
 	}, nil, nil
+}
+
+// resolveSubagentModelCapabilities probes the target runtime capabilities for
+// the subagent_call pendings in one observation. It runs before the
+// observation transaction opens because Capabilities is runtime network I/O and
+// must never execute while a transaction (or its row locks) is held. Results
+// are keyed by target binding id; targets that cannot be resolved or whose
+// probe fails are omitted, which the transaction path treats as an undeclared
+// capability (runtime default model). The transaction re-resolves and validates
+// aliases, targets and budgets authoritatively.
+func (s *Store) resolveSubagentModelCapabilities(ctx context.Context, observation domain.RequestObservation) map[uuid.UUID]bool {
+	probe := s.modelSelectionCapability()
+	if probe == nil {
+		return nil
+	}
+	hasSubagentCall := false
+	for _, pending := range observation.PendingInputs {
+		if pending.Kind == "subagent_call" && pending.ID != "" {
+			hasSubagentCall = true
+			break
+		}
+	}
+	if !hasSubagentCall {
+		return nil
+	}
+	q := s.queries
+	row, err := q.GetRequestByID(ctx, observation.RequestID)
+	if err != nil {
+		return nil
+	}
+	preview := row.VelaAgentRequest
+	if preview.RuntimeObservedAt.Valid && !observation.IssuedAt.After(preview.RuntimeObservedAt.Time) {
+		return nil
+	}
+	if preview.Status != "admitted" || !preview.ActorSubmissionID.Valid ||
+		preview.ActorSubmissionID.Int64 != observation.SubmissionID || preview.CancelRequestedAt.Valid {
+		return nil
+	}
+	now, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return nil
+	}
+	possible, err := subagentDispatchPossible(ctx, q, preview.TenantID, observation.RequestID, observation.PendingInputs, now)
+	if err != nil || !possible {
+		return nil
+	}
+	parent, err := q.GetSubagentParentContext(ctx, db.GetSubagentParentContextParams{
+		ID: observation.RequestID, TenantID: preview.TenantID,
+	})
+	if err != nil {
+		return nil
+	}
+	d := &subagentDispatcher{ctx: ctx, q: q, tenantID: preview.TenantID, parent: parent}
+	capabilities := make(map[uuid.UUID]bool)
+	for _, pending := range observation.PendingInputs {
+		if pending.Kind != "subagent_call" || pending.ID == "" {
+			continue
+		}
+		args, err := domain.ParseCallAgentArguments(pending.Arguments)
+		if err != nil {
+			continue
+		}
+		targetAgentID, err := d.resolveAlias(args.Agent)
+		if err != nil {
+			continue
+		}
+		bindingID, harnessID, err := d.resolveTargetBinding(targetAgentID)
+		if err != nil {
+			continue
+		}
+		if _, seen := capabilities[bindingID]; seen {
+			continue
+		}
+		// Children without a revision default never bind a model, so skip
+		// the runtime capability probe entirely.
+		revision, revisionErr := q.GetActiveConfigRevision(ctx, db.GetActiveConfigRevisionParams{
+			TenantID: preview.TenantID, AgentID: targetAgentID,
+		})
+		if revisionErr != nil || domain.ModelParamsFromConfig(revision.Config).DefaultModel == nil {
+			continue
+		}
+		supported, probeErr := probe(ctx, domain.Request{
+			TenantID: preview.TenantID, AgentID: targetAgentID,
+			BindingID: bindingID, HarnessID: harnessID,
+		})
+		if probeErr != nil {
+			// Unavailable, unprobed or malformed capabilities count as
+			// undeclared: the child uses the runtime default model.
+			supported = false
+		}
+		capabilities[bindingID] = supported
+	}
+	return capabilities
 }
 
 func resolveSubagentWaitError(ctx context.Context, q *db.Queries, requestUUID, waitID uuid.UUID, code domain.SubagentCode, message string) error {

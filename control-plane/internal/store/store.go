@@ -19,17 +19,24 @@ import (
 
 var ErrPayloadConflict = errors.New("requestId already exists with different payload")
 
+// ModelSelectionCapability reports whether the runtime bound to a request
+// declares features.modelSelection. It performs runtime I/O, so the store
+// invokes it before opening an observation transaction (never inside one).
+type ModelSelectionCapability func(context.Context, domain.Request) (bool, error)
+
 type Store struct {
-	pool           *pgxpool.Pool
-	queries        *db.Queries
-	hub            *notifyHub
-	subagentLimits domain.SubagentLimits
-	quotaDefaults  domain.TenantQuotaLimits
-	harvestSteps   []string
-	harvestMu      sync.RWMutex
-	log            *slog.Logger
-	businessAudit  bool
-	toolAudit      bool
+	pool              *pgxpool.Pool
+	queries           *db.Queries
+	hub               *notifyHub
+	subagentLimits    domain.SubagentLimits
+	quotaDefaults     domain.TenantQuotaLimits
+	harvestSteps      []string
+	harvestMu         sync.RWMutex
+	modelCapabilityMu sync.RWMutex
+	modelCapability   ModelSelectionCapability
+	log               *slog.Logger
+	businessAudit     bool
+	toolAudit         bool
 
 	listenerConfig *pgx.ConnConfig
 	listenerCancel context.CancelFunc
@@ -37,13 +44,14 @@ type Store struct {
 }
 
 type openConfig struct {
-	maxConns       int
-	subagentLimits domain.SubagentLimits
-	quotaDefaults  domain.TenantQuotaLimits
-	harvestSteps   []string
-	logger         *slog.Logger
-	businessAudit  bool
-	toolAudit      bool
+	maxConns        int
+	subagentLimits  domain.SubagentLimits
+	quotaDefaults   domain.TenantQuotaLimits
+	harvestSteps    []string
+	modelCapability ModelSelectionCapability
+	logger          *slog.Logger
+	businessAudit   bool
+	toolAudit       bool
 }
 
 // WithLogger injects the store's structured logger (used for ledger anomaly
@@ -100,6 +108,29 @@ func WithTenantQuotaDefaults(limits domain.TenantQuotaLimits) OpenOption {
 	return func(config *openConfig) {
 		config.quotaDefaults = limits
 	}
+}
+
+// WithModelSelectionCapability injects the runtime capability probe used to
+// resolve subagent child default models from the child Agent's active revision.
+// The probe is always called outside store transactions; an unset probe or a
+// failed probe is treated as "capability not declared" (runtime default model).
+func WithModelSelectionCapability(probe ModelSelectionCapability) OpenOption {
+	return func(config *openConfig) { config.modelCapability = probe }
+}
+
+// SetModelSelectionCapability wires the capability probe after construction so
+// the control-plane process can share the actor resolver with the store. It is
+// intended for startup wiring before any worker starts.
+func (s *Store) SetModelSelectionCapability(probe ModelSelectionCapability) {
+	s.modelCapabilityMu.Lock()
+	defer s.modelCapabilityMu.Unlock()
+	s.modelCapability = probe
+}
+
+func (s *Store) modelSelectionCapability() ModelSelectionCapability {
+	s.modelCapabilityMu.RLock()
+	defer s.modelCapabilityMu.RUnlock()
+	return s.modelCapability
 }
 
 // WithHarvestStepNames configures the ordered harvest keys used when a forced
@@ -172,18 +203,19 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 	listenerConfig.RuntimeParams["application_name"] = "vela-control-plane-listener"
 	listenerCtx, listenerCancel := context.WithCancel(context.Background())
 	s := &Store{
-		pool:           pool,
-		queries:        db.New(pool),
-		hub:            newNotifyHub(),
-		subagentLimits: normalizeSubagentLimits(optionsConfig.subagentLimits),
-		quotaDefaults:  optionsConfig.quotaDefaults,
-		harvestSteps:   optionsConfig.harvestSteps,
-		log:            optionsConfig.logger,
-		businessAudit:  optionsConfig.businessAudit,
-		toolAudit:      optionsConfig.toolAudit,
-		listenerConfig: listenerConfig,
-		listenerCancel: listenerCancel,
-		listenerDone:   make(chan struct{}),
+		pool:            pool,
+		queries:         db.New(pool),
+		hub:             newNotifyHub(),
+		subagentLimits:  normalizeSubagentLimits(optionsConfig.subagentLimits),
+		quotaDefaults:   optionsConfig.quotaDefaults,
+		harvestSteps:    optionsConfig.harvestSteps,
+		modelCapability: optionsConfig.modelCapability,
+		log:             optionsConfig.logger,
+		businessAudit:   optionsConfig.businessAudit,
+		toolAudit:       optionsConfig.toolAudit,
+		listenerConfig:  listenerConfig,
+		listenerCancel:  listenerCancel,
+		listenerDone:    make(chan struct{}),
 	}
 	go func() {
 		defer close(s.listenerDone)
