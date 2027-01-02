@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -209,6 +210,11 @@ func TestDispatchClaimSerializesWithConfigFence(t *testing.T) {
 	first, binding := dispatchClaimRequest(t, env, agent, "claim-first")
 	second, _ := dispatchClaimRequest(t, env, agent, "fence-first")
 
+	disguised := binding
+	disguised.AggregateID = ""
+	if _, err := env.db.ClaimDispatch(ctx, first, disguised, "", time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("dedicated binding bypassed aggregate fence: %v", err)
+	}
 	claim, err := env.db.ClaimDispatch(ctx, first, binding, "", time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -276,4 +282,155 @@ func dispatchClaimRequest(t *testing.T, env *phase2Env, agent domain.RegisteredA
 		t.Fatal(err)
 	}
 	return request, binding
+}
+
+func TestSharedDispatchClaimCancellationOrder(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	ctx := env.ctx
+	agent := registerAgentWithPolicy(t, env.server.URL, "integration", "shared-order", "shared")
+	first, binding := dispatchClaimRequest(t, env, agent, "intent-first")
+	second, _ := dispatchClaimRequest(t, env, agent, "claim-first")
+	const cancel = "UPDATE vela.agent_requests SET cancel_requested_at = clock_timestamp() WHERE id = $1"
+	env.exec(t, cancel, first.ID)
+	if _, err := env.db.ClaimDispatch(ctx, first, binding, "", time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("claim after cancel intent: %v", err)
+	}
+	claim, err := env.db.ClaimDispatch(ctx, second, binding, "", time.Minute)
+	if err != nil || claim.Epoch != -1 {
+		t.Fatalf("shared claim: %+v, %v", claim, err)
+	}
+	env.exec(t, cancel, second.ID)
+	if ok, err := env.db.UpdateClaimedDispatch(ctx, claim, 0); err != nil || ok {
+		t.Fatalf("start Submit after intent: %t, %v", ok, err)
+	}
+	if rows, err := env.db.SettleQueuedCancellations(ctx, 2); err != nil || len(rows) != 1 {
+		t.Fatalf("only unclaimed request should settle: %+v, %v", rows, err)
+	}
+	if ok, err := env.db.ReleaseDispatchClaim(ctx, claim); err != nil || !ok {
+		t.Fatalf("release before Submit: %t, %v", ok, err)
+	}
+	if rows, err := env.db.SettleQueuedCancellations(ctx, 2); err != nil || len(rows) != 1 {
+		t.Fatalf("released request should settle: %+v, %v", rows, err)
+	}
+}
+
+func TestSharedDispatchClaimRestart(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	ctx := env.ctx
+	agent := registerAgentWithPolicy(t, env.server.URL, "integration", "shared-replay", "shared")
+	request, binding := dispatchClaimRequest(t, env, agent, "lost-response")
+	claim, err := env.db.ClaimDispatch(ctx, request, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := env.db.RenewDispatchClaim(ctx, claim, 2*time.Minute)
+	if err != nil || !renewed.ExpiresAt.After(claim.ExpiresAt) || renewed.Owner != claim.Owner || renewed.Epoch != -1 {
+		t.Fatalf("renew: %+v, %v", renewed, err)
+	}
+	if ok, err := env.db.UpdateClaimedDispatch(ctx, renewed, 0); err != nil || !ok {
+		t.Fatalf("record possible Submit: %t, %v", ok, err)
+	}
+	env.exec(t, "UPDATE vela.agent_requests SET cancel_requested_at = clock_timestamp() WHERE id = $1", request.ID)
+	env.db.Close()
+	db, err := store.Open(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ClaimDispatchReplay(ctx, time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("reclaim live lease after restart: %v", err)
+	}
+	env.exec(t, "UPDATE vela.dispatch_claims SET expires_at = clock_timestamp() WHERE request_id = $1", request.ID)
+	if rows, err := db.SettleQueuedCancellations(ctx, 1); err != nil || len(rows) != 0 {
+		t.Fatalf("settled uncertain Submit: %+v, %v", rows, err)
+	}
+	if _, err := db.RenewDispatchClaim(ctx, renewed, time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("renew expired lease: %v", err)
+	}
+	replay, err := db.ClaimDispatchReplay(ctx, time.Minute)
+	if err != nil || replay.Owner == claim.Owner || replay.Epoch != -1 || replay.RequestID != request.ID || replay.BindingID != binding.ID {
+		t.Fatalf("reclaim: %+v, %v", replay, err)
+	}
+	wrongBinding, wrongEpoch := replay, replay
+	wrongBinding.BindingID = uuid.New()
+	wrongEpoch.Epoch = 0
+	for _, stale := range []store.DispatchClaim{renewed, wrongBinding, wrongEpoch} {
+		assertRejectedDispatchClaim(t, ctx, db, stale)
+	}
+	if ok, err := db.DispatchClaimCurrent(ctx, replay); err != nil || !ok {
+		t.Fatalf("replay with cancel intent: %t, %v", ok, err)
+	}
+	if ok, err := db.UpdateClaimedDispatch(ctx, replay, 42); err != nil || !ok {
+		t.Fatalf("replay admission: %t, %v", ok, err)
+	}
+	row, err := db.GetRequestByID(ctx, request.ID)
+	if err != nil || row.Status != "admitted" || row.ActorSubmissionID == nil || *row.ActorSubmissionID != 42 || row.CancelRequestedAt == nil {
+		t.Fatalf("admission lost cancellation: %+v, %v", row, err)
+	}
+}
+
+func assertRejectedDispatchClaim(t *testing.T, ctx context.Context, db *store.Store, c store.DispatchClaim) {
+	t.Helper()
+	if ok, err := db.DispatchClaimCurrent(ctx, c); err != nil || ok {
+		t.Fatalf("stale claim current: %t, %v", ok, err)
+	}
+	if _, err := db.RenewDispatchClaim(ctx, c, time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("stale renewal: %v", err)
+	}
+	if ok, err := db.UpdateClaimedDispatch(ctx, c, 41); err != nil || ok {
+		t.Fatalf("stale admission: %t, %v", ok, err)
+	}
+	if ok, err := db.ReleaseDispatchClaim(ctx, c); err != nil || ok {
+		t.Fatalf("stale release: %t, %v", ok, err)
+	}
+}
+
+func TestSharedDispatchClaimOriginalBinding(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	ctx := env.ctx
+	agent := registerAgentWithPolicy(t, env.server.URL, "integration", "shared-original", "shared")
+	other := registerAgentWithPolicy(t, env.server.URL, "integration", "shared-other", "shared")
+	request, binding := dispatchClaimRequest(t, env, agent, "original")
+	wrong := request
+	wrong.BindingID = other.Binding.ID
+	if _, err := env.db.ClaimDispatch(ctx, wrong, other.Binding, "", time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("claimed another binding: %v", err)
+	}
+	claim, err := env.db.ClaimDispatch(ctx, request, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := env.db.UpdateClaimedDispatch(ctx, claim, 0); err != nil || !ok {
+		t.Fatalf("record possible Submit: %t, %v", ok, err)
+	}
+	// Even matching owner credentials cannot authorize a claim detached from the request.
+	env.exec(t, "UPDATE vela.dispatch_claims SET binding_id = $2 WHERE request_id = $1", request.ID, other.Binding.ID)
+	claim.BindingID = other.Binding.ID
+	assertRejectedDispatchClaim(t, ctx, env.db, claim)
+	env.exec(t, "UPDATE vela.dispatch_claims SET expires_at = clock_timestamp() WHERE request_id = $1", request.ID)
+	if _, err := env.db.ClaimDispatchReplay(ctx, time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("reclaimed mismatched binding: %v", err)
+	}
+}
+
+func TestSharedDispatchClaimEmergencyCutoff(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	ctx := env.ctx
+	agent := registerAgentWithPolicy(t, env.server.URL, "integration", "shared-cutoff", "shared")
+	request, binding := dispatchClaimRequest(t, env, agent, "before-cutoff")
+	other, _ := dispatchClaimRequest(t, env, agent, "never-claimed")
+	claim, err := env.db.ClaimDispatch(ctx, request, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.exec(t, "UPDATE vela.tenants SET kill_cutoff = clock_timestamp() WHERE id = $1", request.TenantID)
+	if _, err := env.db.ClaimDispatch(ctx, other, binding, "", time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("claim past cutoff: %v", err)
+	}
+	if ok, err := env.db.DispatchClaimCurrent(ctx, claim); err != nil || ok {
+		t.Fatalf("claim current past cutoff: %t, %v", ok, err)
+	}
+	if _, err := env.db.RenewDispatchClaim(ctx, claim, time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("renew past cutoff: %v", err)
+	}
 }

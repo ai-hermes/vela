@@ -17,12 +17,12 @@ type DispatchClaim struct {
 	RequestID uuid.UUID
 	BindingID uuid.UUID
 	Owner     uuid.UUID
-	Epoch     int64
+	Epoch     int64 // -1 for shared claims, nonnegative aggregate fence epoch for dedicated claims.
 	ExpiresAt time.Time
 	Config    *domain.ConfigReference
 }
 
-// ClaimDispatch authorizes a queued request against its pinned dedicated binding.
+// ClaimDispatch authorizes a queued request against its pinned binding.
 // A prior claim remains exclusive even after expiration, pending reconciliation.
 func (s *Store) ClaimDispatch(ctx context.Context, request domain.Request, binding domain.Binding,
 	deployedVersion string, ttl time.Duration) (DispatchClaim, error) {
@@ -31,7 +31,7 @@ func (s *Store) ClaimDispatch(ctx context.Context, request domain.Request, bindi
 	if err != nil {
 		return claim, err
 	}
-	if binding.AggregateID == "" || binding.ID != request.BindingID {
+	if binding.ID != request.BindingID {
 		return claim, domain.ErrAggregateStateChanged
 	}
 
@@ -40,19 +40,25 @@ func (s *Store) ClaimDispatch(ctx context.Context, request domain.Request, bindi
 		return claim, fmt.Errorf("begin dispatch claim: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var state string
-	err = tx.QueryRow(ctx, `SELECT state, config_fence_epoch FROM vela.aggregate_bindings
+	if binding.AggregateID == "" {
+		// P4a can lock and check the binding's assignment here, before admission.
+		// Routine assignment leases do not change a shared dispatch epoch.
+		claim.Epoch = -1
+	} else {
+		var state string
+		err = tx.QueryRow(ctx, `SELECT state, config_fence_epoch FROM vela.aggregate_bindings
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_id = $4
 FOR NO KEY UPDATE`, request.TenantID, request.AgentID, binding.AggregateID, binding.ID).Scan(&state, &claim.Epoch)
-	if err != nil {
-		return DispatchClaim{}, fmt.Errorf("lock aggregate for dispatch: %w", err)
-	}
-	switch state {
-	case "config_switching":
-		return DispatchClaim{}, domain.ErrAggregateConfigSwitching
-	case "active", "suspended":
-	default:
-		return DispatchClaim{}, domain.ErrAggregateStateChanged
+		if err != nil {
+			return DispatchClaim{}, fmt.Errorf("lock aggregate for dispatch: %w", err)
+		}
+		switch state {
+		case "config_switching":
+			return DispatchClaim{}, domain.ErrAggregateConfigSwitching
+		case "active", "suspended":
+		default:
+			return DispatchClaim{}, domain.ErrAggregateStateChanged
+		}
 	}
 	gate, err := readBindingConfigGate(ctx, tx, binding.ID)
 	if err != nil {
@@ -81,12 +87,15 @@ FOR SHARE`, binding.ID, binding.ActorUID, claim.Config.Digest).Scan(&mounted)
 	err = tx.QueryRow(ctx, `INSERT INTO vela.dispatch_claims (request_id, binding_id, owner, fence_epoch, expires_at)
 SELECT r.id, r.binding_id, $3, $4, clock_timestamp() + ($5::bigint * interval '1 microsecond')
 FROM vela.agent_requests r JOIN vela.tenants t ON t.id = r.tenant_id CROSS JOIN vela.global_kill_switch g
-WHERE r.id = $1 AND r.binding_id = $2 AND r.status = 'queued' AND r.cancel_requested_at IS NULL
+JOIN vela.actor_bindings b ON b.id = r.binding_id
+WHERE r.id = $1 AND r.binding_id = $2 AND r.tenant_id = $6 AND r.agent_id = $7
+  AND (b.aggregate_id IS NULL) = ($4::bigint = -1)
+  AND r.status = 'queued' AND r.cancel_requested_at IS NULL
   AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true)
   AND (r.dispatch_next_attempt_at IS NULL OR r.dispatch_next_attempt_at <= clock_timestamp())
 FOR NO KEY UPDATE OF r
 ON CONFLICT (request_id) DO NOTHING
-RETURNING expires_at`, claim.RequestID, claim.BindingID, claim.Owner, claim.Epoch, micros).Scan(&claim.ExpiresAt)
+RETURNING expires_at`, claim.RequestID, claim.BindingID, claim.Owner, claim.Epoch, micros, request.TenantID, request.AgentID).Scan(&claim.ExpiresAt)
 	if err != nil {
 		return DispatchClaim{}, fmt.Errorf("persist dispatch claim: %w", err)
 	}
@@ -97,33 +106,54 @@ RETURNING expires_at`, claim.RequestID, claim.BindingID, claim.Owner, claim.Epoc
 }
 
 const dispatchOwnership = `c.request_id = $1 AND c.binding_id = $2 AND c.owner = $3 AND c.fence_epoch = $4
-  AND c.expires_at > clock_timestamp() AND a.active_binding_id = c.binding_id`
+  AND c.expires_at > clock_timestamp()`
+
+const currentDispatch = dispatchOwnership + `
+  AND (c.fence_epoch = -1 OR EXISTS (
+    SELECT FROM vela.aggregate_bindings a WHERE a.active_binding_id = c.binding_id
+      AND a.config_fence_epoch = c.fence_epoch AND a.state IN ('active', 'suspended', 'config_switching')))
+  AND EXISTS (SELECT FROM vela.agent_requests r JOIN vela.tenants t ON t.id = r.tenant_id, vela.global_kill_switch g
+    WHERE r.id = c.request_id AND r.binding_id = c.binding_id AND r.status = 'queued'
+    AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true))`
 
 func (s *Store) DispatchClaimCurrent(ctx context.Context, c DispatchClaim) (valid bool, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM vela.dispatch_claims c, vela.aggregate_bindings a
-WHERE `+dispatchOwnership+` AND a.config_fence_epoch = c.fence_epoch
-AND a.state IN ('active', 'suspended', 'config_switching')
-AND EXISTS (SELECT FROM vela.agent_requests r JOIN vela.tenants t ON t.id = r.tenant_id, vela.global_kill_switch g
-    WHERE r.id = c.request_id AND r.status = 'queued'
-    AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true)))`,
+	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM vela.dispatch_claims c WHERE `+currentDispatch+`)`,
 		c.RequestID, c.BindingID, c.Owner, c.Epoch).Scan(&valid)
 	return
+}
+
+// RenewDispatchClaim returns the new database deadline or pgx.ErrNoRows for a stale owner.
+func (s *Store) RenewDispatchClaim(ctx context.Context, c DispatchClaim, ttl time.Duration) (DispatchClaim, error) {
+	micros, err := leaseMicros(ttl)
+	if err != nil {
+		return DispatchClaim{}, err
+	}
+	err = s.pool.QueryRow(ctx, `UPDATE vela.dispatch_claims c
+SET expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond')
+WHERE `+currentDispatch+` RETURNING expires_at`, c.RequestID, c.BindingID, c.Owner, c.Epoch, micros).Scan(&c.ExpiresAt)
+	if err != nil {
+		return DispatchClaim{}, fmt.Errorf("renew dispatch claim: %w", err)
+	}
+	return c, nil
 }
 
 // UpdateClaimedDispatch records a possible Submit before the RPC (submissionID zero),
 // or atomically commits its admission and releases the claim after a response.
 func (s *Store) UpdateClaimedDispatch(ctx context.Context, c DispatchClaim, submissionID int64) (updated bool, err error) {
 	err = s.pool.QueryRow(ctx, `WITH owned AS MATERIALIZED (
-    SELECT c.request_id FROM vela.dispatch_claims c, vela.aggregate_bindings a WHERE `+dispatchOwnership+`
-    AND ((a.state IN ('active', 'suspended') AND a.config_fence_epoch = c.fence_epoch)
-      OR ($5::bigint > 0 AND a.state = 'config_switching' AND a.config_fence_epoch >= c.fence_epoch))
-    FOR NO KEY UPDATE OF a
+    SELECT c.request_id FROM vela.dispatch_claims c WHERE `+dispatchOwnership+`
+    AND (c.fence_epoch = -1 OR EXISTS (
+      SELECT FROM vela.aggregate_bindings a WHERE a.active_binding_id = c.binding_id
+        AND ((a.state IN ('active', 'suspended') AND a.config_fence_epoch = c.fence_epoch)
+          OR ($5::bigint > 0 AND a.state = 'config_switching' AND a.config_fence_epoch >= c.fence_epoch))
+      FOR NO KEY UPDATE OF a))
+    FOR NO KEY UPDATE OF c
 ), changed AS (
     UPDATE vela.agent_requests r SET dedicated_dispatch_started = true,
       actor_submission_id = NULLIF($5, 0), status = CASE WHEN $5 > 0 THEN 'admitted' ELSE r.status END,
       admitted_at = CASE WHEN $5 > 0 THEN COALESCE(r.admitted_at, clock_timestamp()) ELSE r.admitted_at END,
       last_error = CASE WHEN $5 > 0 THEN NULL ELSE r.last_error END, updated_at = clock_timestamp()
-    FROM owned WHERE r.id = owned.request_id AND r.status = 'queued'
+    FROM owned WHERE r.id = owned.request_id AND r.binding_id = $2 AND r.status = 'queued'
       AND ($5 > 0 OR r.cancel_requested_at IS NULL)
     RETURNING r.id
 ), released AS (
@@ -138,36 +168,46 @@ func (s *Store) UpdateClaimedDispatch(ctx context.Context, c DispatchClaim, subm
 
 func (s *Store) ClaimDispatchReplay(ctx context.Context, ttl time.Duration) (DispatchClaim, error) {
 	c := DispatchClaim{Owner: uuid.New()}
-	_, err := s.pool.Exec(ctx, `DELETE FROM vela.dispatch_claims WHERE request_id IN (
+	micros, err := leaseMicros(ttl)
+	if err != nil {
+		return c, err
+	}
+	_, err = s.pool.Exec(ctx, `DELETE FROM vela.dispatch_claims WHERE request_id IN (
     SELECT r.id FROM vela.dispatch_claims c JOIN vela.agent_requests r ON r.id = c.request_id
-    WHERE c.expires_at <= clock_timestamp() AND (r.status <> 'queued' OR NOT r.dedicated_dispatch_started)
-    LIMIT 100
+    WHERE r.binding_id = c.binding_id AND c.expires_at <= clock_timestamp()
+      AND (r.status <> 'queued' OR NOT r.dedicated_dispatch_started)
+    LIMIT 100 FOR NO KEY UPDATE OF r, c SKIP LOCKED
 ) AND expires_at <= clock_timestamp()`)
 	if err != nil {
 		return c, err
 	}
 	err = s.pool.QueryRow(ctx, `WITH candidate AS MATERIALIZED (
-    SELECT c.request_id, a.config_fence_epoch FROM vela.dispatch_claims c
-    JOIN vela.agent_requests r ON r.id = c.request_id JOIN vela.aggregate_bindings a ON a.active_binding_id = c.binding_id
+    SELECT c.request_id, COALESCE(a.config_fence_epoch, -1) AS epoch FROM vela.dispatch_claims c
+    JOIN vela.agent_requests r ON r.id = c.request_id AND r.binding_id = c.binding_id
     JOIN vela.tenants t ON t.id = r.tenant_id CROSS JOIN vela.global_kill_switch g
+    LEFT JOIN LATERAL (
+      SELECT config_fence_epoch FROM vela.aggregate_bindings
+      WHERE active_binding_id = c.binding_id AND c.fence_epoch <> -1
+        AND state IN ('active', 'config_switching') AND switch_kind IS DISTINCT FROM 'recover'
+      FOR NO KEY UPDATE SKIP LOCKED
+    ) a ON true
     WHERE c.expires_at <= clock_timestamp() AND r.status = 'queued' AND r.dedicated_dispatch_started
-      AND a.state IN ('active', 'config_switching')
-      AND a.switch_kind IS DISTINCT FROM 'recover'
+      AND (c.fence_epoch = -1 OR a.config_fence_epoch IS NOT NULL)
       AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true)
-    ORDER BY c.expires_at LIMIT 1 FOR NO KEY UPDATE OF a SKIP LOCKED
-) UPDATE vela.dispatch_claims c SET owner = $1, fence_epoch = a.config_fence_epoch,
+    ORDER BY c.expires_at LIMIT 1 FOR NO KEY UPDATE OF r, c SKIP LOCKED
+) UPDATE vela.dispatch_claims c SET owner = $1, fence_epoch = a.epoch,
     expires_at = clock_timestamp() + ($2::bigint * interval '1 microsecond')
 FROM candidate a WHERE c.request_id = a.request_id AND c.expires_at <= clock_timestamp()
-RETURNING c.request_id, c.binding_id, c.fence_epoch, c.expires_at`, c.Owner, ttl.Microseconds()).
+RETURNING c.request_id, c.binding_id, c.fence_epoch, c.expires_at`, c.Owner, micros).
 		Scan(&c.RequestID, &c.BindingID, &c.Epoch, &c.ExpiresAt)
 	return c, err
 }
 
 // ReleaseDispatchClaim is for an owner whose dispatch outcome is known.
 func (s *Store) ReleaseDispatchClaim(ctx context.Context, claim DispatchClaim) (bool, error) {
-	rows, err := s.pool.Exec(ctx, `DELETE FROM vela.dispatch_claims
-WHERE request_id = $1 AND binding_id = $2 AND owner = $3 AND fence_epoch = $4
-  AND expires_at > clock_timestamp()`, claim.RequestID, claim.BindingID, claim.Owner, claim.Epoch)
+	rows, err := s.pool.Exec(ctx, `DELETE FROM vela.dispatch_claims c
+WHERE `+dispatchOwnership+` AND EXISTS (
+  SELECT FROM vela.agent_requests r WHERE r.id = c.request_id AND r.binding_id = c.binding_id)`, claim.RequestID, claim.BindingID, claim.Owner, claim.Epoch)
 	if err != nil {
 		return false, fmt.Errorf("release dispatch claim: %w", err)
 	}
