@@ -51,6 +51,8 @@ type ActorConfigAssignment struct {
 	LastError       *string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+
+	SharedSwitchTarget *SharedConfigSwitchTarget
 }
 
 type AssignmentLease struct {
@@ -216,7 +218,7 @@ SET status = $6, blocked_reason = $7, retry_at = $8, last_error = $9,
     lease_expires_at = CASE WHEN $6 = 'retired' THEN NULL ELSE lease_expires_at END,
     updated_at = clock_timestamp()
 FROM binding
-WHERE `+assignmentLeaseGuard+` AND status = $5
+WHERE `+assignmentLeaseGuard+` AND status = $5 AND shared_switch_target IS NULL
   AND ($6 <> 'applying' OR retry_at IS NULL OR retry_at <= clock_timestamp())
   AND (NOT binding.shared OR CASE
     WHEN $6 = 'applying' THEN EXISTS (
