@@ -40,6 +40,14 @@ var ErrHarnessConflict = errors.New("actor harness does not match the requested 
 // was created. Callers must re-verify the bundle and mount before retrying.
 var ErrConfigMismatch = errors.New("actor config mismatch")
 
+// ErrModelNotAvailable means POST /submissions answered 400 model not
+// available for a new admission. No submission was created.
+var ErrModelNotAvailable = errors.New("actor model not available")
+
+// ErrInvalidModel means POST /submissions answered 400 invalid model for a
+// new admission. No submission was created.
+var ErrInvalidModel = errors.New("actor rejected invalid model")
+
 var ErrPinnedIdentityMismatch = errors.New("actor identity does not match pinned binding")
 
 // ErrCapabilitiesUnavailable means /capabilities could not be read (non-200,
@@ -266,15 +274,6 @@ func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, e
 			input.Config = nil
 		}
 	}
-	if input.Model != nil {
-		capabilities, err := c.Capabilities(ctx)
-		if err != nil {
-			return Submission{}, err
-		}
-		if !capabilities.Features.ModelSelection {
-			input.Model = nil
-		}
-	}
 	body, err := json.Marshal(input)
 	if err != nil {
 		return Submission{}, err
@@ -291,13 +290,22 @@ func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, e
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusAccepted {
-		if response.StatusCode == http.StatusConflict {
-			var payload struct {
-				Error string `json:"error"`
-			}
-			if json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&payload) == nil &&
-				strings.TrimSpace(payload.Error) == "config mismatch" {
-				return Submission{}, fmt.Errorf("%w: %s", ErrConfigMismatch, strings.TrimSpace(payload.Error))
+		var payload struct {
+			Error string `json:"error"`
+		}
+		errText := ""
+		if json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&payload) == nil {
+			errText = strings.TrimSpace(payload.Error)
+		}
+		if response.StatusCode == http.StatusConflict && errText == "config mismatch" {
+			return Submission{}, fmt.Errorf("%w: %s", ErrConfigMismatch, errText)
+		}
+		if response.StatusCode == http.StatusBadRequest {
+			switch errText {
+			case "model not available":
+				return Submission{}, fmt.Errorf("%w: %s", ErrModelNotAvailable, errText)
+			case "invalid model":
+				return Submission{}, fmt.Errorf("%w: %s", ErrInvalidModel, errText)
 			}
 		}
 		return Submission{}, fmt.Errorf("actor admission returned %d", response.StatusCode)

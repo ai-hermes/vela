@@ -550,11 +550,14 @@ func TestDispatcherFailsToolCallPinnedRequestBeforeSubmit(t *testing.T) {
 
 type capabilitiesActorStub struct {
 	actorStub
-	capabilities actor.Capabilities
+	capabilities    actor.Capabilities
+	capabilityErr   error
+	capabilityCalls int
 }
 
 func (a *capabilitiesActorStub) Capabilities(context.Context) (actor.Capabilities, error) {
-	return a.capabilities, nil
+	a.capabilityCalls++
+	return a.capabilities, a.capabilityErr
 }
 
 type deduplicatingActor struct {
