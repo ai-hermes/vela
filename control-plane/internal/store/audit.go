@@ -39,6 +39,10 @@ func EnqueueAuditEvent(ctx context.Context, tx pgx.Tx, sourceID string, event Au
 }
 
 func (s *Store) enqueueAdminAudit(ctx context.Context, tx pgx.Tx, tenantID, event, result, principal string, attrs map[string]any) error {
+	return s.enqueueAdminAuditWithSource(ctx, tx, event+":"+uuid.NewString(), tenantID, event, result, principal, attrs)
+}
+
+func (s *Store) enqueueAdminAuditWithSource(ctx context.Context, tx pgx.Tx, sourceID, tenantID, event, result, principal string, attrs map[string]any) error {
 	if attrs == nil {
 		attrs = make(map[string]any)
 	}
@@ -49,7 +53,7 @@ func (s *Store) enqueueAdminAudit(ctx context.Context, tx pgx.Tx, tenantID, even
 	if tenantID != "" {
 		entry.TenantID = &tenantID
 	}
-	return s.enqueueBusinessAudit(ctx, tx, event+":"+uuid.NewString(), entry, attrs)
+	return s.enqueueBusinessAudit(ctx, tx, sourceID, entry, attrs)
 }
 
 func (s *Store) enqueueBusinessAudit(ctx context.Context, tx pgx.Tx, sourceID string, entry AuditEvent, attrs map[string]any) error {
@@ -74,17 +78,64 @@ func (s *Store) reportBusinessAuditFailure(event string) {
 // business change. The caller must establish tenant ownership first, or pass
 // an empty tenant ID for a platform operation.
 func (s *Store) RecordAdminAuditFailure(ctx context.Context, tenantID, event, principal string, attrs map[string]any) {
+	s.recordAuditFailure(ctx, event, func(tx pgx.Tx) error {
+		return s.enqueueAdminAudit(ctx, tx, tenantID, event, audit.ResultFailure, principal, attrs)
+	})
+}
+
+func (s *Store) recordAuditFailure(ctx context.Context, event string, enqueue func(pgx.Tx) error) {
 	if !s.businessAudit {
 		return
 	}
 	var enqueueErr error
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		enqueueErr = s.enqueueAdminAudit(ctx, tx, tenantID, event, audit.ResultFailure, principal, attrs)
+		enqueueErr = enqueue(tx)
 		return enqueueErr
 	})
 	if err != nil && enqueueErr == nil {
 		s.reportBusinessAuditFailure(event)
 	}
+}
+
+const auditEventConfigBundlePublish = "config_bundle.publish"
+
+type ConfigBundleSkillLicenseAudit struct {
+	AgentID   uuid.UUID
+	Ref       domain.ConfigReference
+	Decisions []domain.SkillLicenseAuditDecision
+}
+
+func SkillLicenseAuditAttrs(agentID uuid.UUID, ref domain.ConfigReference, decisions []domain.SkillLicenseAuditDecision) map[string]any {
+	attrs := map[string]any{"agentId": agentID, "revisionId": ref.RevisionID}
+	if len(decisions) > 0 {
+		attrs["configDigest"] = ref.Digest
+		attrs["skillLicenseDecisions"] = decisions
+	}
+	return attrs
+}
+
+func (s *Store) enqueueConfigBundleLicenseAudit(ctx context.Context, tx pgx.Tx, tenantID, source, result string, evidence ConfigBundleSkillLicenseAudit) error {
+	entry := AuditEvent{TenantID: &tenantID, Event: auditEventConfigBundlePublish, Result: result, Actor: "system"}
+	return s.enqueueBusinessAudit(ctx, tx, entry.Event+":"+source, entry,
+		SkillLicenseAuditAttrs(evidence.AgentID, evidence.Ref, evidence.Decisions))
+}
+
+// RecordConfigBundleLicenseDenial records a declined background publication.
+func (s *Store) RecordConfigBundleLicenseDenial(ctx context.Context, tenantID string, evidence ConfigBundleSkillLicenseAudit) {
+	if !s.businessAudit || len(evidence.Decisions) == 0 {
+		return
+	}
+	denial := evidence.Decisions[len(evidence.Decisions)-1]
+	if denial.Decision != "deny" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	source := fmt.Sprintf("denied:%q:%s:%q:%s:%q:%s:%s", tenantID, evidence.AgentID,
+		evidence.Ref.RevisionID, evidence.Ref.Digest, denial.Image, denial.PolicyVersion, denial.ReasonCode)
+	s.recordAuditFailure(ctx, auditEventConfigBundlePublish, func(tx pgx.Tx) error {
+		return s.enqueueConfigBundleLicenseAudit(ctx, tx, tenantID, source, audit.ResultFailure, evidence)
+	})
 }
 
 func auditCreatedAt(now time.Time, previous *time.Time) time.Time {

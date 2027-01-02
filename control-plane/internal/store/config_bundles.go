@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/jackc/pgx/v5"
@@ -108,10 +109,35 @@ func (s *Store) RenewConfigBundle(ctx context.Context, lease ConfigBundleLease, 
 }
 
 func (s *Store) MarkConfigBundleReady(ctx context.Context, lease ConfigBundleLease, repository, blobDigest, manifestDigest string, size int64) error {
+	return s.markConfigBundleReady(ctx, s.queries, lease, repository, blobDigest, manifestDigest, size)
+}
+
+// MarkConfigBundleReadyWithLicenseAudit commits the background publication's
+// license decision with the ready marker. The lease owner is unique per push.
+func (s *Store) MarkConfigBundleReadyWithLicenseAudit(ctx context.Context, lease ConfigBundleLease, repository, blobDigest, manifestDigest string, size int64, evidence ConfigBundleSkillLicenseAudit) error {
+	if !s.businessAudit {
+		return s.MarkConfigBundleReady(ctx, lease, repository, blobDigest, manifestDigest, size)
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM vela.config_bundles
+			WHERE tenant_id = $1 AND content_key = $2 FOR UPDATE`, lease.TenantID, lease.ContentKey).Scan(&status); err != nil {
+			return bundleUpdated("lock config bundle for audit", false, err)
+		}
+		err := s.markConfigBundleReady(ctx, s.queries.WithTx(tx), lease, repository, blobDigest, manifestDigest, size)
+		// A ready row may be the outcome of another worker's lease.
+		if err != nil || status == "ready" {
+			return err
+		}
+		return s.enqueueConfigBundleLicenseAudit(ctx, tx, lease.TenantID, "ready:"+lease.Owner, audit.ResultSuccess, evidence)
+	})
+}
+
+func (s *Store) markConfigBundleReady(ctx context.Context, q *db.Queries, lease ConfigBundleLease, repository, blobDigest, manifestDigest string, size int64) error {
 	if repository == "" || blobDigest == "" || manifestDigest == "" || size <= 0 {
 		return fmt.Errorf("%w: incomplete config bundle registry metadata", domain.ErrInvalidConfig)
 	}
-	outcome, err := s.queries.MarkConfigBundleReady(ctx, db.MarkConfigBundleReadyParams{
+	outcome, err := q.MarkConfigBundleReady(ctx, db.MarkConfigBundleReadyParams{
 		TenantID: lease.TenantID, ContentKey: lease.ContentKey, Owner: lease.Owner, Attempt: lease.Attempt,
 		Repository: repository, BlobDigest: blobDigest, Manifest: manifestDigest, Size: size,
 	})
