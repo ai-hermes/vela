@@ -28,6 +28,7 @@ import {
   DEFAULT_AGGREGATE_ID,
   IDEMPOTENCY_KEY_MAX_CHARS,
   INPUT_PAYLOAD_MAX_BYTES,
+  MODEL_SELECTION_ERROR_UNAVAILABLE,
   isValidAggregateId,
   validateConfigRef,
   type CancelRequest,
@@ -452,7 +453,13 @@ const server = createServer(async (req, res) => {
         }
         const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
-        const { tenantId, agentId, runBudget, config, toolCallPolicy } = input as Record<string, unknown>;
+        const { tenantId, agentId, runBudget, config, toolCallPolicy, model } = input as Record<string, unknown>;
+        const adapter = readyAdapter();
+        // §7.6: only a runtime that declares modelSelection receives `model`. An undeclared
+        // runtime is never allowed to silently ignore it and answer with another model.
+        if (model !== undefined && adapter.capabilities().features.modelSelection !== true) {
+          throw new HttpError(400, MODEL_SELECTION_ERROR_UNAVAILABLE);
+        }
         const request = {
           requestId: input.requestId,
           prompt: input.prompt,
@@ -461,8 +468,8 @@ const server = createServer(async (req, res) => {
           ...(agentId === undefined ? {} : { agentId }),
           ...(runBudget === undefined ? {} : { runBudget }),
           ...(toolCallPolicy === undefined ? {} : { toolCallPolicy }),
+          ...(model === undefined ? {} : { model }),
         };
-        const adapter = readyAdapter();
         if (toolCallPolicy !== undefined && adapter.deferToolCallPolicyValidation !== true) {
           throw new HttpError(400, TOOL_CALL_POLICY_UNSUPPORTED);
         }

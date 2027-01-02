@@ -124,7 +124,7 @@ test("createAdapterFromEnv: default is pi-durable with the v2 capabilities", asy
   assert.deepEqual(created.capabilities(), {
     protocolVersion: "2",
     harness: "pi-durable",
-    features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true },
+    features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true, modelSelection: true },
   });
 });
 
@@ -138,7 +138,7 @@ test("createAdapterFromEnv: pi-durable pending capabilities follow VELA_DURABLE_
   assert.deepEqual(defaultOff.capabilities(), {
     protocolVersion: "2",
     harness: "pi-durable",
-    features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true },
+    features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true, modelSelection: true },
   });
 
   const explicitOff = await createAdapterFromEnv({

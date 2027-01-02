@@ -115,7 +115,7 @@ test("GET /capabilities: auth, exact frozen v1 shape", { timeout: 30000 }, async
     assert.deepEqual(capabilities, {
       protocolVersion: "2",
       harness: "pi-durable",
-      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true },
+      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true, modelSelection: true },
     });
   } finally { await actor.stop(); }
 });
