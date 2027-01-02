@@ -84,6 +84,10 @@ WHERE binding_id = $1`, b.ID, old.Digest)
 	plan := takeLease("first-switch-owner")
 	_, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, old.Digest, target)
 	wantErr(err, domain.ErrAggregateStateChanged)
+	incomplete := target
+	incomplete.Mount.Digests = []string{next.Digest}
+	_, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, incomplete)
+	wantErr(err, domain.ErrAggregateStateChanged)
 	original, err := db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, target)
 	check(err)
 	if original.Epoch != plan.Epoch+1 {
@@ -159,15 +163,18 @@ WHERE binding_id = $1`, b.ID, old.Digest)
 	}
 	oldClaim, err := db.ClaimOptedInSharedDispatch(ctx, oldQueued, b, version, time.Minute)
 	check(err)
-	if ok, err := db.ReleaseDispatchClaim(ctx, oldClaim); err != nil || !ok {
-		t.Fatalf("release old digest dispatch after recovery: %t, %v", ok, err)
+	if ok, err := db.UpdateClaimedDispatch(ctx, oldClaim, 42); err != nil || !ok {
+		t.Fatalf("admit old digest request after recovery: %t, %v", ok, err)
 	}
 	_, err = db.ClaimOptedInSharedDispatch(ctx, newQueued, b, version, time.Minute)
 	wantErr(err, store.ErrDispatchConfigNotMounted)
 	_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET retry_at = clock_timestamp() WHERE binding_id = $1`, b.ID)
 	check(err)
 
-	recovery, err = db.ClaimSharedConfigSwitch(ctx, b, takeLease("retry-owner"), time.Minute, next.Digest, target)
+	retryPlan := takeLease("retry-owner")
+	_, err = db.ClaimSharedConfigSwitch(ctx, b, retryPlan, time.Minute, next.Digest, incomplete)
+	wantErr(err, domain.ErrAggregateStateChanged)
+	recovery, err = db.ClaimSharedConfigSwitch(ctx, b, retryPlan, time.Minute, next.Digest, target)
 	check(err)
 	advance(recovery)
 	check(db.AdvanceSharedConfigSwitch(ctx, recovery, "updating", "updated"))
