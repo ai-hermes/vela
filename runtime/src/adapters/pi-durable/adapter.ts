@@ -116,6 +116,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
     const capabilities = buildCapabilities(PROTOCOL_HARNESS, {
       durablePending: this.input !== undefined,
       artifacts: true,
+      modelSelection: true,
     });
     capabilities.features.configRevision = this.configMode;
     if (this.toolAuditEnabled) capabilities.features.toolAuditJournal = true;
@@ -160,6 +161,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
         { tenantId: input.tenantId, agentId: input.agentId },
         input.runBudget,
         input.toolCallPolicy,
+        input.model,
       );
       // Durable admission only; the envelope answers `202` with the submission id.
       return { submissionId: result.submissionId, status: "placed" };

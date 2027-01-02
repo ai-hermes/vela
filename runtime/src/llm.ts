@@ -13,6 +13,7 @@ import {
   agentGatewayModels,
   installAgentGateway,
 } from "./agentgateway.js";
+import type { ModelRef } from "./protocol.js";
 
 /** Local deterministic model: no credentials, no egress, used by tests and demos. */
 export const DETERMINISTIC_PROVIDER = "vela";
@@ -176,6 +177,60 @@ export function assertModelCredentials(model: { provider: string; modelId: strin
   }
 }
 
+/** Wire `ModelRef` (`{provider,id}`) from a pi-ai/pi-durable model reference. */
+export function toModelRef(model: { provider: string; modelId: string }): ModelRef {
+  return { provider: model.provider, id: model.modelId };
+}
+
+/** pi-ai/pi-durable model reference (`{provider,modelId}`) from a wire `ModelRef`. */
+export function toPiModelRef(model: ModelRef): { provider: string; modelId: string } {
+  return { provider: model.provider, modelId: model.id };
+}
+
+/**
+ * Models this runtime can actually serve with the current credentials. Used to validate a
+ * per-submission `model` on admission (§7.6): an unavailable model is a loud `400` and never
+ * silently falls back to the deployment default.
+ */
+export function availableModels(): ModelRef[] {
+  const generic = genericProvider();
+  if (generic !== undefined) {
+    const models: ModelRef[] = [];
+    if (trimmed("VELA_LLM_API_KEY")) {
+      models.push({ provider: generic.provider, id: generic.modelId });
+      // Test-only second model on the same endpoint, so per-submission switching can be
+      // exercised end to end against one local mock (see `installConfiguredProviders`).
+      const extra = trimmed("VELA_TEST_LLM_EXTRA_MODEL_ID");
+      if (extra) models.push({ provider: generic.provider, id: extra });
+    }
+    // The production catalog always registers AgentGateway; it is usable when its key exists.
+    if (trimmed("AGENTGATEWAY_API_KEY")) {
+      models.push(...agentGatewayModels.map((model) => ({ provider: model.provider, id: model.id })));
+    }
+    return models;
+  }
+  const selection = selectedModel();
+  if (selection.provider === DETERMINISTIC_PROVIDER) {
+    const models: ModelRef[] = [{ provider: DETERMINISTIC_PROVIDER, id: DETERMINISTIC_MODEL }];
+    // The deterministic registry also installs the configured providers, so a keyed AgentGateway
+    // is available there too (and honest `modelSelection` detection needs to know).
+    if (trimmed("AGENTGATEWAY_API_KEY")) {
+      models.push(...agentGatewayModels.map((model) => ({ provider: model.provider, id: model.id })));
+    }
+    return models;
+  }
+  if (selection.provider === AGENTGATEWAY_PROVIDER) {
+    return agentGatewayModels.map((model) => ({ provider: model.provider, id: model.id }));
+  }
+  return [];
+}
+
+/** Whether this runtime can serve the exact wire model reference right now. */
+export function isAvailableModel(model: ModelRef): boolean {
+  return availableModels().some((available) =>
+    available.provider === model.provider && available.id === model.id);
+}
+
 /**
  * Registers every provider this process may serve. AgentGateway stays
  * registered unconditionally, as before; the OpenAI-compatible provider is
@@ -199,6 +254,9 @@ export function installConfiguredProviders(models: MutableModels): void {
     maxTokens: generic.maxTokens,
   };
   const auth = { apiKey: envApiKeyAuth(`${generic.provider} API key`, ["VELA_LLM_API_KEY"]) };
+  // Test-only: a second model on the same endpoint lets per-submission model switching run
+  // against one local mock. Never set in production deployments.
+  const extraModelId = trimmed("VELA_TEST_LLM_EXTRA_MODEL_ID");
 
   if (generic.api === "openai-responses") {
     const responses: Model<"openai-responses"> = { ...model, api: "openai-responses" };
@@ -207,7 +265,10 @@ export function installConfiguredProviders(models: MutableModels): void {
       name: generic.provider,
       baseUrl: generic.baseUrl,
       auth,
-      models: [responses],
+      models: [
+        responses,
+        ...(extraModelId === undefined ? [] : [{ ...model, id: extraModelId } as Model<"openai-responses">]),
+      ],
       api: openAIResponsesApi(),
     }));
     return;
@@ -219,7 +280,10 @@ export function installConfiguredProviders(models: MutableModels): void {
     name: generic.provider,
     baseUrl: generic.baseUrl,
     auth,
-    models: [completions],
+    models: [
+      completions,
+      ...(extraModelId === undefined ? [] : [{ ...model, id: extraModelId } as Model<"openai-completions">]),
+    ],
     api: openAICompletionsApi(),
   }));
 }

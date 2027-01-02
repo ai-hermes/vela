@@ -71,6 +71,8 @@ export interface CapabilitiesFeatures {
   configRevision?: false | "echo" | "verify";
   submissionIdentity?: boolean;
   toolAuditJournal?: boolean;
+  /** v2 §7.6: per-submission `model` selection is implemented and verified. */
+  modelSelection?: boolean;
 }
 
 /** v2 §3.3: `cooperative` = accepted and best-effort; `abort` = model call is guaranteed interrupted. */
@@ -128,6 +130,8 @@ export interface BuildCapabilitiesOptions {
    * `GET` artifacts list and the content endpoint. Declaring it without all three is a lie.
    */
   artifacts?: boolean;
+  /** v2 §7.6: declare only after per-submission model selection is implemented and verified. */
+  modelSelection?: boolean;
 }
 
 export function buildCapabilities(
@@ -147,6 +151,10 @@ export function buildCapabilities(
   if (options.artifacts === true) {
     // D3a: measured `publish_artifact` + `GET` artifacts + content route (§4.1–4.3).
     features.artifacts = true;
+  }
+  if (options.modelSelection === true) {
+    // v2 §7.6: validated, persisted and honored per submission (including recovery).
+    features.modelSelection = true;
   }
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -380,6 +388,43 @@ export interface ConfigRef {
 /** §7.3 bounds for the two reference fields; generous for digests while rejecting abuse. */
 export const CONFIG_REF_FIELD_MAX_CHARS = 256;
 
+/** §7.6 concrete provider/model reference. Compared by exact string match. */
+export type ModelRef = {
+  provider: string;
+  id: string;
+};
+
+/** §7.6 per-field UTF-8 byte cap for `ModelRef.provider` and `ModelRef.id`. */
+export const MODEL_REF_FIELD_MAX_BYTES = 128;
+/** §7.6 fixed error strings on new admission. */
+export const MODEL_SELECTION_ERROR_INVALID = "invalid model";
+export const MODEL_SELECTION_ERROR_UNAVAILABLE = "model not available";
+
+/**
+ * Validate an optional §7.6 `model` wire value. Returns `{}` when absent, the normalized reference
+ * when valid, or the fixed `invalid model` error on a new admission. Call only after requestId
+ * deduplication so a replay ignores the field entirely.
+ */
+export function validateModelRef(value: unknown): { model?: ModelRef; error?: string } {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { error: MODEL_SELECTION_ERROR_INVALID };
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== 2 || !Object.hasOwn(record, "provider") || !Object.hasOwn(record, "id")) {
+    return { error: MODEL_SELECTION_ERROR_INVALID };
+  }
+  for (const name of ["provider", "id"] as const) {
+    const field = record[name];
+    if (typeof field !== "string" || field.trim() === ""
+      || Buffer.byteLength(field, "utf8") > MODEL_REF_FIELD_MAX_BYTES) {
+      return { error: MODEL_SELECTION_ERROR_INVALID };
+    }
+  }
+  return { model: { provider: record.provider as string, id: record.id as string } };
+}
+
 /**
  * Validate an optional §7.3 `config` value from a request body. Returns `{}` when absent, the
  * normalized reference when valid, or a 400-ready error message.
@@ -468,6 +513,8 @@ export interface SubmissionV2Fields {
   usage?: RunUsage[];
   artifacts?: ArtifactRef[];
   config?: ConfigRef;
+  /** §7.6 effective model actually used for this submission (present when capability declared). */
+  model?: ModelRef;
 }
 
 export const CANCEL_REASON_MAX_CHARS = 200;

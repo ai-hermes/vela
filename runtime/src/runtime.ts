@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, ConversationBusy, Harness, LiveDoc, ROOT_CONVERSATION_ID, defineDocFamily,
+  AgentDoc, AssistantEntry, ConversationBusy, Harness, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, defineDocFamily,
   type Conversation, type ConversationId, type Cursor, type DocumentWatch, type EntryRecord, type EnvTarget,
   type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type TaskId, type ToolSlot,
 } from "@earendil-works/pi-durable";
@@ -13,7 +13,10 @@ import { createNodePgDriver, createPgSchema, createStoragePoolFromDriver, type P
 import type { PoolConfig } from "pg";
 import { workspaceRoot } from "./config.js";
 import { sanitizedShellEnv } from "./safe-env.js";
-import { assertModelCredentials, DETERMINISTIC_PROVIDER, installConfiguredProviders, selectedModel, type ModelSelection } from "./llm.js";
+import {
+  assertModelCredentials, availableModels, DETERMINISTIC_PROVIDER, installConfiguredProviders,
+  isAvailableModel, selectedModel, toModelRef, type ModelSelection,
+} from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 import { createProductionRegistry } from "./tools.js";
 import {
@@ -25,10 +28,13 @@ import {
 } from "./mcp.js";
 import {
   DEFAULT_AGGREGATE_ID,
+  MODEL_SELECTION_ERROR_UNAVAILABLE,
   isValidAggregateId,
   validateConfigRef,
+  validateModelRef,
   validateRunBudgetPricing,
   validateSubmissionIdentity,
+  type ModelRef,
   type CancelRequest,
   type CancelState,
   type InputRequest,
@@ -83,6 +89,10 @@ import { createPiToolPolicyExtension, isPolicyRefusal } from "./adapters/pi-dura
 import { snapshotToolPolicy } from "./adapters/pi-durable/tool-policy.js";
 import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, decodeConfig, loadConfigBytes } from "./submission-config.js";
 import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
+import {
+  ConversationModelDefaultDoc, SubmissionModelDoc, configureConversationModel, firstQueuedUserItem,
+  installSubmissionModelExtension,
+} from "./adapters/pi-durable/submission-model.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { PiToolAuditSource } from "./adapters/pi-durable/tool-audit-source.js";
 import type { ToolAuditJournal } from "./tool-audit-journal.js";
@@ -777,6 +787,10 @@ export function aggregatePiUsage(entries: readonly Pick<EntryRecord, "kind" | "m
   });
 }
 
+function sameModel(a: ModelRef, b: ModelRef): boolean {
+  return a.provider === b.provider && a.id === b.id;
+}
+
 /**
  * v2 §6 message mode normalization: omitted `mode` means the default `followUp`, and the
  * normalized payload feeds the receipt digest so omitted and explicit `"followUp"` are the same
@@ -866,6 +880,7 @@ export class AgentRuntime {
       },
     };
     const pending = (async () => {
+      const multiModel = availableModels().length > 1;
       if (selection.provider === DETERMINISTIC_PROVIDER) {
         const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}), toolScope);
         if (durablePending) {
@@ -882,6 +897,7 @@ export class AgentRuntime {
             unenforceable: this.options.runBudgetUnenforceable === true,
           }));
         }
+        installSubmissionModelExtension(dependencies.registry, multiModel);
         return dependencies;
       }
       const models = createModels();
@@ -903,6 +919,7 @@ export class AgentRuntime {
           unenforceable: this.options.runBudgetUnenforceable === true,
         }));
       }
+      installSubmissionModelExtension(registry, multiModel);
       return { models, registry };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
@@ -966,9 +983,9 @@ export class AgentRuntime {
         });
         this.rootConversationId = Number(root.id);
         this.conversationAggregates.set(Number(root.id), DEFAULT_AGGREGATE_ID);
-        // root() only applies options when creating the root. An explicit
-        // operator selection also migrates an existing durable conversation.
-        await this.ensureConversationModel(root, selection);
+        // root() only applies options when creating the root. Apply the conversation's
+        // deployment default and, after a restart, restore the model of active/queued work.
+        await this.applyConversationModelPolicy(h, root, selection);
         this.state = "ready";
         void h.closed.then(() => {
           if (this.harness === h && this.state === "ready") {
@@ -1058,6 +1075,7 @@ export class AgentRuntime {
     identityFields: SubmissionIdentityFields = {},
     runBudget?: unknown,
     rawToolCallPolicy?: unknown,
+    rawModel?: unknown,
   ) {
     return this.serial(async () => {
       if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
@@ -1074,6 +1092,17 @@ export class AgentRuntime {
             throw new Error(`Request ${requestId} already identifies a submission of type ${existing.type}`);
           }
           return { submissionId: existing.id, requestId };
+        }
+      }
+
+      // §7.6: validate only after requestId deduplication; a replay ignores `model` entirely.
+      let requestedModel: ModelRef | undefined;
+      if (rawModel !== undefined) {
+        const checkedModel = validateModelRef(rawModel);
+        if (checkedModel.error !== undefined) throw new HttpError(400, checkedModel.error);
+        requestedModel = checkedModel.model!;
+        if (!isAvailableModel(requestedModel)) {
+          throw new HttpError(400, MODEL_SELECTION_ERROR_UNAVAILABLE);
         }
       }
 
@@ -1113,6 +1142,8 @@ export class AgentRuntime {
         ? await h.root(ctx)
         : await this.aggregateConversation(h, aggregateId);
       this.conversationAggregates.set(Number(conversation.id), aggregateId);
+      const selection = this.selection ?? selectedModel();
+      const selectionRef = toModelRef({ provider: selection.provider, modelId: selection.modelId });
       const draft = {
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       } as const;
@@ -1124,6 +1155,13 @@ export class AgentRuntime {
         const checked = validateSubmissionIdentity(identityFields);
         if (checked.error !== undefined) throw new HttpError(400, checked.error);
         const { identity } = checked;
+        const liveBefore = await tx.doc(LiveDoc, conversation.id);
+        const inboxBefore = await tx.doc(InboxDoc, conversation.id);
+        const agentBefore = await tx.doc(AgentDoc, conversation.id);
+        const defaultDoc = await tx.doc(
+          ConversationModelDefaultDoc, String(conversation.id), { model: selectionRef },
+        );
+        const effectiveModel = requestedModel ?? defaultDoc.model ?? selectionRef;
         const id = await conversation.admit(tx, draft);
         await tx.doc(SubmissionConfigDoc, String(id), {
           ...config,
@@ -1140,6 +1178,19 @@ export class AgentRuntime {
         }
         if (pricingSnapshot !== undefined) {
           await tx.doc(SubmissionPricingDoc, String(id), pricingSnapshot);
+        }
+        await tx.doc(SubmissionModelDoc, String(id), { model: effectiveModel });
+        if (liveBefore.run === undefined) {
+          let nextModel = effectiveModel;
+          const queued = firstQueuedUserItem(inboxBefore.items);
+          if (queued !== undefined) {
+            const queuedDoc = await tx.doc(SubmissionModelDoc, String(queued.id), {});
+            if (queuedDoc.model) nextModel = queuedDoc.model;
+          }
+          if (agentBefore.model?.provider !== nextModel.provider
+            || agentBefore.model?.modelId !== nextModel.id) {
+            await configureConversationModel(tx, conversation.id, nextModel);
+          }
         }
         return { id, identity };
       }, ctx);
@@ -1178,7 +1229,7 @@ export class AgentRuntime {
     let conversation: Conversation | undefined;
     if (mapped !== undefined) {
       conversation = await h.conversation(mapped.conversationId as ConversationId, ctx);
-      if (conversation) conversation = await this.ensureConversationModel(conversation, selection);
+      if (conversation) await this.applyConversationModelPolicy(h, conversation, selection);
     }
     if (!conversation) {
       conversation = await h.createConversation({
@@ -1192,7 +1243,7 @@ export class AgentRuntime {
           reverse.aggregateId = aggregateId;
         },
       }, ctx);
-      conversation = await this.ensureConversationModel(conversation, selection);
+      await this.applyConversationModelPolicy(h, conversation, selection);
     }
     this.conversationAggregates.set(Number(conversation.id), aggregateId);
     // Conversations created before the reverse mapping existed have the forward
@@ -1215,22 +1266,54 @@ export class AgentRuntime {
     }, ctx);
   }
 
-  /** Same model policy as the root conversation: select on creation, migrate when explicitly configured. */
-  private async ensureConversationModel(
+  /**
+   * Same model policy as the root conversation, extended for §7.6 per-submission models:
+   * - record the conversation's deployment default (explicit operator selection migrates it);
+   * - after a restart, point `pi.agent.model` at the active run's or next queued submission's
+   *   persisted model so recovery never silently switches to the current deployment default;
+   * - otherwise restore the deployment default when the conversation is idle.
+   */
+  private async applyConversationModelPolicy(
+    h: Harness,
     conversation: Conversation,
     selection: ModelSelection,
-  ): Promise<Conversation> {
-    let effective = (await conversation.agent(ctx)).model;
-    if (selection.explicitlyConfigured) {
-      if (effective?.provider !== selection.provider || effective.modelId !== selection.modelId) {
-        await conversation.configure({
-          model: { provider: selection.provider, modelId: selection.modelId },
-        }, ctx);
-        effective = { provider: selection.provider, modelId: selection.modelId };
+  ): Promise<void> {
+    const conversationId = conversation.id;
+    const agentModel = (await conversation.agent(ctx)).model;
+    const selectionRef = toModelRef({ provider: selection.provider, modelId: selection.modelId });
+    const existingDefault = await h.snapshot(ConversationModelDefaultDoc, String(conversationId), ctx);
+    let defaultModel: ModelRef;
+    if (selection.explicitlyConfigured) defaultModel = selectionRef;
+    else if (existingDefault?.model) defaultModel = existingDefault.model;
+    else defaultModel = agentModel ? toModelRef(agentModel) : selectionRef;
+    if (!existingDefault?.model || !sameModel(existingDefault.model, defaultModel)) {
+      await h.commit(async (tx) => {
+        const doc = await tx.doc(ConversationModelDefaultDoc, String(conversationId), { model: defaultModel });
+        doc.model = defaultModel;
+      }, ctx);
+    }
+    assertModelCredentials({ provider: defaultModel.provider, modelId: defaultModel.id });
+    const live = await h.snapshot(LiveDoc, conversationId, ctx);
+    const inbox = await h.snapshot(InboxDoc, conversationId, ctx);
+    let desired: ModelRef | undefined;
+    if (live?.run && live.run.inputs.length > 0) {
+      const first = live.run.inputs[0];
+      if (first !== undefined) {
+        desired = (await h.snapshot(SubmissionModelDoc, String(first), ctx))?.model;
       }
     }
-    if (effective) assertModelCredentials(effective);
-    return conversation;
+    if (desired === undefined) {
+      const next = firstQueuedUserItem(inbox?.items ?? []);
+      if (next !== undefined) {
+        desired = (await h.snapshot(SubmissionModelDoc, String(next.id), ctx))?.model;
+      }
+    }
+    desired ??= defaultModel;
+    if (!agentModel || agentModel.provider !== desired.provider || agentModel.modelId !== desired.id) {
+      await h.commit(async (tx) => {
+        await configureConversationModel(tx, conversationId, desired!);
+      }, ctx);
+    }
   }
 
   query(id: number) {
@@ -1331,6 +1414,27 @@ export class AgentRuntime {
           }
         }
       }
+      // §7.6: GET echoes the effective model actually used for this submission.
+      const storedModel = await h.snapshot(SubmissionModelDoc, String(id), ctx);
+      let effectiveModel: ModelRef | undefined = storedModel?.model;
+      if (effectiveModel === undefined && effectiveStatus === "done" && record.type === "input"
+        && record.answer !== undefined) {
+        const answer = (out.answerEntry ?? await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx)) as
+          { model?: Array<{ provider?: unknown; model?: unknown }> } | undefined;
+        const message = answer?.model?.[0];
+        if (typeof message?.provider === "string" && typeof message.model === "string") {
+          effectiveModel = { provider: message.provider, id: message.model };
+        }
+      }
+      if (effectiveModel === undefined) {
+        const defaultDoc = await h.snapshot(ConversationModelDefaultDoc, String(record.conversationId), ctx);
+        if (defaultDoc?.model) effectiveModel = defaultDoc.model;
+        else {
+          const selection = this.selection ?? selectedModel();
+          effectiveModel = toModelRef({ provider: selection.provider, modelId: selection.modelId });
+        }
+      }
+      out.model = effectiveModel;
       return out;
     });
   }
@@ -1492,12 +1596,16 @@ export class AgentRuntime {
     const conversation = await h.conversation(conversationId as ConversationId, context);
     if (!conversation) throw new HttpError(404, "submission not found");
     const inputId = messageInputId(submissionId, request.idempotencyKey);
+    const selection = this.selection ?? selectedModel();
+    const selectionRef = toModelRef({ provider: selection.provider, modelId: selection.modelId });
     let createdSubmissionId: number | undefined;
     try {
       await h.commit(async (tx) => {
         const live = await tx.doc(LiveDoc, conversationId as ConversationId);
         if (live.run && mode === "reject") throw new ConversationBusy(conversationId as ConversationId);
         const steer = live.run !== undefined && mode === "steer";
+        const inboxBefore = await tx.doc(InboxDoc, conversationId as ConversationId);
+        const agentBefore = await tx.doc(AgentDoc, conversationId as ConversationId);
         const inherited = steer
           ? await runConfig(live.run?.inputs ?? [], (id) => tx.doc(SubmissionConfigDoc, String(id), {}))
           : await tx.doc(SubmissionConfigDoc, String(submissionId), {});
@@ -1513,6 +1621,12 @@ export class AgentRuntime {
             ? snapshotToolPolicy(decodeConfig(Buffer.from(bytesBase64, "base64")), this.options.approvalTools ?? [])
             : undefined
         );
+        // §7.6: a submission created by `/input` inherits the addressed submission's model.
+        const targetModelDoc = await tx.doc(SubmissionModelDoc, String(submissionId), {});
+        const defaultDoc = await tx.doc(
+          ConversationModelDefaultDoc, String(conversationId), { model: selectionRef },
+        );
+        const inheritedModel = targetModelDoc.model ?? defaultDoc.model ?? selectionRef;
         const admitted = await conversation.admit(tx, {
           type: "input",
           content: payload.text,
@@ -1529,6 +1643,19 @@ export class AgentRuntime {
           ...(toolPolicy === undefined ? {} : { toolPolicy }),
           ...(inherited?.toolCallPolicy === undefined ? {} : { toolCallPolicy: inherited.toolCallPolicy }),
         });
+        await tx.doc(SubmissionModelDoc, String(admitted), { model: inheritedModel });
+        if (!steer && live.run === undefined) {
+          let nextModel = inheritedModel;
+          const queued = firstQueuedUserItem(inboxBefore.items);
+          if (queued !== undefined) {
+            const queuedDoc = await tx.doc(SubmissionModelDoc, String(queued.id), {});
+            if (queuedDoc.model) nextModel = queuedDoc.model;
+          }
+          if (agentBefore.model?.provider !== nextModel.provider
+            || agentBefore.model?.modelId !== nextModel.id) {
+            await configureConversationModel(tx, conversationId as ConversationId, nextModel);
+          }
+        }
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
         // Computed own property so keys like "__proto__" stay ordinary receipt entries.
         doc.receipts = {

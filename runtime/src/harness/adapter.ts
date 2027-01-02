@@ -98,6 +98,14 @@ export type AdapterSubmitRequest = SubmissionIdentityFields & SubmissionRunBudge
   config?: ConfigRef;
   /** Raw wire value for adapters that validate after durable receipt lookup. */
   toolCallPolicy?: unknown;
+  /**
+   * Raw v2 §7.6 `model` wire value (`{provider,id}`). Passed through unvalidated so an adapter
+   * that declares `features.modelSelection: true` can deduplicate by requestId first and then
+   * validate shape/availability on new admission, persist it with the submission, and echo the
+   * effective model in its status view. Adapters without the capability must not receive it
+   * (the envelope rejects it) and must not declare it.
+   */
+  model?: unknown;
 };
 
 /** One harness implementation behind the HTTP envelope. */

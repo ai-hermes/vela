@@ -165,7 +165,7 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
     assert.deepEqual(piCaps, {
       protocolVersion: "2",
       harness: "pi-durable",
-      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true },
+      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true, modelSelection: true },
     });
     assert.equal(piCaps.features.runUsage, "final");
     assert.equal(piCaps.features.configRevision, "echo");
