@@ -8,6 +8,8 @@ import (
 	"testing"
 )
 
+// TestRollbackTakeoverAfterEpochPersistDoesNotAdvanceTwice verifies that a
+// takeover after the rollback epoch was persisted reuses that epoch and checks
 // its pending references instead of reverting and advancing again.
 func TestRollbackTakeoverAfterEpochPersistDoesNotAdvanceTwice(t *testing.T) {
 	for _, tc := range []struct {
@@ -32,7 +34,7 @@ func TestRollbackTakeoverAfterEpochPersistDoesNotAdvanceTwice(t *testing.T) {
 			setSuspendWorkerFixture(t, env, binding.ID, binding.ActorUID, "worker-old", "suspend")
 			env.ate.forceActorState(binding.ActorName, "ACTOR_STATE_CRASHED")
 
-			ate := &faultRevertAte{fakeDedicatedAte: env.ate}
+			ate := newFaultRevertAte(env)
 			ate.resumeHook = func(call int) error {
 				switch call {
 				case 1:
@@ -85,7 +87,7 @@ func TestRollbackRecoveryKeepsFenceUntilOldReferencesChecked(t *testing.T) {
 	env.ate.forceActorState(binding.ActorName, "ACTOR_STATE_CRASHED")
 
 	env.actorStub.setQueryStatus(http.StatusInternalServerError)
-	ate := &faultRevertAte{fakeDedicatedAte: env.ate}
+	ate := newFaultRevertAte(env)
 	ate.resumeHook = func(call int) error {
 		if call == 1 {
 			return errors.New("resume crashed")
@@ -138,13 +140,14 @@ func TestSuspendedResumeCompletesPendingRevertBeforeDispatch(t *testing.T) {
 	}
 	setSuspendWorkerFixture(t, env, binding.ID, binding.ActorUID, "worker-old", "suspend")
 	env.ate.forceActorState(binding.ActorName, "ACTOR_STATE_SUSPENDED")
+	env.actorStub.setActorSuspended(true)
 	// Simulate a Revert that applied remotely but whose epoch write was
 	// interrupted before it committed.
 	env.exec(t, `INSERT INTO vela.binding_rollback_states (binding_id, revert_pending)
 VALUES ($1, true) ON CONFLICT (binding_id) DO UPDATE
 SET revert_pending = true, updated_at = clock_timestamp()`, binding.ID)
 
-	ate := &faultRevertAte{fakeDedicatedAte: env.ate}
+	ate := newFaultRevertAte(env)
 	ate.revertHook = rejectRevert
 	env.provisioner.Ate = ate
 	mustNoErr(t, env.provisioner.ResumeAggregate(ctx, "integration", agent.Agent.ID, "default"))
@@ -174,7 +177,7 @@ func TestRecoveryRetriesPendingGuardedRevertWhenActorStillCrashed(t *testing.T) 
 VALUES ($1, true) ON CONFLICT (binding_id) DO UPDATE
 SET revert_pending = true, updated_at = clock_timestamp()`, binding.ID)
 
-	env.provisioner.Ate = &faultRevertAte{fakeDedicatedAte: env.ate}
+	env.provisioner.Ate = newFaultRevertAte(env)
 	mustNoErr(t, env.provisioner.RecoverAggregate(ctx, "integration", agent.Agent.ID, "default"))
 	assertTakeoverCheckedOldReferences(t, env, agent, request, binding)
 	if revertPendingFlag(t, env, binding.ID) {
