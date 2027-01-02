@@ -75,6 +75,8 @@ export interface RunCheckpoint {
   pending: PendingEntry[];
   receipts: Record<string, ReceiptEntry>;
   budgetRetry?: boolean;
+  budgetRetryAttempts?: number;
+  budgetResume?: boolean;
   budgetResumeMessage?: string;
 }
 

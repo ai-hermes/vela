@@ -77,7 +77,7 @@ import {
 } from "../../artifacts.js";
 import { loadPricingSnapshot, type PricingRef, type PricingTable } from "../../run-budget-pricing.js";
 import { OpenAIAgentsRunBudget } from "../../openai-agents-run-budget.js";
-import type { RunBudgetConfig, RunBudgetLimits } from "../../run-budget.js";
+import { parseRunBudgetConfig, type RunBudgetConfig, type RunBudgetLimits } from "../../run-budget.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
@@ -224,6 +224,29 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+const MAX_BUDGET_RETRY_ATTEMPTS = 2;
+
+function isConnectionLoss(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const name = current instanceof Error ? current.name : "";
+    const message = current instanceof Error ? current.message : String(current);
+    if (["APIConnectionError", "APIConnectionTimeoutError", "APITimeoutError",
+      "ConnectionError", "TimeoutError", "FetchError", "TypeError"].includes(name)
+      && /fetch failed|connection|socket|terminated|timeout|ECONN|ETIMEDOUT|ENOTFOUND/i.test(message)) {
+      return true;
+    }
+    if (/fetch failed|connection (?:error|refused|reset|closed)|socket|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|UND_ERR_|terminated|socket hang up|server disconnected|disconnected without sending/i
+      .test(message)) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 type ChatConverter = {
   itemsToMessages(input: unknown, options?: unknown): Array<Record<string, unknown>>;
   toolToOpenAI(tool: unknown): Record<string, unknown>;
@@ -239,45 +262,6 @@ function chatConverter(): Promise<ChatConverter> {
   }
   return chatConverterPromise;
 }
-
-function parseRunBudgetConfig(value: unknown): RunBudgetConfig {
-  if (!isPlainObject(value)) throw new BadRequestError("invalid runBudget");
-  const allowed = new Set([
-    "maxTokens", "maxCostNanoUsd", "ceiling", "minOutputTokens", "onExhausted", "maxParallel", "pricing",
-  ]);
-  for (const key of Object.keys(value)) if (!allowed.has(key)) throw new BadRequestError("invalid runBudget");
-  const positive = (input: unknown): number => {
-    if (typeof input !== "number" || !Number.isSafeInteger(input) || input <= 0) {
-      throw new BadRequestError("invalid runBudget");
-    }
-    return input;
-  };
-  const limits: RunBudgetLimits = {};
-  if (value.maxTokens !== undefined) limits.maxTokens = positive(value.maxTokens);
-  if (value.maxCostNanoUsd !== undefined) limits.maxCostNanoUsd = positive(value.maxCostNanoUsd);
-  if (limits.maxTokens === undefined && limits.maxCostNanoUsd === undefined) {
-    throw new BadRequestError("invalid runBudget");
-  }
-  const rawCeiling = value.ceiling === undefined ? limits : value.ceiling;
-  if (!isPlainObject(rawCeiling)) throw new BadRequestError("invalid runBudget");
-  const ceiling: RunBudgetLimits = {};
-  for (const key of Object.keys(rawCeiling)) {
-    if (key !== "maxTokens" && key !== "maxCostNanoUsd") throw new BadRequestError("invalid runBudget");
-  }
-  for (const key of ["maxTokens", "maxCostNanoUsd"] as const) {
-    if (limits[key] === undefined && rawCeiling[key] !== undefined) throw new BadRequestError("invalid runBudget");
-    if (limits[key] !== undefined) ceiling[key] = positive(rawCeiling[key] ?? limits[key]);
-  }
-  const minOutputTokens = value.minOutputTokens === undefined ? 1 : positive(value.minOutputTokens);
-  const onExhausted = value.onExhausted === undefined ? "fail" : value.onExhausted;
-  if (onExhausted !== "fail" && onExhausted !== "pending") throw new BadRequestError("invalid runBudget");
-  const maxParallel = value.maxParallel === undefined ? 0 : value.maxParallel;
-  if (typeof maxParallel !== "number" || !Number.isSafeInteger(maxParallel) || maxParallel < 0) {
-    throw new BadRequestError("invalid runBudget");
-  }
-  return { ...limits, ceiling, minOutputTokens, onExhausted, maxParallel };
-}
-
 /** One in-flight (or just-finished) run, the source of live progress snapshots. */
 interface LiveRun {
   submission: SubmissionRecord;
@@ -2495,6 +2479,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     await finalizeInterrupted(run, result);
   }
 
+  async function budgetRetryAllowed(run: LiveRun): Promise<boolean> {
+    const store = conversationStore(run.submission.conversationId);
+    const checkpoint = await readCheckpointCompat(store, run.submission);
+    return (checkpoint?.budgetRetryAttempts ?? 0) < MAX_BUDGET_RETRY_ATTEMPTS;
+  }
+
   async function markBudgetRetry(
     run: LiveRun,
     session: FileSession,
@@ -2505,11 +2495,17 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     try {
       await updateCheckpoint(store, run.submission, (current) => {
         const runState = result?.state.toString() ?? current?.runState ?? "";
+        const attempts = (current?.budgetRetryAttempts ?? 0) + 1;
         if (current === undefined) {
-          return { ...newCheckpoint(run.submission, runState, "resuming"), budgetRetry: true };
+          return {
+            ...newCheckpoint(run.submission, runState, "resuming"),
+            budgetRetry: true, budgetRetryAttempts: attempts,
+          };
         }
         if (current.phase === "closed") return undefined;
-        return { ...current, phase: "resuming", runState, budgetRetry: true };
+        return {
+          ...current, phase: "resuming", runState, budgetRetry: true, budgetRetryAttempts: attempts,
+        };
       });
     } catch (error) {
       reportPersistence("writeCheckpoint", error);
@@ -2548,7 +2544,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         );
         return;
       }
-      if (run.budgetGate !== undefined && !run.cancelRequested) {
+      if (run.budgetGate !== undefined && !run.cancelRequested
+        && (isConnectionLoss(error) || run.shutdownRequested || run.abort.signal.aborted)
+        && await budgetRetryAllowed(run)) {
         await markBudgetRetry(run, session, result);
         return;
       }
@@ -2644,7 +2642,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const store = conversationStore(conversationId);
     await store.ensure();
     if (signal.aborted || state !== "ready") return;
-    if (checkpoint.pending.some((entry) => entry.kind === "budget" && entry.decision !== null)) {
+    if (checkpoint.budgetResume === true) {
       const run = makeLiveRun(record);
       run.recovered = true;
       const updated: SubmissionRecord = {
@@ -2656,11 +2654,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       live.set(record.submissionId, run);
       const session = createFileSession(store.sessionFile, conversationId);
       const resumeMessage = checkpoint.budgetResumeMessage;
-      if (resumeMessage !== undefined) {
-        await updateCheckpoint(store, run.submission, (current) =>
-          current === undefined ? current : { ...current, budgetResumeMessage: undefined },
-        );
-      }
+      await updateCheckpoint(store, run.submission, (current) =>
+        current === undefined ? current : { ...current, budgetResume: undefined, budgetResumeMessage: undefined },
+      );
       run.completion = (async () => {
         if (resumeMessage !== undefined) {
           const history = await session.getItems();
@@ -3246,11 +3242,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             ...Object.entries(current.receipts),
             [request.idempotencyKey, receiptEntry] as [string, typeof receiptEntry],
           ]) as RunCheckpoint["receipts"];
+          const budgetResumeField = pending.kind === "budget"
+            ? { budgetResume: true }
+            : current.budgetResume === true ? { budgetResume: false } : {};
           const next: RunCheckpoint = {
             ...current,
             phase: nextPhase,
             pending: nextPending,
             receipts: nextReceipts,
+            ...budgetResumeField,
             ...(budgetResumeMessage === undefined ? {} : { budgetResumeMessage }),
           };
           const expected = current.version;
@@ -3400,7 +3400,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         let budgetConfig: RunBudgetConfig | undefined;
         let budgetSnapshot: string | undefined;
         if (testRunBudget && runBudget !== undefined) {
-          budgetConfig = parseRunBudgetConfig(runBudget);
+          try {
+            budgetConfig = parseRunBudgetConfig(runBudget);
+          } catch (error) {
+            throw new BadRequestError(messageOf(error));
+          }
           if (pricingSnapshot === undefined) {
             throw new BadRequestError("budget pricing snapshot unavailable");
           }
@@ -3903,6 +3907,7 @@ class PollingProgressFeed implements ProgressFeed {
   private stopped = false;
   private timer?: ReturnType<typeof setTimeout>;
   private lastSignature = "";
+  private sequence = 0;
 
   constructor(
     private readonly initial: ProgressSnapshot,
@@ -3910,17 +3915,21 @@ class PollingProgressFeed implements ProgressFeed {
   ) {}
 
   start(listeners: ProgressListeners): void {
+    const { seq: initialSeq, ...initialRest } = this.initial;
+    this.sequence = initialSeq;
+    this.lastSignature = JSON.stringify(initialRest);
     listeners.onSnapshot(this.initial);
-    this.lastSignature = JSON.stringify(this.initial);
     const tick = async () => {
       if (this.stopped) return;
       try {
         const { snapshot, terminal } = await this.poll();
         if (this.stopped) return;
-        const signature = JSON.stringify(snapshot);
+        const { seq: _seq, ...rest } = snapshot;
+        const signature = JSON.stringify(rest);
         if (signature !== this.lastSignature) {
           this.lastSignature = signature;
-          listeners.onSnapshot(snapshot);
+          this.sequence += 1;
+          listeners.onSnapshot({ ...snapshot, seq: this.sequence });
         }
         if (terminal) {
           this.stopped = true;
