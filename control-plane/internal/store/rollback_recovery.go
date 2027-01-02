@@ -15,33 +15,69 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// SetSuspendWorker records the worker hosting the Actor before suspension so a
-// later guarded Revert can confirm that worker no longer exists.
-func (s *Store) SetSuspendWorker(ctx context.Context, bindingID uuid.UUID, worker string) error {
-	if bindingID == uuid.Nil {
-		return errors.New("set suspend worker requires a binding")
+// SuspendWorkerRecord is the worker captured before the latest suspension,
+// tied to the Actor UID and the suspending lease that wrote it.
+type SuspendWorkerRecord struct {
+	Worker     string
+	ActorUID   string
+	LeaseOwner string
+	LeaseEpoch int64
+}
+
+// SetSuspendWorker records the worker hosting the Actor for the active
+// suspending lease. An empty worker clears any previous suspension's record so
+// a failed capture can never leave a stale worker for guarded Revert.
+func (s *Store) SetSuspendWorker(ctx context.Context, lease domain.AggregateLease, bindingID uuid.UUID,
+	actorUID, worker string) error {
+	if bindingID == uuid.Nil || lease.BindingID == nil || *lease.BindingID != bindingID {
+		return errors.New("set suspend worker requires the leased binding")
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO vela.binding_rollback_states (binding_id, suspend_worker)
-VALUES ($1, $2) ON CONFLICT (binding_id) DO UPDATE
-SET suspend_worker = EXCLUDED.suspend_worker, updated_at = clock_timestamp()`, bindingID, nullableText(worker))
+	if worker != "" && actorUID == "" {
+		return errors.New("set suspend worker requires the actor UID")
+	}
+	var uid, owner pgtype.Text
+	var epoch pgtype.Int8
+	if worker != "" {
+		uid, owner = nullableText(actorUID), nullableText(lease.Owner)
+		epoch = pgtype.Int8{Int64: lease.Epoch, Valid: true}
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := checkAggregateLease(ctx, tx, lease, true); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO vela.binding_rollback_states
+    (binding_id, suspend_worker, suspend_worker_uid, suspend_lease_owner, suspend_lease_epoch)
+VALUES ($1, $2, $3, $4, $5) ON CONFLICT (binding_id) DO UPDATE
+SET suspend_worker = EXCLUDED.suspend_worker, suspend_worker_uid = EXCLUDED.suspend_worker_uid,
+    suspend_lease_owner = EXCLUDED.suspend_lease_owner, suspend_lease_epoch = EXCLUDED.suspend_lease_epoch,
+    updated_at = clock_timestamp()`, bindingID, nullableText(worker), uid, owner, epoch)
+		if err != nil {
+			return fmt.Errorf("record suspend worker: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("record suspend worker: %w", err)
+		return fmt.Errorf("set suspend worker: %w", err)
 	}
 	return nil
 }
 
-// SuspendWorker returns the worker recorded before suspension, if any.
-func (s *Store) SuspendWorker(ctx context.Context, bindingID uuid.UUID) (string, error) {
-	var worker string
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(suspend_worker, '') FROM vela.binding_rollback_states
-WHERE binding_id = $1`, bindingID).Scan(&worker)
+// SuspendWorker returns the worker recorded for the latest suspension.
+func (s *Store) SuspendWorker(ctx context.Context, bindingID uuid.UUID) (SuspendWorkerRecord, error) {
+	var record SuspendWorkerRecord
+	var worker, uid, owner pgtype.Text
+	var epoch pgtype.Int8
+	err := s.pool.QueryRow(ctx, `SELECT suspend_worker, suspend_worker_uid, suspend_lease_owner, suspend_lease_epoch
+FROM vela.binding_rollback_states WHERE binding_id = $1`, bindingID).Scan(&worker, &uid, &owner, &epoch)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return record, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("load suspend worker: %w", err)
+		return record, fmt.Errorf("load suspend worker: %w", err)
 	}
-	return worker, nil
+	record.Worker, record.ActorUID, record.LeaseOwner = worker.String, uid.String, owner.String
+	record.LeaseEpoch = epoch.Int64
+	return record, nil
 }
 
 // BeginRollbackEpoch advances the binding's Revert epoch once under the active

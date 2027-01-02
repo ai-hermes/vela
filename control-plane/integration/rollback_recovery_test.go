@@ -75,9 +75,12 @@ func TestRollbackEpochCapturesRuntimeReferences(t *testing.T) {
 	if !ok {
 		t.Fatal("child message not accepted")
 	}
-	must(db.SetSuspendWorker(ctx, binding.ID, "worker-old"))
-	if worker, err := db.SuspendWorker(ctx, binding.ID); err != nil || worker != "worker-old" {
-		t.Fatalf("suspend worker = %q, %v", worker, err)
+	env.exec(t, `INSERT INTO vela.binding_rollback_states
+(binding_id, suspend_worker, suspend_worker_uid, suspend_lease_owner, suspend_lease_epoch)
+VALUES ($1, 'worker-old', $2, 'suspend', 0)`, binding.ID, binding.ActorUID)
+	if record, err := db.SuspendWorker(ctx, binding.ID); err != nil || record.Worker != "worker-old" ||
+		record.ActorUID != binding.ActorUID || record.LeaseOwner != "suspend" {
+		t.Fatalf("suspend worker = %+v, %v", record, err)
 	}
 	lease, err := db.ClaimRecoverySwitch(ctx, binding, "recovery", time.Minute, nil)
 	must(err)
