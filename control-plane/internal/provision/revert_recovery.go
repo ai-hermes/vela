@@ -21,6 +21,24 @@ func revertSupported(profile actor.Profile) bool {
 	return profile.SubstrateVersion == "v1.1.0" || profile.SubstrateVersion == domain.ConfigImageVolumeVersion
 }
 
+func (p *Provisioner) verifiedSuspendWorker(ctx context.Context, s *store.Store, binding domain.Binding,
+	check func(context.Context) error) (string, bool, error) {
+	if err := check(ctx); err != nil {
+		return "", false, err
+	}
+	record, err := s.SuspendWorker(ctx, binding.ID)
+	if err != nil {
+		return "", false, err
+	}
+	if record.Worker == "" || record.ActorUID != binding.ActorUID || record.LeaseOwner == "" {
+		p.logger().Warn("guarded revert disabled: no verified suspension worker record",
+			"binding_id", binding.ID, "actor_uid", binding.ActorUID,
+			"record_actor_uid", record.ActorUID, "record_worker", record.Worker)
+		return "", false, nil
+	}
+	return record.Worker, true, nil
+}
+
 func (p *Provisioner) guardedRevert(ctx context.Context, ateClient AteAPI, profile actor.Profile,
 	binding domain.Binding, check func(context.Context) error) (string, bool, error) {
 	s, ok := p.Store.(*store.Store)
@@ -31,8 +49,8 @@ func (p *Provisioner) guardedRevert(ctx context.Context, ateClient AteAPI, profi
 	if !ok {
 		return "", false, nil
 	}
-	worker, err := s.SuspendWorker(ctx, binding.ID)
-	if err != nil || worker == "" {
+	worker, verified, err := p.verifiedSuspendWorker(ctx, s, binding, check)
+	if err != nil || !verified {
 		return "", false, err
 	}
 	_, snapshotID, err := client.RevertActor(ctx, binding.Atespace, binding.ActorName, ateapi.RevertGuard{
@@ -69,16 +87,15 @@ func (p *Provisioner) recoverAbnormalSuspendedResume(ctx context.Context, ateCli
 	if _, ok := ateClient.(revertCapableAte); !ok {
 		return false, nil
 	}
-	worker, err := s.SuspendWorker(ctx, binding.ID)
-	if err != nil || worker == "" {
+	checkResume := func(ctx context.Context) error {
+		return p.Store.CheckAggregateResumeLease(ctx, binding.TenantID, binding.AgentID, binding.AggregateID, owner, binding.ID, epoch)
+	}
+	if _, verified, err := p.verifiedSuspendWorker(ctx, s, binding, checkResume); err != nil || !verified {
 		return false, err
 	}
 	current, err := ateClient.GetActor(ctx, binding.Atespace, binding.ActorName)
 	if err != nil || current.UID != binding.ActorUID || current.State != "ACTOR_STATE_CRASHED" {
 		return false, nil
-	}
-	checkResume := func(ctx context.Context) error {
-		return p.Store.CheckAggregateResumeLease(ctx, binding.TenantID, binding.AgentID, binding.AggregateID, owner, binding.ID, epoch)
 	}
 	snapshotID, reverted, err := p.guardedRevert(ctx, ateClient, profile, binding, checkResume)
 	if err != nil || !reverted {

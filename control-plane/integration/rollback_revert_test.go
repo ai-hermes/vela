@@ -41,6 +41,27 @@ func enableRevertProfile(env *phase2Env) {
 	env.provisioner.Profiles = env.profiles
 }
 
+func setSuspendWorkerFixture(t *testing.T, env *phase2Env, bindingID uuid.UUID,
+	actorUID, worker, leaseOwner string) {
+	t.Helper()
+	var uid, workerArg, owner any
+	if actorUID != "" {
+		uid = actorUID
+	}
+	if worker != "" {
+		workerArg = worker
+	}
+	if leaseOwner != "" {
+		owner = leaseOwner
+	}
+	env.exec(t, `INSERT INTO vela.binding_rollback_states
+(binding_id, suspend_worker, suspend_worker_uid, suspend_lease_owner, suspend_lease_epoch)
+VALUES ($1, $2, $3, $4, 0) ON CONFLICT (binding_id) DO UPDATE
+SET suspend_worker = EXCLUDED.suspend_worker, suspend_worker_uid = EXCLUDED.suspend_worker_uid,
+    suspend_lease_owner = EXCLUDED.suspend_lease_owner, suspend_lease_epoch = EXCLUDED.suspend_lease_epoch,
+    updated_at = clock_timestamp()`, bindingID, workerArg, uid, owner)
+}
+
 func TestAbnormalSuspendedResumeRevertsAndReconciles(t *testing.T) {
 	env := newPhase2EnvWithAudit(t, 0, true)
 	enableRevertProfile(env)
@@ -69,7 +90,7 @@ VALUES ($1, $2, $3, $4, 'message', 'message', 'message', '{"text":"hello"}'::jso
 	if rows != 1 {
 		t.Fatalf("suspend rows = %d", rows)
 	}
-	must(db.SetSuspendWorker(ctx, binding.ID, "worker-old"))
+	setSuspendWorkerFixture(t, env, binding.ID, binding.ActorUID, "worker-old", "suspend")
 	env.ate.forceActorState(binding.ActorName, "ACTOR_STATE_CRASHED")
 	ate := &revertTestAte{fakeDedicatedAte: env.ate, resumeFail: true, snapshots: "snap-1"}
 	env.provisioner.Ate = ate
@@ -129,7 +150,7 @@ func TestAbnormalActiveRecoveryReverts(t *testing.T) {
 		requestID: request.RequestID, tenantID: request.TenantID, agentID: agent.Agent.ID.String(), status: "done",
 	}
 	env.actorStub.mu.Unlock()
-	must(db.SetSuspendWorker(ctx, binding.ID, "worker-old"))
+	setSuspendWorkerFixture(t, env, binding.ID, binding.ActorUID, "worker-old", "suspend")
 	env.ate.forceActorState(binding.ActorName, "ACTOR_STATE_CRASHED")
 	ate := &revertTestAte{fakeDedicatedAte: env.ate, resumeFail: true, snapshots: "snap-2"}
 	env.provisioner.Ate = ate
@@ -221,5 +242,91 @@ SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE active_bind
 	mustTestErr(t, err)
 	if len(repeat) != 1 {
 		t.Fatalf("repeated recovery duplicated queued notices: %+v", repeat)
+	}
+}
+
+func TestGuardedRevertRequiresVerifiedWorkerRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record func(string) (string, string, string)
+	}{
+		{"uid mismatch", func(string) (string, string, string) { return "other-uid", "worker-old", "suspend" }},
+		{"missing worker", func(uid string) (string, string, string) { return uid, "", "suspend" }},
+		{"missing lease", func(uid string) (string, string, string) { return uid, "worker-old", "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPhase2Env(t, 0)
+			enableRevertProfile(env)
+			ctx := env.ctx
+			agent := env.registerDedicated(t, "revert-record")
+			request, binding := dispatchClaimRequest(t, env, agent, "revert-record")
+			mustTestErr(t, env.db.MarkAdmitted(ctx, request.ID, 61))
+			env.actorStub.mu.Lock()
+			env.actorStub.submissions[61] = &stubSubmission{
+				requestID: request.RequestID, tenantID: request.TenantID, agentID: agent.Agent.ID.String(), status: "done",
+			}
+			env.actorStub.mu.Unlock()
+			uid, worker, owner := tc.record(binding.ActorUID)
+			setSuspendWorkerFixture(t, env, binding.ID, uid, worker, owner)
+			env.ate.forceActorState(binding.ActorName, "ACTOR_STATE_CRASHED")
+			ate := &revertTestAte{fakeDedicatedAte: env.ate, resumeFail: true, snapshots: "snap-1"}
+			env.provisioner.Ate = ate
+			if err := env.provisioner.RecoverAggregate(ctx, "integration", agent.Agent.ID, "default"); err == nil {
+				t.Fatal("recovery succeeded without a verified worker record")
+			}
+			if len(ate.guards) != 0 {
+				t.Fatalf("guarded revert called with unverified record: %+v", ate.guards)
+			}
+			var epoch int64
+			mustTestErr(t, env.execQueryRow(t, `SELECT COALESCE((SELECT revert_epoch FROM vela.binding_rollback_states
+WHERE binding_id=$1), 0)`, binding.ID).Scan(&epoch))
+			if epoch != 0 {
+				t.Fatalf("revert epoch advanced without a verified worker: %d", epoch)
+			}
+		})
+	}
+}
+
+func TestGuardedRevertUsesLatestSuspendedWorker(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	enableRevertProfile(env)
+	ctx := env.ctx
+	agent := env.registerDedicated(t, "revert-consecutive")
+	seed := env.createRequest(t, agent, "seed", "default")
+	env.completeRequest(t, seed.ID)
+	actorName := env.actorName(agent.Agent.ID, "default")
+	maintainer := env.maintainer(10 * time.Minute)
+
+	env.ate.setActorWorker(actorName, "worker-A")
+	env.ageAggregate(t, agent.Agent.ID, "default", 20*time.Minute)
+	if count, err := maintainer.SuspendIdle(ctx, 10); err != nil || count != 1 {
+		t.Fatalf("first suspend count=%d err=%v", count, err)
+	}
+	record := env.aggregateRecord(t, agent.Agent.ID, "default")
+	binding, err := env.db.GetBinding(ctx, *record.ActiveBindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := env.createRequest(t, agent, "resume", "default")
+	env.completeRequest(t, resumed.ID)
+	if record := env.aggregateRecord(t, agent.Agent.ID, "default"); record.State != "active" {
+		t.Fatalf("aggregate after resume = %+v", record)
+	}
+	env.ate.setActorWorker(actorName, "worker-B")
+	env.ageAggregate(t, agent.Agent.ID, "default", 20*time.Minute)
+	if count, err := maintainer.SuspendIdle(ctx, 10); err != nil || count != 1 {
+		t.Fatalf("second suspend count=%d err=%v", count, err)
+	}
+	got, err := env.db.SuspendWorker(ctx, binding.ID)
+	if err != nil || got.Worker != "worker-B" || got.ActorUID != binding.ActorUID || got.LeaseOwner == "" {
+		t.Fatalf("second suspend worker record = %+v, %v", got, err)
+	}
+	env.ate.forceActorState(actorName, "ACTOR_STATE_CRASHED")
+	ate := &revertTestAte{fakeDedicatedAte: env.ate, resumeFail: true, snapshots: "snap-B"}
+	env.provisioner.Ate = ate
+	mustTestErr(t, env.provisioner.ResumeAggregate(ctx, "integration", agent.Agent.ID, "default"))
+	if len(ate.guards) != 1 || ate.guards[0].OriginalWorker != "worker-B" ||
+		ate.guards[0].UID != binding.ActorUID || !ate.guards[0].Supported {
+		t.Fatalf("revert guards = %+v", ate.guards)
 	}
 }
