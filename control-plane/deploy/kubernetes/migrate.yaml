@@ -24,6 +24,8 @@ spec:
           env:
             - name: CONTROL_MODE
               value: migrate
+            - name: CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE
+              value: /etc/control-plane-exemptions/credential-env-exemptions.json
             - name: CONTROL_BOOTSTRAP_FILE
               value: /etc/control-plane/bootstrap.json
             - name: CONTROL_DATABASE_URL
@@ -44,6 +46,9 @@ spec:
           volumeMounts:
             - name: routing
               mountPath: /etc/control-plane
+              readOnly: true
+            - name: credential-env-exemptions
+              mountPath: /etc/control-plane-exemptions
               readOnly: true
             - name: pg-ca
               mountPath: /etc/control-plane-pg
@@ -68,6 +73,9 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: credential-env-exemptions
+          configMap:
+            name: control-plane-credential-env-exemptions
         - name: pg-ca
           secret:
             secretName: pg-tls

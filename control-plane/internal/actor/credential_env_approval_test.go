@@ -1,11 +1,16 @@
 package actor
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestNewResolverCredentialEnvApproval(t *testing.T) {
@@ -75,5 +80,127 @@ func TestNewResolverCredentialEnvApproval(t *testing.T) {
 		CredentialFiles: map[string]string{"vela": tokenFile},
 	}}, time.Second, newPKI); err != nil {
 		t.Fatalf("CredentialFiles-only profile rejected without exemptions: %v", err)
+	}
+}
+
+type shippedK8sDoc struct {
+	Kind     string `yaml:"kind"`
+	Metadata struct {
+		Name string `yaml:"name"`
+	} `yaml:"metadata"`
+	Data map[string]string `yaml:"data"`
+}
+
+func decodeShippedK8sDocs(t *testing.T, path string) []shippedK8sDoc {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read shipped manifest: %v", err)
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var docs []shippedK8sDoc
+	for {
+		var doc shippedK8sDoc
+		if err := decoder.Decode(&doc); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("parse shipped manifest %s: %v", path, err)
+		}
+		docs = append(docs, doc)
+	}
+	return docs
+}
+
+// TestShippedProfilesLoadWithShippedCredentialEnvExemptions guards the fail-closed
+// upgrade path: the shipped local quickstart files and the shipped Kubernetes
+// manifests must approve exactly the legacy credentialEnv use in the shipped
+// profiles, wired into every workload that loads profiles.
+func TestShippedProfilesLoadWithShippedCredentialEnvExemptions(t *testing.T) {
+	t.Setenv("CONTROL_ACTOR_TOKEN", "safe-test-actor-token")
+	newPKI := newTestPKI(t).routerTLS
+	deployDir := filepath.Join("..", "..", "deploy")
+	check := func(name string, profiles map[string]Profile, exemptions CredentialEnvExemptions) {
+		t.Helper()
+		resolver, err := NewResolver(bindingStore{}, profiles, time.Second, newPKI,
+			WithCredentialEnvExemptions(exemptions))
+		if err != nil {
+			t.Fatalf("%s profiles rejected with shipped exemptions: %v", name, err)
+		}
+		resolver.Close()
+	}
+
+	// Local quickstart: profiles.local.json + credential-env-exemptions.local.json.
+	localProfiles, err := LoadProfiles(filepath.Join(deployDir, "profiles.local.json"))
+	if err != nil {
+		t.Fatalf("load shipped local profiles: %v", err)
+	}
+	localExemptions, err := LoadCredentialEnvExemptions(filepath.Join(deployDir, "credential-env-exemptions.local.json"))
+	if err != nil {
+		t.Fatalf("load shipped local exemptions: %v", err)
+	}
+	check("local", localProfiles, localExemptions)
+
+	// Kubernetes: control-plane-routing profiles.json + exemptions ConfigMap.
+	k8sManifestPath := filepath.Join(deployDir, "kubernetes", "control-plane.yaml")
+	var k8sProfiles, k8sExemptions string
+	for _, doc := range decodeShippedK8sDocs(t, k8sManifestPath) {
+		if doc.Kind != "ConfigMap" {
+			continue
+		}
+		switch doc.Metadata.Name {
+		case "control-plane-routing":
+			k8sProfiles = doc.Data["profiles.json"]
+		case "control-plane-credential-env-exemptions":
+			k8sExemptions = doc.Data["credential-env-exemptions.json"]
+		}
+	}
+	if k8sProfiles == "" || k8sExemptions == "" {
+		t.Fatal("shipped Kubernetes manifest is missing the routing profiles or the credentialEnv exemptions ConfigMap")
+	}
+	dir := t.TempDir()
+	profilesPath := filepath.Join(dir, "profiles.json")
+	exemptionsFile := filepath.Join(dir, "credential-env-exemptions.json")
+	if err := os.WriteFile(profilesPath, []byte(k8sProfiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exemptionsFile, []byte(k8sExemptions), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k8sProfilesMap, err := LoadProfiles(profilesPath)
+	if err != nil {
+		t.Fatalf("load shipped Kubernetes profiles: %v", err)
+	}
+	k8sExemptionsList, err := LoadCredentialEnvExemptions(exemptionsFile)
+	if err != nil {
+		t.Fatalf("load shipped Kubernetes exemptions: %v", err)
+	}
+	check("Kubernetes", k8sProfilesMap, k8sExemptionsList)
+
+	// Every workload that loads profiles must wire the exemptions file: the
+	// api/dispatcher/reconciler Deployments and the migration Job (bootstrap).
+	for _, tc := range []struct {
+		path string
+		want map[string]int
+	}{
+		{k8sManifestPath, map[string]int{
+			"name: control-plane-credential-env-exemptions":                       4, // ConfigMap + 3 volumes
+			"name: CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE":                        3, // api, dispatcher, reconciler
+			"value: /etc/control-plane-exemptions/credential-env-exemptions.json": 3,
+		}},
+		{filepath.Join(deployDir, "kubernetes", "migrate.yaml"), map[string]int{
+			"name: control-plane-credential-env-exemptions":                       1,
+			"name: CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE":                        1,
+			"value: /etc/control-plane-exemptions/credential-env-exemptions.json": 1,
+		}},
+	} {
+		data, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for needle, want := range tc.want {
+			if got := strings.Count(string(data), needle); got != want {
+				t.Errorf("%s: occurrences of %q = %d, want %d", filepath.Base(tc.path), needle, got, want)
+			}
+		}
 	}
 }

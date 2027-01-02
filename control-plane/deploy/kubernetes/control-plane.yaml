@@ -283,6 +283,25 @@ data:
       "isDefault": true
     }]
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: control-plane-credential-env-exemptions
+  namespace: vela-control-plane
+data:
+  # Approved legacy credentialEnv list for P7c (VELA-188,
+  # docs/credential-obo-governance.md §5.1). Fail-closed: only these
+  # profile/ref pairs may keep using credentialEnv, and only until expiresAt.
+  # Renew or remove before 2028-01-01T00:00:00Z.
+  credential-env-exemptions.json: |
+    [
+      {
+        "profile": "substrate",
+        "keys": ["vela"],
+        "expiresAt": "2028-01-01T00:00:00Z"
+      }
+    ]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -311,6 +330,8 @@ spec:
           env:
             - name: CONTROL_MODE
               value: api
+            - name: CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE
+              value: /etc/control-plane-exemptions/credential-env-exemptions.json
             - name: CONTROL_LISTEN_ADDR
               value: 0.0.0.0:8080
             - name: CONTROL_DATABASE_URL
@@ -356,6 +377,9 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: credential-env-exemptions
+              mountPath: /etc/control-plane-exemptions
+              readOnly: true
             - name: pg-ca
               mountPath: /etc/control-plane-pg
               readOnly: true
@@ -400,6 +424,9 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: credential-env-exemptions
+          configMap:
+            name: control-plane-credential-env-exemptions
         - name: pg-ca
           secret:
             secretName: pg-tls
@@ -512,6 +539,8 @@ spec:
           env:
             - name: CONTROL_MODE
               value: dispatcher
+            - name: CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE
+              value: /etc/control-plane-exemptions/credential-env-exemptions.json
             - name: CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -525,6 +554,9 @@ spec:
           volumeMounts:
             - name: routing
               mountPath: /etc/control-plane
+              readOnly: true
+            - name: credential-env-exemptions
+              mountPath: /etc/control-plane-exemptions
               readOnly: true
             - name: pg-ca
               mountPath: /etc/control-plane-pg
@@ -556,6 +588,9 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: credential-env-exemptions
+          configMap:
+            name: control-plane-credential-env-exemptions
         - name: pg-ca
           secret:
             secretName: pg-tls
@@ -607,6 +642,8 @@ spec:
           env:
             - name: CONTROL_MODE
               value: reconciler
+            - name: CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE
+              value: /etc/control-plane-exemptions/credential-env-exemptions.json
             - name: CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -645,6 +682,9 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: credential-env-exemptions
+              mountPath: /etc/control-plane-exemptions
+              readOnly: true
             - name: pg-ca
               mountPath: /etc/control-plane-pg
               readOnly: true
@@ -675,6 +715,9 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: credential-env-exemptions
+          configMap:
+            name: control-plane-credential-env-exemptions
         - name: pg-ca
           secret:
             secretName: pg-tls
