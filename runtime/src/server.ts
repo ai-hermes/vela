@@ -273,6 +273,7 @@ function validateBudgetSettlement(value: unknown): void {
 }
 
 function validateInputPayload(kind: InputKind, payload: unknown): unknown {
+  const runBudgetTestMode = process.env.VELA_TEST_RUN_BUDGET === "1";
   if (kind === "custom") return payload;
   if (!isPlainObject(payload)) {
     throw new HttpError(400, `payload for ${kind} must be an object`);
@@ -301,7 +302,9 @@ function validateInputPayload(kind: InputKind, payload: unknown): unknown {
       }
       return payload;
     case "result":
-      rejectUnknownFields(payload, ["output", "usage", "artifacts", "budgetSettlement"], "payload");
+      rejectUnknownFields(payload, [
+        "output", "usage", "artifacts", ...(runBudgetTestMode ? ["budgetSettlement"] : []),
+      ], "payload");
       if (!hasOwn(payload, "output")) throw new HttpError(400, "payload.output is required");
       if (payload.usage !== undefined) validateResultUsage(payload.usage);
       if (payload.artifacts !== undefined) {
@@ -311,7 +314,9 @@ function validateInputPayload(kind: InputKind, payload: unknown): unknown {
       if (payload.budgetSettlement !== undefined) validateBudgetSettlement(payload.budgetSettlement);
       return payload;
     case "error":
-      rejectUnknownFields(payload, ["code", "message", "budgetSettlement"], "payload");
+      rejectUnknownFields(payload, [
+        "code", "message", ...(runBudgetTestMode ? ["budgetSettlement"] : []),
+      ], "payload");
       if (!isNonEmptyString(payload.code)) {
         throw new HttpError(400, "payload.code must be a non-empty string");
       }

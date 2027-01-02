@@ -253,7 +253,7 @@ async function suite(t, target, fixture, testMode = false) {
     }
   });
   assert.ok([undefined, false, "fail", "fail+pending"].includes(features.runBudget));
-  if (testMode) assert.notEqual(features.runBudget, true);
+  if (testMode) assert.equal(features.runBudget, undefined);
   await t.test("budget capability", {
     skip: testMode || features.runBudget ? false : "target does not advertise runBudget",
   }, async (sub) => {

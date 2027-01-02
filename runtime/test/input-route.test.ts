@@ -102,7 +102,7 @@ const CLEAR_ENV = [
   "VELA_OPENAI_ADAPTER_MODULE",
   "AGENTGATEWAY_API_KEY", "VELA_MODEL_PROVIDER", "VELA_MODEL_ID", "VELA_LLM_BASE_URL",
   "VELA_LLM_PROVIDER", "VELA_LLM_MODEL", "VELA_LLM_API_KEY", "VELA_LLM_API", "VELA_LLM_CONTEXT_WINDOW",
-  "VELA_LLM_MAX_TOKENS",
+  "VELA_LLM_MAX_TOKENS", "VELA_TEST_RUN_BUDGET",
 ];
 
 function readLog(logPath: string): any[] {
@@ -453,6 +453,7 @@ test("input route: rejects malformed bodies with 400 before calling the adapter"
       ["result payload null", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: null }],
       ["result payload array", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: [] }],
       ["result unknown payload field", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: { output: null, extra: true } }],
+      ["result budgetSettlement without test mode", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: { output: null, budgetSettlement: { chargedTokens: 1 } } }],
       ["result missing output", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: {} }],
       ["result usage object", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: { output: null, usage: {} } }],
       ["result usage null item", { idempotencyKey: "k", kind: "result", target: "pi_1", payload: { output: null, usage: [null] } }],
@@ -473,6 +474,7 @@ test("input route: rejects malformed bodies with 400 before calling the adapter"
       ["error payload null", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: null }],
       ["error payload array", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: [] }],
       ["error unknown field", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: { code: "c", message: "m", extra: true } }],
+      ["error budgetSettlement without test mode", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: { code: "c", message: "m", budgetSettlement: { chargedTokens: 1 } } }],
       ["error missing code", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: { message: "m" } }],
       ["error empty code", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: { code: "", message: "m" } }],
       ["error numeric code", { idempotencyKey: "k", kind: "error", target: "pi_1", payload: { code: 5, message: "m" } }],
@@ -501,6 +503,26 @@ test("input route: rejects malformed bodies with 400 before calling the adapter"
       inputId: `in_${boundary.idempotencyKey}`,
       accepted: true,
     });
+  } finally { await actor.stop(); }
+});
+
+test("input route: accepts budgetSettlement only with the run-budget test switch", async () => {
+  const actor = await launch({ VELA_TEST_RUN_BUDGET: "1" });
+  try {
+    const result = await actor.api("/submissions/1/input", {
+      idempotencyKey: "settle-result",
+      kind: "result",
+      target: "pi_1",
+      payload: { output: "child", budgetSettlement: { chargedTokens: 12, chargedCostNanoUsd: 3 } },
+    }, 202);
+    assert.deepEqual(result, { submissionId: 1, inputId: "in_settle-result", accepted: true });
+    const error = await actor.api("/submissions/1/input", {
+      idempotencyKey: "settle-error",
+      kind: "error",
+      target: "pi_2",
+      payload: { code: "cancelled", message: "stop", budgetSettlement: { chargedTokens: 4 } },
+    }, 202);
+    assert.deepEqual(error, { submissionId: 1, inputId: "in_settle-error", accepted: true });
   } finally { await actor.stop(); }
 });
 
