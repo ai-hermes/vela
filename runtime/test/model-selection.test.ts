@@ -272,6 +272,35 @@ test("per-submission switching within one conversation, queued switch and restar
   }
 });
 
+test("pi-durable: explicit model applies to the first idle admission and after idle conversation", { timeout: 60000 }, async () => {
+  const requested: string[] = [];
+  const server = await mock((call) => {
+    requested.push(String(call.body.model));
+    return { text: "ok" };
+  });
+  const actor = await launch({
+    harnessId: `model-idle-${randomUUID().slice(0, 8)}`, mockUrl: server.url, extraModel: "mock-extra",
+  });
+  try {
+    // First submission on a fresh idle conversation with a non-default explicit model.
+    const first = await actor.api("/submissions", { requestId: "idle-1", prompt: "first", model: EXTRA_REF }, 202);
+    const firstDone = await actor.done(first.submissionId);
+    assert.deepEqual(firstDone.model, EXTRA_REF);
+    assert.equal(firstDone.answerEntry.model[0].model, "mock-extra");
+
+    // Conversation is idle again: a later explicit model must also configure the next run.
+    const second = await actor.api("/submissions", { requestId: "idle-2", prompt: "second", model: MODEL_REF }, 202);
+    const secondDone = await actor.done(second.submissionId);
+    assert.deepEqual(secondDone.model, MODEL_REF);
+    assert.equal(secondDone.answerEntry.model[0].model, "mock-model");
+
+    assert.deepEqual(requested, ["mock-extra", "mock-model"]);
+  } finally {
+    await actor.stop();
+    await server.close();
+  }
+});
+
 test("/input message-created submissions inherit the target submission's model", { timeout: 60000 }, async () => {
   const server = await mock((call) =>
     call.index === 1 ? { text: "held", delayMs: 400 } : { text: "ok" },
