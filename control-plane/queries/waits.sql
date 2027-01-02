@@ -6,12 +6,16 @@ FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE;
 
+-- Ordinary observations preserve void waits as tombstones. Rollback
+-- compensation inserts a successor only after verifying the restored target.
 -- name: OpenSubmissionWait :one
 INSERT INTO vela.request_waits
     (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
-VALUES ($1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10)
-ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING
+SELECT $1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10
+WHERE NOT EXISTS (SELECT FROM vela.request_waits
+    WHERE request_uuid = $3 AND pending_id = $5 AND subject_type = 'submission_input' AND state = 'void')
+ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' AND state <> 'void' DO NOTHING
 RETURNING id;
 
 -- name: VoidMissingSubmissionWaits :execrows
@@ -357,6 +361,8 @@ SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submiss
 FROM vela.request_waits
 WHERE tenant_id = $1 AND request_uuid = $2 AND pending_id = $3
   AND subject_type = 'submission_input'
+ORDER BY (state <> 'void') DESC, created_at DESC, id DESC
+LIMIT 1
 FOR UPDATE;
 
 -- name: LookupSubmissionWaitByPending :one
@@ -368,7 +374,9 @@ SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submiss
        created_at, updated_at, resolved_at, accepted_at, cleared_at
 FROM vela.request_waits
 WHERE tenant_id = $1 AND request_uuid = $2 AND pending_id = $3
-  AND subject_type = 'submission_input';
+  AND subject_type = 'submission_input'
+ORDER BY (state <> 'void') DESC, created_at DESC, id DESC
+LIMIT 1;
 
 -- name: ClaimWaitByID :one
 UPDATE vela.request_waits
