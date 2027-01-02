@@ -26,21 +26,25 @@ WHERE r.binding_id = $1 AND r.status = 'queued' AND r.actor_submission_id IS NUL
 // SettleExpiredConfigBusyWaits shares Q12's unknown-outcome guard. The
 // aggregate row remains locked through each request's terminal transaction.
 func (s *Store) SettleExpiredConfigBusyWaits(ctx context.Context, lease ConfigSwitchLease, actorUID string) error {
+	check := func(tx pgx.Tx) error {
+		var owned bool
+		err := tx.QueryRow(ctx, `SELECT true FROM vela.aggregate_bindings a WHERE `+configBusyOwner+
+			` FOR NO KEY UPDATE OF a`, lease.BindingID, lease.Owner, lease.Epoch).Scan(&owned)
+		return aggregateLeaseError(err)
+	}
+	return s.settleExpiredConfigBusyWaits(ctx, lease.BindingID, actorUID, check)
+}
+
+func (s *Store) settleExpiredConfigBusyWaits(ctx context.Context, bindingID uuid.UUID, actorUID string, check func(pgx.Tx) error) error {
 	rows, err := s.pool.Query(ctx, `SELECT r.id `+configBusyWaits+
 		` AND r.created_at <= clock_timestamp() - ($3::bigint * interval '1 microsecond')
-ORDER BY r.created_at, r.id`, lease.BindingID, actorUID, domain.ConfigWaitLimit.Microseconds())
+ORDER BY r.created_at, r.id`, bindingID, actorUID, domain.ConfigWaitLimit.Microseconds())
 	if err != nil {
 		return fmt.Errorf("list expired config waits: %w", err)
 	}
 	expired, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 	if err != nil {
 		return err
-	}
-	check := func(tx pgx.Tx) error {
-		var owned bool
-		err := tx.QueryRow(ctx, `SELECT true FROM vela.aggregate_bindings a WHERE `+configBusyOwner+
-			` FOR NO KEY UPDATE OF a`, lease.BindingID, lease.Owner, lease.Epoch).Scan(&owned)
-		return aggregateLeaseError(err)
 	}
 	for _, id := range expired {
 		if err := s.settleRequest(ctx, domain.UnavailableConfigSettlement(id), check); err != nil && !errors.Is(err, ErrDispatchOutcomeUnknown) {
@@ -72,18 +76,8 @@ FOR NO KEY UPDATE OF a`, lease.BindingID, lease.Owner, lease.Epoch, actorUID).Sc
 		if err := tx.QueryRow(ctx, `SELECT min(r.created_at) `+configBusyWaits, lease.BindingID, actorUID).Scan(&oldest); err != nil {
 			return err
 		}
-		if deadline == nil {
-			seconds = nextConfigBusyWindow(seconds, oldest != nil)
-			until := now.Add(time.Duration(seconds) * time.Second)
-			deadline = &until
-		}
-		if oldest != nil {
-			budget := oldest.Add(domain.ConfigWaitLimit)
-			if budget.Before(*deadline) {
-				deadline = &budget
-			}
-		}
-		if expired = !now.Before(*deadline); expired {
+		until, seconds := configBusyDeadline(now, deadline, oldest, seconds)
+		if expired = !now.Before(until); expired {
 			return nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE vela.actor_config_assignments SET busy_window_seconds = $3,
@@ -93,7 +87,7 @@ WHERE binding_id = $1 AND actor_uid = $2`, lease.BindingID, actorUID, seconds, C
 			ConfigSwitchFailurePrefix); err != nil {
 			return err
 		}
-		return scheduleConfigDrainRecheck(ctx, tx, lease, deadline)
+		return scheduleConfigDrainRecheck(ctx, tx, lease, &until)
 	})
 	if err != nil {
 		return false, fmt.Errorf("schedule config busy recheck: %w", err)
@@ -118,6 +112,21 @@ WHERE `+configSwitchOwner+` AND a.switch_phase IN ('claimed', 'draining', 'prepa
 		return domain.ErrAggregateStateChanged
 	}
 	return err
+}
+
+func configBusyDeadline(now time.Time, deadline, oldest *time.Time, seconds int) (time.Time, int) {
+	if deadline == nil {
+		seconds = nextConfigBusyWindow(seconds, oldest != nil)
+		until := now.Add(time.Duration(seconds) * time.Second)
+		deadline = &until
+	}
+	if oldest != nil {
+		budget := oldest.Add(domain.ConfigWaitLimit)
+		if budget.Before(*deadline) {
+			return budget, seconds
+		}
+	}
+	return *deadline, seconds
 }
 
 func nextConfigBusyWindow(previous int, waiting bool) int {

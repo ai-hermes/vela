@@ -40,6 +40,8 @@ func (s *Store) SaveSharedConfigPlan(ctx context.Context, lease AssignmentLease,
 UPDATE vela.actor_config_assignments x
 SET target_digest = NULLIF($5, ''), desired_digests = COALESCE($6, desired_digests), status = $7,
     blocked_reason = CASE WHEN $7 = 'blocked' THEN $8 END, last_error = NULLIF($8, ''),
+    busy_window_seconds = CASE WHEN $7 IN ('pending', 'retry_wait') AND target_digest = $5
+      THEN busy_window_seconds ELSE 0 END,
     attempts = CASE WHEN $7 IN ('retry_wait', 'stale') THEN LEAST(attempts, 63) + 1
                     WHEN $7 = 'pending' THEN attempts ELSE 0 END,
     retry_at = CASE WHEN $7 IN ('retry_wait', 'stale')
