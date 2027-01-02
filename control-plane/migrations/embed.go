@@ -75,4 +75,4 @@ var FileNames = []string{
 	"061_ready_skill_license_basis.sql",
 }
 
-const Version = 61
+const Version = 60
