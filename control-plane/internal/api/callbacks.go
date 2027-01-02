@@ -27,8 +27,8 @@ type callbackEndpointStore interface {
 
 type callbackRequestStore interface {
 	ResolveCallbackEndpointForRequest(context.Context, string, uuid.UUID, string) (uuid.UUID, error)
-	CreateRequestWithCallbackEndpoint(context.Context, string, uuid.UUID, string, string, string, *string) (domain.Request, bool, error)
-	CreateRequestWithBindingWithCallbackEndpoint(context.Context, string, uuid.UUID, uuid.UUID, string, string, string, *string) (domain.Request, bool, error)
+	CreateRequestWithCallbackEndpoint(context.Context, string, uuid.UUID, string, string, string, *string, ...*domain.ModelRef) (domain.Request, bool, error)
+	CreateRequestWithBindingWithCallbackEndpoint(context.Context, string, uuid.UUID, uuid.UUID, string, string, string, *string, ...*domain.ModelRef) (domain.Request, bool, error)
 }
 
 type callbackEndpointCreateInput struct {

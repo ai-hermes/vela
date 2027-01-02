@@ -24,6 +24,7 @@ type requestResponse struct {
 	PromptPreview     string                 `json:"promptPreview"`
 	PromptTruncated   bool                   `json:"promptTruncated"`
 	Prompt            *string                `json:"prompt,omitempty"`
+	Model             *domain.ModelRef       `json:"model"`
 	Status            string                 `json:"status"`
 	ActorSubmissionID *int64                 `json:"actorSubmissionId,omitempty"`
 	Answer            *answerResponse        `json:"answer,omitempty"`
@@ -137,6 +138,7 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 		HarnessID: request.HarnessID, RequestID: request.RequestID,
 		AggregateID: request.AggregateID, PromptHash: request.PromptHash,
 		PromptPreview: preview, PromptTruncated: truncated,
+		Model:  request.Model,
 		Status: request.Status, ActorSubmissionID: request.ActorSubmissionID,
 		Result: sanitizeResult(request.Result), LastError: request.LastError,
 		Waiting: request.Waiting, ParentRequestID: request.ParentRequestID,

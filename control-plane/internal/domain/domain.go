@@ -21,6 +21,7 @@ type Request struct {
 	AggregateID       string          `json:"aggregateId"`
 	Prompt            string          `json:"-"`
 	PromptHash        string          `json:"promptHash"`
+	Model             *ModelRef       `json:"model"`
 	Status            string          `json:"status"`
 	ActorSubmissionID *int64          `json:"actorSubmissionId,omitempty"`
 	Result            json.RawMessage `json:"result,omitempty"`

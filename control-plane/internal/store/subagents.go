@@ -307,6 +307,15 @@ func (d *subagentDispatcher) insertChild(args domain.CallAgentArguments, targetA
 	if len(args.Artifacts) > 0 {
 		artifacts = append([]byte(nil), args.ArtifactsJSON...)
 	}
+	var childModel *domain.ModelRef
+	revision, revisionErr := d.q.GetActiveConfigRevision(d.ctx, db.GetActiveConfigRevisionParams{
+		TenantID: d.parent.TenantID, AgentID: targetAgentID,
+	})
+	if revisionErr == nil {
+		childModel = domain.ModelParamsFromConfig(revision.Config).DefaultModel
+	} else if !errors.Is(revisionErr, pgx.ErrNoRows) {
+		return domain.SubagentDispatched{}, nil, fmt.Errorf("load child agent active revision for wait %s: %w", d.waitID, revisionErr)
+	}
 	childID := uuid.New()
 	baseRequestID := "sub:" + d.waitID.String()
 	requestID := baseRequestID
@@ -330,6 +339,7 @@ func (d *subagentDispatcher) insertChild(args domain.CallAgentArguments, targetA
 			BudgetTokens:     pgtype.Int8{Int64: budgetTokens, Valid: true},
 			BudgetDeadlineAt: pgtype.Timestamptz{Time: deadline, Valid: !deadline.IsZero()},
 			Artifacts:        artifacts,
+			Model:            encodeRequestModel(childModel),
 		})
 		if insertErr != nil {
 			if _, rollbackErr := d.tx.Exec(d.ctx, "ROLLBACK TO SAVEPOINT subagent_request_insert"); rollbackErr != nil {

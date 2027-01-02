@@ -172,10 +172,13 @@ func (a API) createConfigRevision(c *gin.Context) {
 	}
 	revision, err := store.CreateConfigRevision(c.Request.Context(), tenantID, agentID, input.RevisionID, input.Config, createdBy, input.RequireApproval)
 	if !a.writeConfigRevisionError(c, err) {
+		var invalidModelParams *domain.InvalidModelParamsError
 		reason := "create_failed"
 		switch {
 		case errors.Is(err, domain.ErrInvalidMCPServers):
 			reason = "invalid_mcp_servers"
+		case errors.As(err, &invalidModelParams):
+			reason = "invalid_model_params"
 		case errors.Is(err, domain.ErrInvalidConfig), errors.Is(err, domain.ErrInvalidAlias):
 			reason = "invalid_config"
 		}
@@ -594,9 +597,12 @@ func skillErrorResponse(err error) (int, string) {
 }
 
 func (a API) writeConfigRevisionError(c *gin.Context, err error) bool {
+	var invalidModelParams *domain.InvalidModelParamsError
 	switch {
 	case err == nil:
 		return true
+	case errors.As(err, &invalidModelParams):
+		c.JSON(http.StatusBadRequest, gin.H{"error": invalidModelParams.Error()})
 	case errors.Is(err, pgx.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
 	case errors.Is(err, domain.ErrApprovalPrincipal):

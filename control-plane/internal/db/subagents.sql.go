@@ -471,11 +471,11 @@ const insertSubagentRequest = `-- name: InsertSubagentRequest :execrows
 INSERT INTO vela.agent_requests
     (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
      agent_id, binding_id, status, origin, parent_request_id, root_request_id,
-     parent_wait_id, call_depth, call_path, budget_tokens, budget_deadline_at, artifacts)
+     parent_wait_id, call_depth, call_path, budget_tokens, budget_deadline_at, artifacts, model)
 SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text,
        $8::uuid, $9::uuid, 'queued', 'subagent', $10::uuid, $11::uuid, $12::uuid,
        parent.call_depth + 1, parent.call_path || ARRAY[parent.agent_id]::uuid[],
-       $13::bigint, $14::timestamptz, $15::jsonb
+       $13::bigint, $14::timestamptz, $15::jsonb, $16::jsonb
 FROM vela.agent_requests parent
 WHERE parent.id = $10::uuid AND parent.tenant_id = $2::text
 ON CONFLICT (parent_wait_id) WHERE parent_wait_id IS NOT NULL DO NOTHING
@@ -497,6 +497,7 @@ type InsertSubagentRequestParams struct {
 	BudgetTokens     pgtype.Int8        `json:"budget_tokens"`
 	BudgetDeadlineAt pgtype.Timestamptz `json:"budget_deadline_at"`
 	Artifacts        []byte             `json:"artifacts"`
+	Model            []byte             `json:"model"`
 }
 
 func (q *Queries) InsertSubagentRequest(ctx context.Context, arg InsertSubagentRequestParams) (int64, error) {
@@ -516,6 +517,7 @@ func (q *Queries) InsertSubagentRequest(ctx context.Context, arg InsertSubagentR
 		arg.BudgetTokens,
 		arg.BudgetDeadlineAt,
 		arg.Artifacts,
+		arg.Model,
 	)
 	if err != nil {
 		return 0, err

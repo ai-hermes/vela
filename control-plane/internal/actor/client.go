@@ -81,6 +81,7 @@ type SubmitRequest struct {
 	AgentID     uuid.UUID `json:"agentId"`
 
 	Config *domain.ConfigReference `json:"config,omitempty"`
+	Model  *domain.ModelRef        `json:"model,omitempty"`
 }
 
 // defaultResponseMaxBytes bounds Actor JSON bodies when no explicit limit is
@@ -258,6 +259,15 @@ func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, e
 		}
 		if !supported {
 			input.Config = nil
+		}
+	}
+	if input.Model != nil {
+		capabilities, err := c.Capabilities(ctx)
+		if err != nil {
+			return Submission{}, err
+		}
+		if !capabilities.Features.ModelSelection {
+			input.Model = nil
 		}
 	}
 	body, err := json.Marshal(input)
@@ -482,8 +492,9 @@ type Capabilities struct {
 // CapabilitiesFeatures is the optional v2 feature set. Absent fields indicate
 // unsupported capabilities.
 type CapabilitiesFeatures struct {
-	Artifacts bool            `json:"artifacts"`
-	RunBudget json.RawMessage `json:"runBudget,omitempty"`
+	Artifacts      bool            `json:"artifacts"`
+	RunBudget      json.RawMessage `json:"runBudget,omitempty"`
+	ModelSelection bool            `json:"modelSelection"`
 	// Ignore non-boolean values so this advisory capability cannot affect readiness.
 	SubmissionIdentity json.RawMessage `json:"submissionIdentity,omitempty"`
 	ConfigRevision     json.RawMessage `json:"configRevision,omitempty"`

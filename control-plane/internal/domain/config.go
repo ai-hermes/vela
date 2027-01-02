@@ -800,7 +800,11 @@ func NormalizeAgentConfig(raw json.RawMessage, agentID uuid.UUID) (NormalizedAge
 	if len(config.Prompt) > MaxConfigPromptBytes || len(config.Instructions) > MaxConfigInstrBytes {
 		return NormalizedAgentConfig{}, fmt.Errorf("%w: prompt or instructions exceed bounds", ErrInvalidConfig)
 	}
-	if err := validateJSONObject("modelParams", config.ModelParams, MaxConfigModelBytes); err != nil {
+	if _, err := decodeConfigJSONObject("modelParams", config.ModelParams, MaxConfigModelBytes); err != nil {
+		reason := strings.TrimPrefix(err.Error(), ErrInvalidConfig.Error()+": ")
+		return NormalizedAgentConfig{}, &InvalidModelParamsError{Reason: reason}
+	}
+	if _, err := ParseModelParams(config.ModelParams); err != nil {
 		return NormalizedAgentConfig{}, err
 	}
 	if len(config.RunBudget) > 0 {

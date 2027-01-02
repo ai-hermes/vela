@@ -153,7 +153,7 @@ RETURNING id;
 INSERT INTO vela.agent_requests
     (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
      agent_id, binding_id, status, origin, parent_request_id, root_request_id,
-     parent_wait_id, call_depth, call_path, budget_tokens, budget_deadline_at, artifacts)
+     parent_wait_id, call_depth, call_path, budget_tokens, budget_deadline_at, artifacts, model)
 SELECT sqlc.arg(id)::uuid, sqlc.arg(tenant_id)::text, sqlc.arg(harness_id)::text,
        sqlc.arg(request_id)::text, sqlc.arg(aggregate_id)::text, sqlc.arg(prompt)::text,
        sqlc.arg(prompt_hash)::text, sqlc.arg(agent_id)::uuid, sqlc.arg(binding_id)::uuid,
@@ -161,7 +161,7 @@ SELECT sqlc.arg(id)::uuid, sqlc.arg(tenant_id)::text, sqlc.arg(harness_id)::text
        sqlc.arg(root_request_id)::uuid, sqlc.arg(parent_wait_id)::uuid,
        parent.call_depth + 1, parent.call_path || ARRAY[parent.agent_id]::uuid[],
        sqlc.arg(budget_tokens)::bigint, sqlc.arg(budget_deadline_at)::timestamptz,
-       sqlc.arg(artifacts)::jsonb
+       sqlc.arg(artifacts)::jsonb, sqlc.narg(model)::jsonb
 FROM vela.agent_requests parent
 WHERE parent.id = sqlc.arg(parent_request_id)::uuid
   AND parent.tenant_id = sqlc.arg(tenant_id)::text

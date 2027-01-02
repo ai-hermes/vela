@@ -167,7 +167,7 @@ func (s *callbackAPIStore) ResolveCallbackEndpointForRequest(_ context.Context, 
 	return uuid.Nil, store.ErrCallbackEndpointNotRegistered
 }
 
-func (s *callbackAPIStore) CreateRequestWithCallbackEndpoint(_ context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string) (domain.Request, bool, error) {
+func (s *callbackAPIStore) CreateRequestWithCallbackEndpoint(_ context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string, _ ...*domain.ModelRef) (domain.Request, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := tenantID + "/" + agentID.String() + "/" + requestID
@@ -196,8 +196,8 @@ func (s *callbackAPIStore) CreateRequestWithCallbackEndpoint(_ context.Context, 
 	return request, true, nil
 }
 
-func (s *callbackAPIStore) CreateRequestWithBindingWithCallbackEndpoint(_ context.Context, tenantID string, agentID, _ uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string) (domain.Request, bool, error) {
-	return s.CreateRequestWithCallbackEndpoint(context.Background(), tenantID, agentID, requestID, aggregateID, prompt, callbackURL)
+func (s *callbackAPIStore) CreateRequestWithBindingWithCallbackEndpoint(_ context.Context, tenantID string, agentID, _ uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string, models ...*domain.ModelRef) (domain.Request, bool, error) {
+	return s.CreateRequestWithCallbackEndpoint(context.Background(), tenantID, agentID, requestID, aggregateID, prompt, callbackURL, models...)
 }
 
 func newCallbackAPITestEnv(t *testing.T) (*httptest.Server, *callbackAPIStore, *policy.KeyRing, *bytes.Buffer) {
