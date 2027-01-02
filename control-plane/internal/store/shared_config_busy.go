@@ -11,9 +11,13 @@ import (
 const sharedConfigBusyOwner = sharedSwitchGuard + ` AND switch_phase IN ('preparing', 'draining') AND ` + configSwitchDrained
 
 func (s *Store) SettleExpiredSharedConfigBusyWaits(ctx context.Context, lease AssignmentLease) error {
+	return s.settleExpiredSharedConfigWaits(ctx, lease, sharedConfigBusyOwner)
+}
+
+func (s *Store) settleExpiredSharedConfigWaits(ctx context.Context, lease AssignmentLease, guard string) error {
 	check := func(tx pgx.Tx) error {
 		var owned bool
-		err := tx.QueryRow(ctx, `SELECT true FROM vela.actor_config_assignments WHERE `+sharedConfigBusyOwner+
+		err := tx.QueryRow(ctx, `SELECT true FROM vela.actor_config_assignments WHERE `+guard+
 			` FOR UPDATE`, lease.BindingID, lease.ActorUID, lease.Owner, lease.Epoch).Scan(&owned)
 		return aggregateLeaseError(err)
 	}

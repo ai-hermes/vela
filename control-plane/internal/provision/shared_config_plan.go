@@ -13,55 +13,75 @@ import (
 
 var ErrSharedConfigBaseDrift = errors.New("shared config base template drift")
 
+type SharedConfigSource struct {
+	Template  *pb.ActorTemplate
+	Gate      domain.BindingConfigGate
+	Suspended bool
+}
+
 // ProbeSharedConfig checks the actual Actor template before measuring the pinned
-// runtime. Unavailable Actors leave the previous observation intact.
-func (p *Provisioner) ProbeSharedConfig(ctx context.Context, b domain.Binding) (*pb.ActorTemplate, domain.BindingConfigGate, error) {
-	var gate domain.BindingConfigGate
+// runtime. A suspended Actor can only use a previous runtime observation.
+func (p *Provisioner) ProbeSharedConfig(ctx context.Context, b domain.Binding) (SharedConfigSource, error) {
+	var source SharedConfigSource
 	profile := p.Profiles[b.ClusterID]
 	if b.AggregateID != "" || profile.SubstrateVersion != domain.ConfigImageVolumeVersion {
-		return nil, gate, nil
+		return source, nil
 	}
 	client, err := p.ateFor(profile)
 	if err != nil {
-		return nil, gate, err
+		return source, err
 	}
 	templates, ok := client.(TemplateAPI)
 	if !ok || !templates.ImageVolumeSwapEnabled() {
-		return nil, gate, nil
+		return source, nil
 	}
 	current, err := client.GetActor(ctx, b.Atespace, b.ActorName)
 	if err != nil {
-		return nil, gate, err
+		return source, err
 	}
 	if current.UID != b.ActorUID {
-		return nil, gate, actor.ErrPinnedIdentityMismatch
+		return source, actor.ErrPinnedIdentityMismatch
 	}
-	if current.State != sharedActorRunning {
-		return nil, gate, nil
+	source.Suspended = current.State == sharedActorSuspended
+	if current.State != sharedActorRunning && !source.Suspended {
+		return source, nil
 	}
-	gate = domain.BindingConfigGate{SubstrateVersion: profile.SubstrateVersion, MeasuredAt: p.now()}
+	incompatible := domain.BindingConfigGate{SubstrateVersion: profile.SubstrateVersion, MeasuredAt: p.now()}
 	if current.TemplateName == "" || current.TemplateAtespace != b.Atespace {
-		return nil, gate, nil
+		source.Gate = incompatible
+		return source, nil
 	}
-	source, err := templates.GetActorTemplate(ctx, current.TemplateAtespace, current.TemplateName)
+	template, err := templates.GetActorTemplate(ctx, current.TemplateAtespace, current.TemplateName)
 	if err != nil {
-		return nil, domain.BindingConfigGate{}, err
+		return source, err
 	}
-	if _, err := configImageVolume(source, "runtime"); err != nil {
-		return nil, gate, nil
+	if _, err := configImageVolume(template, "runtime"); err != nil {
+		source.Gate = incompatible
+		return source, nil
 	}
+	source.Template = template
+	if source.Suspended {
+		return source, nil
+	}
+	source.Gate, err = p.probeSharedConfigWithoutWake(ctx, b)
+	return source, err
+}
+
+func (p *Provisioner) probeSharedConfigWithoutWake(ctx context.Context, b domain.Binding) (domain.BindingConfigGate, error) {
 	prober, ok := p.Prober.(interface {
 		ProbeConfigWithoutWake(context.Context, domain.Binding, string) (domain.BindingConfigGate, error)
 	})
 	if !ok {
-		return nil, domain.BindingConfigGate{}, errors.New("shared config capability probe unavailable")
+		return domain.BindingConfigGate{}, errors.New("shared config capability probe unavailable")
 	}
 	adapter, err := p.HarnessAdapter(ctx, b.TenantID, b.AgentID)
 	if err != nil {
-		return nil, domain.BindingConfigGate{}, err
+		return domain.BindingConfigGate{}, err
 	}
-	gate, err = prober.ProbeConfigWithoutWake(ctx, b, adapter)
-	return source, gate, err
+	if err := actor.CheckLease(ctx); err != nil {
+		return domain.BindingConfigGate{}, err
+	}
+	return prober.ProbeConfigWithoutWake(ctx, b, adapter)
 }
 
 func (p *Provisioner) SharedConfigSwitchTarget(ctx context.Context, b domain.Binding, a store.ActorConfigAssignment,

@@ -78,7 +78,7 @@ WHERE binding_id = $1`, b.ID, old.Digest)
 		store.AssignmentLease{AssignmentKey: key, Owner: "planner", Epoch: plan.FenceEpoch}, time.Minute, next.Digest,
 		store.SharedConfigSwitchTarget{PreviousAtespace: b.Atespace, PreviousTemplate: "old",
 			Mount: store.VerifiedConfigMount{Digests: []string{old.Digest, next.Digest}, TemplateName: "target",
-				BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 1, ImageReference: image}})
+				BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 1, ImageReference: image}}, false)
 	check(err)
 	ate := &sharedLifecycleAte{current: ateapi.Actor{UID: b.ActorUID, State: "ACTOR_STATE_RUNNING",
 		TemplateAtespace: b.Atespace, TemplateName: "old"}, image: image}

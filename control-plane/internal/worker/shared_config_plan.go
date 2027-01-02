@@ -63,12 +63,23 @@ func (r *ConfigReconciler) planSharedConfig(ctx context.Context, id uuid.UUID) e
 	}
 	work, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
-	source, gate, err := r.Switch.ProbeSharedConfig(work, b)
+	source, err := r.Switch.ProbeSharedConfig(work, b)
 	save := func(desired []string, status store.AssignmentStatus, reason string) error {
-		return r.Store.SaveSharedConfigPlan(ctx, lease, gate, rev.Digest, desired, status, reason)
+		return r.Store.SaveSharedConfigPlan(ctx, lease, source.Gate, rev.Digest, desired, status, reason)
 	}
 	if err != nil {
 		return errors.Join(err, save(nil, store.AssignmentRetryWait, "shared config eligibility probe unavailable"))
+	}
+	gate := source.Gate
+	if source.Suspended && source.Template != nil {
+		gate, err = r.Store.GetBindingConfigGate(work, b.ID)
+		if err != nil {
+			return err
+		}
+		// An echo observation cannot establish suspended eligibility.
+		if !gate.AllowsMaterialization(version) {
+			return nil
+		}
 	}
 	if gate.MeasuredAt.IsZero() {
 		return nil
@@ -92,6 +103,15 @@ func (r *ConfigReconciler) planSharedConfig(ctx context.Context, id uuid.UUID) e
 		}
 		return save(decision.Desired, store.AssignmentReady, "")
 	}
+	if source.Suspended {
+		demand, err := r.Store.SharedConfigQueuedWakeDemand(work, key, false)
+		if err != nil {
+			return err
+		}
+		if !demand {
+			return save(decision.Desired, store.AssignmentPending, "")
+		}
+	}
 	pricing, err := r.Publisher.MountedPricing(work, b.TenantID, a)
 	if err != nil {
 		return errors.Join(err, save(decision.Desired, store.AssignmentRetryWait, "shared config pricing unavailable"))
@@ -103,7 +123,7 @@ func (r *ConfigReconciler) planSharedConfig(ctx context.Context, id uuid.UUID) e
 	if err != nil {
 		return errors.Join(err, save(decision.Desired, store.AssignmentRetryWait, "shared config composite unavailable"))
 	}
-	target, err := r.Switch.SharedConfigSwitchTarget(work, b, a, source, image, decision.Desired)
+	target, err := r.Switch.SharedConfigSwitchTarget(work, b, a, source.Template, image, decision.Desired)
 	if errors.Is(err, provision.ErrSharedConfigBaseDrift) {
 		return save(decision.Desired, store.AssignmentStale, err.Error())
 	}
@@ -113,7 +133,7 @@ func (r *ConfigReconciler) planSharedConfig(ctx context.Context, id uuid.UUID) e
 	if err := save(decision.Desired, store.AssignmentPending, ""); err != nil {
 		return err
 	}
-	switchLease, err := r.Store.ClaimSharedConfigSwitch(work, b, lease, time.Minute, rev.Digest, target)
+	switchLease, err := r.Store.ClaimSharedConfigSwitch(work, b, lease, time.Minute, rev.Digest, target, source.Suspended)
 	if err != nil {
 		return err
 	}
