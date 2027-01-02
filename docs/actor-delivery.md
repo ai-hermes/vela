@@ -500,6 +500,9 @@ shared 的 fence 必须覆盖整个 binding，不能只检查 digest。
 Admin 注册的 `configSwitchOptIn: true` 与 shared binding 在同一事务创建 assignment；
 无 assignment 即未 opt-in。`switch_phase` 非空时整个 shared binding 被 fence，lease 过期后
 fence 仍保留，直至新 owner 收敛并清除。常规 assignment lease 的更新不触发 fence。
+派发领取 shared claim 时在同一事务中以 `FOR SHARE` 读取 assignment，和切换的 `FOR UPDATE`
+互斥。fence 先取得时延后普通派发且不扣 attempts；claim 先取得时切换等待该 claim 收敛。
+shared claim 的 `fence_epoch` 固定为 `-1`，未 opt-in 的 Dispatcher 继续走 echo 路径。
 
 **派生模板追踪 base 漂移**。模板名由 `base template name+uid+version` 与 `bundleDigest` 的 hash 派生，
 满足 DNS label 长度。assignment 保存 base name/uid/version 与派生模板名。Reconciler 定期

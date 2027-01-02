@@ -12,6 +12,7 @@ import (
 )
 
 var ErrDispatchConfigNotMounted = errors.New("pinned dispatch config is not mounted")
+var ErrSharedConfigNotOptedIn = errors.New("shared binding has not opted into config switching")
 
 type DispatchClaim struct {
 	RequestID uuid.UUID
@@ -26,6 +27,21 @@ type DispatchClaim struct {
 // A prior claim remains exclusive even after expiration, pending reconciliation.
 func (s *Store) ClaimDispatch(ctx context.Context, request domain.Request, binding domain.Binding,
 	deployedVersion string, ttl time.Duration) (DispatchClaim, error) {
+	return s.claimDispatch(ctx, request, binding, deployedVersion, ttl, false)
+}
+
+// ClaimOptedInSharedDispatch lets the Dispatcher retain its echo path for
+// shared bindings without an assignment.
+func (s *Store) ClaimOptedInSharedDispatch(ctx context.Context, request domain.Request, binding domain.Binding,
+	deployedVersion string, ttl time.Duration) (DispatchClaim, error) {
+	if binding.AggregateID != "" {
+		return DispatchClaim{}, domain.ErrAggregateStateChanged
+	}
+	return s.claimDispatch(ctx, request, binding, deployedVersion, ttl, true)
+}
+
+func (s *Store) claimDispatch(ctx context.Context, request domain.Request, binding domain.Binding,
+	deployedVersion string, ttl time.Duration, requireSharedOptIn bool) (DispatchClaim, error) {
 	var claim DispatchClaim
 	micros, err := leaseMicros(ttl)
 	if err != nil {
@@ -40,8 +56,23 @@ func (s *Store) ClaimDispatch(ctx context.Context, request domain.Request, bindi
 		return claim, fmt.Errorf("begin dispatch claim: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	checkMountedConfig := true
 	if binding.AggregateID == "" {
-		// P4a can lock and check the binding's assignment here, before admission.
+		var fenced bool
+		err := tx.QueryRow(ctx, `SELECT x.switch_phase IS NOT NULL FROM vela.actor_bindings b
+JOIN vela.actor_config_assignments x ON x.binding_id = b.id AND x.actor_uid = b.actor_uid
+WHERE b.id = $1 AND b.aggregate_id IS NULL FOR SHARE OF x`, binding.ID).Scan(&fenced)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			if requireSharedOptIn {
+				return DispatchClaim{}, ErrSharedConfigNotOptedIn
+			}
+			checkMountedConfig = false
+		case err != nil:
+			return DispatchClaim{}, fmt.Errorf("lock shared assignment for dispatch: %w", err)
+		case fenced:
+			return DispatchClaim{}, domain.ErrAggregateConfigSwitching
+		}
 		// Routine assignment leases do not change a shared dispatch epoch.
 		claim.Epoch = -1
 	} else {
@@ -60,9 +91,12 @@ FOR NO KEY UPDATE`, request.TenantID, request.AgentID, binding.AggregateID, bind
 			return DispatchClaim{}, domain.ErrAggregateStateChanged
 		}
 	}
-	gate, err := readBindingConfigGate(ctx, tx, binding.ID)
-	if err != nil {
-		return DispatchClaim{}, fmt.Errorf("read dispatch config gate: %w", err)
+	var gate domain.BindingConfigGate
+	if checkMountedConfig {
+		gate, err = readBindingConfigGate(ctx, tx, binding.ID)
+		if err != nil {
+			return DispatchClaim{}, fmt.Errorf("read dispatch config gate: %w", err)
+		}
 	}
 	claim.Config, err = readRequestConfigPin(ctx, tx, request.ID)
 	if err != nil {

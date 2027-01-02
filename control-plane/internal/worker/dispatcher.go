@@ -43,6 +43,7 @@ const dispatchClaimTTL = 2 * time.Minute
 
 type dispatchClaimStore interface {
 	ClaimDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
+	ClaimOptedInSharedDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
 	DispatchClaimCurrent(context.Context, store.DispatchClaim) (bool, error)
 	UpdateClaimedDispatch(context.Context, store.DispatchClaim, int64) (bool, error)
 	ReleaseDispatchClaim(context.Context, store.DispatchClaim) (bool, error)
@@ -191,7 +192,6 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID,
 		"binding_id", request.BindingID, "request_id", request.ID)
 	claims, claimed := d.Store.(dispatchClaimStore)
-	claimed = claimed && dedicated
 	var claim store.DispatchClaim
 	recover := func() error {
 		if recoverer, ok := d.Resumer.(interface {
@@ -217,22 +217,35 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
 			return
 		}
-		if claimed {
-			version := ""
-			if profiles, ok := d.Resolver.(interface{ SubstrateVersion(string) string }); ok {
-				version = profiles.SubstrateVersion(binding.ClusterID)
+	}
+	if claimed {
+		acquire := claims.ClaimDispatch
+		if !dedicated {
+			acquire = claims.ClaimOptedInSharedDispatch
+		}
+		version := ""
+		if profiles, ok := d.Resolver.(interface{ SubstrateVersion(string) string }); ok {
+			version = profiles.SubstrateVersion(binding.ClusterID)
+		}
+		budget := time.Now().Add(dispatchClaimTTL - time.Second)
+		claim, err = acquire(ctx, request, binding, version, dispatchClaimTTL)
+		switch {
+		case errors.Is(err, store.ErrSharedConfigNotOptedIn):
+			claimed = false
+		case errors.Is(err, pgx.ErrNoRows):
+			if !dedicated {
+				d.skipEmergencyDispatch(ctx, request, message.ID, logger)
 			}
-			budget := time.Now().Add(dispatchClaimTTL - time.Second)
-			claim, err = claims.ClaimDispatch(ctx, request, binding, version, dispatchClaimTTL)
-			if err != nil {
-				if errors.Is(err, store.ErrDispatchConfigNotMounted) || errors.Is(err, domain.ErrAggregateStateChanged) {
-					err = domain.ErrAggregateConfigSwitching
-				}
-				if !errors.Is(err, pgx.ErrNoRows) && !d.deferFencedDispatch(ctx, request, logger, err) {
-					logger.Warn("claim dedicated dispatch", "error", err)
-				}
-				return
+			return
+		case err != nil:
+			if errors.Is(err, store.ErrDispatchConfigNotMounted) || errors.Is(err, domain.ErrAggregateStateChanged) {
+				err = domain.ErrAggregateConfigSwitching
 			}
+			if !d.deferFencedDispatch(ctx, request, logger, err) {
+				logger.Warn("claim dispatch", "error", err)
+			}
+			return
+		default:
 			cleanupParent := context.WithoutCancel(ctx)
 			defer func() {
 				if !submitStarted {
@@ -247,6 +260,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			defer cancel()
 			ctx = work
 		}
+	}
+	if dedicated {
 		if !canCall() {
 			return
 		}
@@ -398,7 +413,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	if err != nil {
 		if claimed {
-			logger.Warn("dedicated Submit outcome is unknown", "error", err)
+			logger.Warn("Submit outcome is unknown", "error", err)
 		} else {
 			d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", err))
 		}
@@ -434,9 +449,9 @@ func (d *Dispatcher) deferFencedDispatch(ctx context.Context, request domain.Req
 	next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
 	deferred, err := d.Store.DeferDispatch(ctx, request, next)
 	if err != nil {
-		logger.Error("defer dispatch while aggregate fence settles", "error", err)
+		logger.Error("defer dispatch while binding fence settles", "error", err)
 	} else if deferred {
-		logger.Info("dispatch deferred while dedicated aggregate fence settles", "next_attempt_at", next)
+		logger.Info("dispatch deferred while binding fence settles", "next_attempt_at", next)
 		reason := "suspending"
 		if errors.Is(cause, domain.ErrAggregateConfigSwitching) {
 			reason = "config_switching"
@@ -502,7 +517,7 @@ func (d *Dispatcher) skipEmergencyDispatch(ctx context.Context, request domain.R
 	}
 	covered, err := emergency.EmergencyCancellationPending(ctx, request)
 	if err != nil {
-		logger.Error("check emergency cutoff before dedicated Actor operation", "error", err)
+		logger.Error("check emergency cutoff before Actor operation", "error", err)
 		return true
 	}
 	if covered {
