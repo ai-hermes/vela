@@ -28,11 +28,12 @@ TerminalReason = Literal["budget_exhausted", "pricing_unavailable"]
 GateStatus = Literal["budget_exhausted", "pricing_unavailable", "budget_pending", "wait_for_settlement"]
 
 
-class GateSnapshot(TypedDict):
+class GateSnapshot(TypedDict, total=False):
     pricing: PricingRef
     budget: dict[str, Any]
     terminalReason: TerminalReason | None
     pendingCreatedAt: int | None
+    exhaustionGeneration: int | None
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class PreparedModelCall:
     input_items: tuple[str, ...]
     framing_tokens: int | None
     provider_output_limit: int
-    output_parameter: Literal["max_tokens", "max_output_tokens"] | None
+    output_parameter: Literal["max_tokens", "max_completion_tokens", "max_output_tokens"] | None
 
 
 class ModelCallBlocked(Exception):
@@ -116,10 +117,12 @@ class RunBudgetGate:
             limits, table, ceiling=admission.get("ceiling"),
             min_output_tokens=admission.get("minOutputTokens", 1),
             on_exhausted=admission.get("onExhausted", "fail"),
+            max_parallel=admission.get("maxParallel", 0),
         )
         snapshot: GateSnapshot = {
             "pricing": ref, "budget": budget.to_dict(),
             "terminalReason": None, "pendingCreatedAt": None,
+            "exhaustionGeneration": None,
         }
         gate = cls(snapshot, persist)
         persist(snapshot)
@@ -156,18 +159,26 @@ class RunBudgetGate:
             decision = budget.reserve_model(
                 call.call_id, call.provider, call.model, input_items=call.input_items,
                 framing_tokens=call.framing_tokens, provider_output_limit=call.provider_output_limit,
-                enforces_output_cap=call.output_parameter in ("max_tokens", "max_output_tokens"),
+                enforces_output_cap=call.output_parameter in (
+                    "max_tokens", "max_completion_tokens", "max_output_tokens",
+                ),
             )
             if decision.status == "budget_exhausted":
                 self._commit(budget.to_dict(), reason="budget_exhausted")
+                self._record_exhaustion(budget.to_dict())
             elif decision.status == "ready" or (decision.pending is not None and state["pending"] is None):
                 self._commit(budget.to_dict())
+                if decision.pending is not None and state["pending"] is None:
+                    self._record_exhaustion(budget.to_dict())
             if decision.status != "ready":
                 raise ModelCallBlocked(decision.status)
 
         assert decision.max_output_tokens is not None and call.output_parameter is not None
         if missing_price:
-            logger.warning("Run budget pricing unavailable for %s/%s; enforcing token limit", call.provider, call.model)
+            logger.warning("%s", json.dumps({
+                "event": "run_budget_pricing_unavailable", "provider": call.provider,
+                "model": call.model, "route": f"{call.provider}/{call.model}",
+            }))
         try:
             response = send(**{call.output_parameter: decision.max_output_tokens})
         except Exception:
@@ -192,6 +203,8 @@ class RunBudgetGate:
             state = budget.to_dict()
             exhausted = bool(state["exhausted"] or call_id in state["overruns"])
             self._commit(state, reason="budget_exhausted" if exhausted else None)
+            if exhausted:
+                self._record_exhaustion(state)
             return exhausted
 
     def resolve(
@@ -213,6 +226,40 @@ class RunBudgetGate:
     @property
     def cost_coverage_incomplete(self) -> bool:
         return self._snapshot["budget"]["cost_coverage_incomplete"] is True
+
+    def reserve_child(self, pending_id: str) -> dict[str, int] | Literal["budget_exceeded"]:
+        with self._lock:
+            budget = RunBudget.from_dict(self._snapshot["budget"])
+            result = budget.reserve_child(pending_id)
+            if result != "budget_exceeded":
+                self._commit(budget.to_dict())
+            return result
+
+    def settle_child(self, pending_id: str, settlement: Mapping[str, int] | None) -> None:
+        with self._lock:
+            budget = RunBudget.from_dict(self._snapshot["budget"])
+            budget.settle_child(pending_id, settlement)
+            self._commit(budget.to_dict())
+
+    @property
+    def budget_charge(self) -> dict[str, Any]:
+        state = self._snapshot["budget"]
+        out = dict(RunBudget.from_dict(state).own_charges)
+        if state.get("cost_coverage_incomplete") is True:
+            out["costCoverageIncomplete"] = True
+        return out
+
+    def _record_exhaustion(self, state: dict[str, Any]) -> None:
+        generation = state.get("generation")
+        if not isinstance(generation, int):
+            return
+        if self._snapshot.get("exhaustionGeneration") == generation:
+            return
+        snapshot = dict(self._snapshot)
+        snapshot["exhaustionGeneration"] = generation
+        self._snapshot = snapshot  # type: ignore[assignment]
+        self._persist(deepcopy(self._snapshot))
+        logger.warning("%s", json.dumps({"event": "vela_run_budget_exhausted_total", "value": 1}))
 
     def projection(self, *, tools_running: bool = False) -> dict[str, Any]:
         """Budget fields for GET/progress snapshots. The caller supplies the run envelope."""

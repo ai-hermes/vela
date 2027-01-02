@@ -35,6 +35,7 @@ AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS = 512
 ARTIFACT_REF_MAX_BYTES = 2 * 1024
 ARTIFACTS_MAX_ITEMS = 64
 CONFIG_REF_FIELD_MAX_CHARS = 256
+_MAX_SAFE_INTEGER = (1 << 53) - 1
 
 DEFAULT_TOOL_PAGE_LIMIT = 50
 MIN_TOOL_PAGE_LIMIT = 1
@@ -286,6 +287,7 @@ class PendingInput:
     createdAt: int
     expiresAt: int | None = None
     summary: str | None = None
+    budgetReservation: ProtocolObject | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -300,6 +302,8 @@ class PendingInput:
         summary = bound_pending_summary(self.summary)
         if summary is not None:
             out["summary"] = summary
+        if self.budgetReservation is not None:
+            out["budgetReservation"] = self.budgetReservation
         return out
 
     @classmethod
@@ -313,6 +317,7 @@ class PendingInput:
             createdAt=value["createdAt"],
             expiresAt=value.get("expiresAt"),
             summary=value.get("summary"),
+            budgetReservation=value.get("budgetReservation"),
         )
 
 
@@ -438,6 +443,7 @@ class ProgressSnapshot:
     updatedAt: str
     pendingInputs: list[dict[str, Any]] | None = None
     usage: list[dict[str, Any]] | None = None
+    reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -453,6 +459,8 @@ class ProgressSnapshot:
             out["pendingInputs"] = self.pendingInputs
         if self.usage:
             out["usage"] = self.usage
+        if self.reason is not None:
+            out["reason"] = self.reason
         return out
 
 
@@ -469,6 +477,7 @@ class SubmissionRecord:
     requestId: str | None = None
     aggregateId: str | None = None
     artifacts: list[dict[str, Any]] | None = None
+    budgetCharge: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -493,6 +502,8 @@ class SubmissionRecord:
             out["aggregateId"] = self.aggregateId
         if self.artifacts is not None:
             out["artifacts"] = self.artifacts
+        if self.budgetCharge is not None:
+            out["budgetCharge"] = self.budgetCharge
         return out
 
 
@@ -837,7 +848,23 @@ def normalize_call_agent_arguments(
     return normalized, None
 
 
-def validate_input_payload(kind: str, payload: Any) -> Any:
+def validate_budget_settlement(value: Any) -> dict[str, int]:
+    if not is_plain_object(value):
+        raise HttpError(400, "payload.budgetSettlement must be an object")
+    out: dict[str, int] = {}
+    for key in value:
+        if key not in ("chargedTokens", "chargedCostNanoUsd"):
+            raise HttpError(400, f"Unknown budgetSettlement field: {key}")
+        amount = value[key]
+        if type(amount) is not int or amount < 0 or amount > _MAX_SAFE_INTEGER:
+            raise HttpError(400, f"budgetSettlement.{key} must be a non-negative safe integer")
+        out[key] = amount
+    return out
+
+
+def validate_input_payload(
+    kind: str, payload: Any, *, allow_budget_settlement: bool = False,
+) -> Any:
     """Validate one §4.2/§6 ``payload`` by kind and return the normalized payload."""
 
     if kind == "custom":
@@ -873,7 +900,9 @@ def validate_input_payload(kind: str, payload: Any) -> Any:
             normalized["mode"] = "followUp"
         return normalized
     if kind == "result":
-        reject_unknown(("output", "usage", "artifacts"))
+        reject_unknown(("output", "usage", "artifacts", *(
+            ("budgetSettlement",) if allow_budget_settlement else ()
+        )))
         if "output" not in payload:
             raise HttpError(400, "payload.output is required")
         normalized = dict(payload)
@@ -884,18 +913,25 @@ def validate_input_payload(kind: str, payload: Any) -> Any:
             if error is not None:
                 raise HttpError(400, error)
             normalized["artifacts"] = checked or []
+        if "budgetSettlement" in payload:
+            normalized["budgetSettlement"] = validate_budget_settlement(payload["budgetSettlement"])
         return normalized
     if kind == "error":
-        reject_unknown(("code", "message"))
+        reject_unknown(("code", "message", *(
+            ("budgetSettlement",) if allow_budget_settlement else ()
+        )))
         if not is_non_empty_string(payload.get("code")):
             raise HttpError(400, "payload.code must be a non-empty string")
         if not isinstance(payload.get("message"), str):
             raise HttpError(400, "payload.message must be a string")
-        return dict(payload)
+        normalized = dict(payload)
+        if "budgetSettlement" in payload:
+            normalized["budgetSettlement"] = validate_budget_settlement(payload["budgetSettlement"])
+        return normalized
     raise HttpError(400, "Invalid input kind")
 
 
-def parse_input_request(parsed: Any) -> InputRequest:
+def parse_input_request(parsed: Any, *, allow_budget_settlement: bool = False) -> InputRequest:
     """Validate a §4.2 ``/input`` body (already parsed JSON) and normalize it."""
 
     if not is_plain_object(parsed):
@@ -927,7 +963,7 @@ def parse_input_request(parsed: Any) -> InputRequest:
 
     if "payload" not in parsed:
         raise HttpError(400, "payload is required")
-    payload = validate_input_payload(kind, parsed["payload"])
+    payload = validate_input_payload(kind, parsed["payload"], allow_budget_settlement=allow_budget_settlement)
     try:
         serialized = json_dumps_compact(payload)
     except (ValueError, TypeError):

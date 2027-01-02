@@ -63,6 +63,7 @@ from vela_runtime_sdk.tool_call_policy import ToolCallPolicy
 
 from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
+from .run_budget_gate import ModelCallBlocked, RunBudgetGate
 from .graph import MAX_AUTOMATIC_RERUNS, RunCancelled, RunShutdown, build_agent_graph, saved_tool_plan
 from .artifacts import ArtifactPublisher
 from .submission_config import CONFIG_APPLICATION_VERSION, config_system_texts, load_config_snapshot
@@ -128,6 +129,23 @@ class ToolExecutionInterrupted(Exception):
 
 class StaleGraphRun(Exception):
     """A saved graph lacks work the adapter can safely resume."""
+
+
+class BudgetExhausted(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class BudgetError(Exception):
+    """A provider error was settled at full reservation; the run ends as an error."""
+
+
+MAX_BUDGET_RETRY_ATTEMPTS = 2
+
+
+class BudgetRetry(Exception):
+    """A real connection loss; recover on the next open/retry (bounded)."""
 
 
 def _now_iso() -> str:
@@ -470,6 +488,7 @@ class LangGraphAdapter(HarnessAdapter):
                 summary=entry.get("summary"),
                 createdAt=entry["createdAt"],
                 expiresAt=entry.get("expiresAt"),
+                budgetReservation=entry.get("budgetReservation"),
             ).to_dict()
             for entry in self._unresolved_entries(checkpoint)
         ]
@@ -528,7 +547,11 @@ class LangGraphAdapter(HarnessAdapter):
                 if verify_config and config is not None
                 else None
             )
-            snapshot = self._load_admission_pricing(request.runBudget)
+            budget_config = None
+            if self._config.test_run_budget and request.runBudget is not Ellipsis:
+                budget_config, snapshot = self._parse_test_run_budget(request.runBudget)
+            else:
+                snapshot = self._load_admission_pricing(request.runBudget)
             identity = validate_submission_identity(request)
 
             def allocate(previous: Any) -> int:
@@ -567,6 +590,17 @@ class LangGraphAdapter(HarnessAdapter):
                     **pricing,
                     "bytesBase64": base64.b64encode(data).decode("ascii"),
                 }
+            if budget_config is not None:
+                pricing, data = snapshot
+                captured: dict[str, Any] = {}
+                RunBudgetGate.admit(
+                    {"pricing": {"version": pricing["version"], "digest": pricing["digest"]},
+                     **budget_config},
+                    ({"version": pricing["version"], "digest": pricing["digest"]}, data),
+                    lambda snap: captured.update(snapshot=snap),
+                )
+                record["budgetConfig"] = budget_config
+                record["budgetSnapshot"] = captured["snapshot"]
             request_record = _request_index(record)
             if identity is not None:
                 tenant_id, agent_id = identity
@@ -589,6 +623,209 @@ class LangGraphAdapter(HarnessAdapter):
                 requestId=request.requestId,
                 created=True,
             )
+
+    def _parse_test_run_budget(
+        self, run_budget: object,
+    ) -> tuple[dict[str, Any], tuple[PricingRef, bytes]]:
+        if not isinstance(run_budget, dict):
+            raise HttpError(400, "invalid runBudget")
+        allowed = {
+            "maxTokens", "maxCostNanoUsd", "ceiling", "minOutputTokens",
+            "onExhausted", "maxParallel", "pricing",
+        }
+        if any(key not in allowed for key in run_budget):
+            raise HttpError(400, "invalid runBudget")
+        max_safe = (1 << 53) - 1
+
+        def positive_int(value: object) -> int:
+            if type(value) is not int or value <= 0 or value > max_safe:
+                raise HttpError(400, "invalid runBudget")
+            return value
+
+        limits: dict[str, int] = {}
+        for key in ("maxTokens", "maxCostNanoUsd"):
+            if key in run_budget:
+                limits[key] = positive_int(run_budget[key])
+        if not limits:
+            raise HttpError(400, "invalid runBudget")
+        raw_ceiling = run_budget.get("ceiling", limits)
+        if not isinstance(raw_ceiling, dict):
+            raise HttpError(400, "invalid runBudget")
+        if any(key not in limits for key in raw_ceiling):
+            raise HttpError(400, "invalid runBudget")
+        ceiling = {key: positive_int(raw_ceiling.get(key, limits[key])) for key in limits}
+        min_output = positive_int(run_budget.get("minOutputTokens", 1))
+        on_exhausted = run_budget.get("onExhausted", "fail")
+        if on_exhausted not in ("fail", "pending"):
+            raise HttpError(400, "invalid runBudget")
+        max_parallel = run_budget.get("maxParallel", 0)
+        if type(max_parallel) is not int or max_parallel < 0 or max_parallel > max_safe:
+            raise HttpError(400, "invalid runBudget")
+        snapshot = self._load_admission_pricing(run_budget)
+        if snapshot is None:
+            raise HttpError(400, _PRICING_UNAVAILABLE)
+        config = {
+            **limits,
+            "ceiling": ceiling,
+            "minOutputTokens": min_output,
+            "onExhausted": on_exhausted,
+            "maxParallel": max_parallel,
+        }
+        return config, snapshot
+
+    def _budget_store_snapshot_locked(self, submission_id: int, snapshot: dict[str, Any]) -> None:
+        record = self._load_submission_locked(submission_id)
+        if record is None:
+            return
+        record["budgetSnapshot"] = deepcopy(snapshot)
+        self._save_submission_locked(submission_id, record)
+
+    def _budget_gate(self, submission_id: int):
+        with self._lock:
+            record = self._load_submission_locked(submission_id)
+            if not isinstance(record, dict) or not isinstance(record.get("budgetSnapshot"), dict):
+                return None
+            snapshot = deepcopy(record["budgetSnapshot"])
+        persist = lambda snap: self._with_lock_budget_persist(submission_id, snap)
+        return RunBudgetGate.restore(snapshot, persist)
+
+    def _with_lock_budget_persist(self, submission_id: int, snapshot: dict[str, Any]) -> None:
+        with self._lock:
+            self._budget_store_snapshot_locked(submission_id, snapshot)
+
+    def _budget_gate_for_run(self, run: _Run):
+        return self._budget_gate(run.submission_id)
+
+    def _budget_resume_message(self, run: _Run) -> str | None:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(run.submission_id)
+            if not isinstance(checkpoint, dict):
+                return None
+            message = checkpoint.pop("budgetResumeMessage", None)
+            if isinstance(message, str):
+                self._save_checkpoint_locked(run.submission_id, checkpoint)
+                return message
+            return None
+
+    def _budget_register_pending(self, run: _Run, pending: dict[str, Any]) -> None:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(run.submission_id) or self._new_checkpoint(
+                run.submission_id, run.prompt,
+            )
+            entries = checkpoint.setdefault("pending", [])
+            if not isinstance(entries, list):
+                entries = []
+                checkpoint["pending"] = entries
+            pending_id = pending["id"]
+            if not any(isinstance(entry, dict) and entry.get("id") == pending_id for entry in entries):
+                entries.append({
+                    "id": pending_id,
+                    "kind": "budget",
+                    "callId": None,
+                    "name": "budget",
+                    "arguments": pending["arguments"],
+                    "summary": "budget approval required",
+                    "createdAt": self._next_timestamp_locked(),
+                    "expiresAt": None,
+                    "decision": None,
+                })
+                checkpoint["phase"] = CheckpointPhase.WAITING
+                self._save_checkpoint_locked(run.submission_id, checkpoint)
+            self._bump_run_locked(run)
+
+    def _budget_pending_entry(self, run: _Run, pending_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(run.submission_id)
+            if not isinstance(checkpoint, dict):
+                return None
+            entries = checkpoint.get("pending")
+            if not isinstance(entries, list):
+                return None
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("id") == pending_id:
+                    return deepcopy(entry)
+            return None
+
+    def _budget_retry_allowed(self, run: _Run) -> bool:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(run.submission_id)
+            attempts = 0
+            if isinstance(checkpoint, dict):
+                attempts = int(checkpoint.get("budgetRetryAttempts", 0) or 0)
+            return attempts < MAX_BUDGET_RETRY_ATTEMPTS
+
+    def _budget_reserve_child(self, run: _Run, pending_id: str) -> dict[str, Any] | str | None:
+        gate = self._budget_gate_for_run(run)
+        if gate is None:
+            return None
+        result = gate.reserve_child(pending_id)
+        if result == "budget_exceeded":
+            return "budget_exceeded"
+        return dict(result)
+
+    def _budget_settle_child(
+        self, submission_id: int, pending_id: str, settlement: dict[str, Any] | None,
+    ) -> None:
+        gate = self._budget_gate(submission_id)
+        if gate is None:
+            return
+        try:
+            gate.settle_child(pending_id, settlement)
+        except ValueError as error:
+            raise HttpError(400, str(error)) from None
+
+    def _budget_resolve(
+        self, submission_id: int, pending_id: str, kind: str, payload: dict[str, Any],
+    ) -> str | None:
+        gate = self._budget_gate(submission_id)
+        if gate is None:
+            raise HttpError(400, "budget pending is not open")
+        outcome: dict[str, Any] = {}
+
+        def persist_and_resume(snapshot: dict[str, Any], message: str | None) -> None:
+            outcome["snapshot"] = snapshot
+            outcome["message"] = message
+
+        try:
+            gate.resolve(
+                pending_id, kind, persist_and_resume=persist_and_resume,
+                arguments=payload.get("arguments") if kind == "approve" else None,
+                error_code=payload.get("code") if kind == "error" else None,
+            )
+        except (ValueError, HttpError) as error:
+            raise HttpError(400, str(error)) from None
+        with self._lock:
+            self._budget_store_snapshot_locked(submission_id, outcome["snapshot"])
+        return outcome.get("message")
+
+    def _budget_charge_locked(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        snapshot = record.get("budgetSnapshot")
+        if not isinstance(snapshot, dict):
+            return None
+        state = snapshot.get("budget")
+        if not isinstance(state, dict):
+            return None
+        own = state.get("own") if isinstance(state.get("own"), dict) else {}
+        out: dict[str, Any] = {}
+        if isinstance(own.get("maxTokens"), int):
+            out["chargedTokens"] = own["maxTokens"]
+        if isinstance(own.get("maxCostNanoUsd"), int):
+            out["chargedCostNanoUsd"] = own["maxCostNanoUsd"]
+        if state.get("cost_coverage_incomplete") is True:
+            out["costCoverageIncomplete"] = True
+        return out
+
+    @staticmethod
+    def _budget_terminal_reason(record: dict[str, Any]) -> str | None:
+        snapshot = record.get("budgetSnapshot")
+        if not isinstance(snapshot, dict):
+            return None
+        reason = snapshot.get("terminalReason")
+        if reason == "budget_exhausted":
+            return "budget_exhausted"
+        if reason == "pricing_unavailable":
+            return "pricing_unavailable"
+        return None
 
     def _load_admission_pricing(self, run_budget: object) -> tuple[PricingRef, bytes] | None:
         config_dir = self._config.run_budget_pricing_dir
@@ -644,9 +881,17 @@ class LangGraphAdapter(HarnessAdapter):
             if record is None:
                 return None
             status = str(record.get("status", "queued"))
+            budget_reason = self._budget_terminal_reason(record)
+            if budget_reason is not None and status not in TERMINAL_STATUSES:
+                status = "unanswered"
             terminal = status in TERMINAL_STATUSES
             state: str | None = None
             pending_wire: list[dict[str, Any]] | None = None
+            answer = record.get("answer")
+            reason = record.get("reason")
+            if budget_reason is not None:
+                answer = None
+                reason = budget_reason
             if not terminal:
                 checkpoint = self._load_checkpoint_locked(submission_id)
                 pending_wire = self._wire_pending(checkpoint)
@@ -661,8 +906,8 @@ class LangGraphAdapter(HarnessAdapter):
             return SubmissionRecord(
                 submissionId=submission_id,
                 status=status,
-                answer=record.get("answer"),
-                reason=record.get("reason"),
+                answer=answer,
+                reason=reason,
                 state=state,
                 pendingInputs=pending_wire or None,
                 usage=record.get("usage"),
@@ -672,6 +917,7 @@ class LangGraphAdapter(HarnessAdapter):
                 artifacts=self._artifact_publisher.refs(submission_id)
                 if self._artifact_publisher is not None
                 else [],
+                budgetCharge=self._budget_charge_locked(record),
             )
 
     def artifact_content(
@@ -782,6 +1028,9 @@ class LangGraphAdapter(HarnessAdapter):
         if not text and record.get("status") in TERMINAL_STATUSES:
             answer = record.get("answer")
             text = answer if isinstance(answer, str) else ""
+        reason = self._budget_terminal_reason(record)
+        if reason is not None:
+            text = ""
         return ProgressSnapshot(
             seq=run.seq if run is not None else 0,
             submissionId=submission_id,
@@ -791,6 +1040,7 @@ class LangGraphAdapter(HarnessAdapter):
             tools=tools,
             updatedAt=_now_iso(),
             pendingInputs=pending_wire or None,
+            reason=reason,
         )
 
     def progress(
@@ -805,15 +1055,17 @@ class LangGraphAdapter(HarnessAdapter):
                 raise AdapterNotFoundError("submission not found")
             if record.get("status") in TERMINAL_STATUSES:
                 answer = record.get("answer")
+                reason = self._budget_terminal_reason(record)
                 emit(
                     ProgressSnapshot(
                         seq=1,
                         submissionId=submission_id,
                         state="running",
                         thinking="",
-                        text=answer if isinstance(answer, str) else "",
+                        text="" if reason is not None else (answer if isinstance(answer, str) else ""),
                         tools=[],
                         updatedAt=_now_iso(),
+                        reason=reason,
                     )
                 )
                 return
@@ -949,6 +1201,53 @@ class LangGraphAdapter(HarnessAdapter):
             if entry is None:
                 raise AdapterNotFoundError("pending input not found")
             self._validate_decision_kind(str(entry.get("kind", "")), request.kind)
+            if entry.get("kind") == "budget":
+                if entry.get("decision") is not None:
+                    raise HttpError(409, "input already resolved")
+                if record.get("status") in TERMINAL_STATUSES:
+                    raise HttpError(409, "submission is closed")
+                message = self._budget_resolve(
+                    submission_id, str(entry["id"]), request.kind, dict(request.payload),
+                )
+                decision = {
+                    "kind": request.kind,
+                    "payload": request.payload,
+                    "idempotencyKey": request.idempotencyKey,
+                    "digest": digest,
+                    "at": self._next_timestamp_locked(),
+                }
+                entry["decision"] = decision
+                if isinstance(message, str):
+                    checkpoint["budgetResumeMessage"] = message
+                checkpoint["budgetResume"] = True
+                unresolved = self._unresolved_entries(checkpoint)
+                checkpoint["phase"] = (
+                    CheckpointPhase.WAITING if unresolved else CheckpointPhase.READY_TO_RESUME
+                )
+                input_id = f"in_{entry['id']}"
+                receipts[request.idempotencyKey] = {
+                    "pendingId": entry["id"],
+                    "kind": request.kind,
+                    "idempotencyKey": request.idempotencyKey,
+                    "digest": digest,
+                    "inputId": input_id,
+                    "outcome": "accepted",
+                    "at": decision["at"],
+                }
+                self._save_checkpoint_locked(submission_id, checkpoint)
+                run = self._runs.get(submission_id)
+                if run is None:
+                    run = _Run(
+                        submission_id, str(record.get("prompt", "")),
+                        record.get("requestId"), record.get("aggregateId"),
+                    )
+                    self._runs[submission_id] = run
+                if unresolved or run.executing:
+                    self._bump_run_locked(run)
+                    self._condition.notify_all()
+                else:
+                    self._schedule_resume_locked(run)
+                return InputResult(inputId=input_id)
             hook = entry["kind"] == "approval"
             if hook and request.kind == "error" and request.payload["code"] != "expired":
                 raise HttpError(400, "input kind does not match pending kind")
@@ -960,6 +1259,9 @@ class LangGraphAdapter(HarnessAdapter):
                 raise HttpError(409, "submission is closed")
             if entry.get("kind") == "tool_recovery" and request.kind == "approve" and request.payload != {}:
                 raise HttpError(400, "tool recovery approval requires an empty payload")
+            if entry.get("kind") == "subagent_call" and entry.get("budgetReservation") is not None:
+                settlement = request.payload.get("budgetSettlement")
+                self._budget_settle_child(submission_id, str(entry["id"]), settlement)
 
             decision = {
                 "kind": request.kind,
@@ -1009,11 +1311,13 @@ class LangGraphAdapter(HarnessAdapter):
     @staticmethod
     def _validate_decision_kind(pending_kind: str, input_kind: str) -> None:
         if input_kind in ("approve", "reject"):
-            allowed = pending_kind in ("approval", "tool_approval", "tool_recovery")
+            allowed = pending_kind in ("approval", "tool_approval", "tool_recovery", "budget")
         elif input_kind == "result":
             allowed = pending_kind in ("subagent_call", "event")
         elif input_kind == "error":
-            allowed = pending_kind in ("approval", "tool_approval", "tool_recovery", "subagent_call", "event")
+            allowed = pending_kind in (
+                "approval", "tool_approval", "tool_recovery", "subagent_call", "event", "budget",
+            )
         elif input_kind == "message":
             allowed = pending_kind == "clarification"
         elif input_kind == "custom":
@@ -1243,6 +1547,8 @@ class LangGraphAdapter(HarnessAdapter):
                     }
                     if descriptor.get("afterHook"):
                         existing["afterHook"] = descriptor["afterHook"]
+                    if descriptor.get("budgetReservation") is not None:
+                        existing["budgetReservation"] = descriptor["budgetReservation"]
                     pending.append(existing)
                     changed = True
                 if existing.get("decision") is None:
@@ -1422,7 +1728,31 @@ class LangGraphAdapter(HarnessAdapter):
                      for fingerprint, row in executions.items())
         with self._lock:
             checkpoint = self._load_checkpoint_locked(submission_id) or {}
+        if checkpoint.get("budgetRetry"):
+            with self._lock:
+                current = self._load_checkpoint_locked(submission_id)
+                if isinstance(current, dict):
+                    current["budgetRetry"] = False
+                    self._save_checkpoint_locked(submission_id, current)
+                record = self._load_submission_locked(submission_id)
+            snapshot = graph.get_state(config)
+            values = snapshot.values if snapshot is not None and isinstance(snapshot.values, dict) else {}
+            messages = values.get("messages") if isinstance(values.get("messages"), list) else None
+            if messages:
+                return graph.invoke(
+                    {"messages": messages, "answer": "", "usage": values.get("usage") or []},
+                    config, durability="sync",
+                )
+            prompt = str(record.get("prompt", "")) if isinstance(record, dict) else ""
+            return graph.invoke(
+                {"messages": [HumanMessage(content=prompt)], "answer": "", "usage": []},
+                config, durability="sync",
+            )
         pending = [entry for entry in checkpoint.get("pending", []) if isinstance(entry, dict)]
+        budget_resume = checkpoint.get("budgetResume") is True
+        if budget_resume:
+            checkpoint["budgetResume"] = False
+            self._save_checkpoint_locked(submission_id, checkpoint)
         pending_for_step = False
         for item in plan:
             fingerprint = item["fingerprint"]
@@ -1443,7 +1773,7 @@ class LangGraphAdapter(HarnessAdapter):
             )
         if orphan and not pending_for_step:
             raise ToolExecutionInterrupted("interrupted: saved execution has no original result slot")
-        if not pending_for_step and not slots.intersection(executions):
+        if not pending_for_step and not slots.intersection(executions) and not budget_resume:
             if not snapshot.next and snapshot.values and "answer" in snapshot.values:
                 return snapshot.values
             raise StaleGraphRun()
@@ -1563,6 +1893,69 @@ class LangGraphAdapter(HarnessAdapter):
                 run.ended = True
                 self._bump_run_locked(run)
                 self._condition.notify_all()
+        except BudgetExhausted as exhausted:
+            with self._lock:
+                record = self._load_submission_locked(run.submission_id)
+                if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                    record["status"] = "unanswered"
+                    record["answer"] = None
+                    record["reason"] = exhausted.reason
+                    self._save_submission_locked(run.submission_id, record)
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                if checkpoint is not None:
+                    checkpoint["phase"] = CheckpointPhase.CLOSED
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.text = ""
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except BudgetRetry:
+            with self._lock:
+                checkpoint = self._load_checkpoint_locked(run.submission_id) or self._new_checkpoint(
+                    run.submission_id, run.prompt,
+                )
+                attempts = int(checkpoint.get("budgetRetryAttempts", 0) or 0) + 1
+                checkpoint["budgetRetryAttempts"] = attempts
+                if attempts > MAX_BUDGET_RETRY_ATTEMPTS:
+                    checkpoint["budgetRetry"] = False
+                    record = self._load_submission_locked(run.submission_id)
+                    if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                        record["status"] = "unanswered"
+                        record["answer"] = None
+                        record["reason"] = "error"
+                        self._save_submission_locked(run.submission_id, record)
+                    checkpoint["phase"] = CheckpointPhase.CLOSED
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                    run.executing = False
+                    run.ended = True
+                    self._bump_run_locked(run)
+                    self._condition.notify_all()
+                    return
+                checkpoint["budgetRetry"] = True
+                checkpoint["phase"] = CheckpointPhase.RUNNING
+                self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except BudgetError:
+            with self._lock:
+                record = self._load_submission_locked(run.submission_id)
+                if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                    record["status"] = "unanswered"
+                    record["answer"] = None
+                    record["reason"] = "error"
+                    self._save_submission_locked(run.submission_id, record)
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                if checkpoint is not None:
+                    checkpoint["phase"] = CheckpointPhase.CLOSED
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.text = ""
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
         except GraphInterrupt:
             with self._lock:
                 checkpoint = self._load_checkpoint_locked(run.submission_id)
@@ -1628,6 +2021,10 @@ class LangGraphAdapter(HarnessAdapter):
                 self._save_submission_locked(submission_id, record)
                 run.ended = True
                 self._runs[submission_id] = run
+                continue
+            if checkpoint.get("budgetRetry"):
+                self._runs[submission_id] = run
+                self._schedule_resume_locked(run)
                 continue
             unresolved = self._unresolved_entries(checkpoint)
             for entry in unresolved:
