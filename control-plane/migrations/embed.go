@@ -76,6 +76,7 @@ var FileNames = []string{
 	"061_ready_skill_license_basis.sql",
 	"062_shared_config_switch_target.sql",
 	"063_config_busy_windows.sql",
+	"064_rollback_recovery.sql",
 }
 
-const Version = 63
+const Version = 64

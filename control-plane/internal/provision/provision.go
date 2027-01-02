@@ -1185,6 +1185,10 @@ type suspendSnapshotSource interface {
 	ToolCalls(context.Context, int64, int, string) (actor.ToolCallPage, error)
 }
 
+type suspendWorkerRecorder interface {
+	SetSuspendWorker(context.Context, domain.AggregateLease, uuid.UUID, string, string) error
+}
+
 var errSuspendClaimMiss = errors.New("aggregate suspend fence missed")
 
 // suspendActiveBinding performs the shared actor-side half of suspension:
@@ -1243,6 +1247,7 @@ func (p *Provisioner) suspendActiveBinding(
 	if err != nil {
 		return binding, 0, err
 	}
+	clearWorker := func(context.Context) {}
 	restore := func() {
 		restoreCtx := ctx
 		cancel := func() {}
@@ -1250,10 +1255,23 @@ func (p *Provisioner) suspendActiveBinding(
 			restoreCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 		}
 		defer cancel()
+		clearWorker(restoreCtx)
 		if _, err := bindings.RestoreAggregateSuspending(restoreCtx, l); err != nil {
 			p.logger().Warn("restore aggregate active after suspend failure",
 				"tenant_id", record.TenantID, "agent_id", record.AgentID,
 				"aggregate_id", record.AggregateID, "binding_id", binding.ID, "error", err)
+		}
+	}
+	recorder, recordsWorker := bindings.(suspendWorkerRecorder)
+	if recordsWorker {
+		clearWorker = func(clearCtx context.Context) {
+			if err := recorder.SetSuspendWorker(clearCtx, l, binding.ID, "", ""); err != nil {
+				p.logger().Warn("clear suspend worker", "binding_id", binding.ID, "error", err)
+			}
+		}
+		if err := recorder.SetSuspendWorker(ctx, l, binding.ID, "", ""); err != nil {
+			restore()
+			return binding, 0, fmt.Errorf("clear suspend worker: %w", err)
 		}
 	}
 	client, err := resolver.ClientForBinding(ctx, binding)
@@ -1312,6 +1330,26 @@ func (p *Provisioner) suspendActiveBinding(
 	defer cancel()
 	if err := bindings.CheckAggregateLease(opCtx, l); err != nil {
 		return binding, 0, err
+	}
+	if recordsWorker {
+		current, getErr := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
+		if getErr != nil {
+			restore()
+			return binding, 0, fmt.Errorf("read actor worker before suspend: %w", getErr)
+		}
+		if current.UID != binding.ActorUID {
+			restore()
+			return binding, 0, fmt.Errorf("suspend actor uid mismatch: expected_uid=%q observed_uid=%q",
+				binding.ActorUID, current.UID)
+		}
+		if current.WorkerName == "" {
+			restore()
+			return binding, 0, errors.New("suspend actor has no worker assignment")
+		}
+		if err := recorder.SetSuspendWorker(opCtx, l, binding.ID, current.UID, current.WorkerName); err != nil {
+			restore()
+			return binding, 0, fmt.Errorf("record suspend worker: %w", err)
+		}
 	}
 	suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
