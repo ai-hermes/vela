@@ -819,16 +819,16 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
   可先于 runtime 升级。控制面无法判断是否使用工具幂等键，因此对所有缺少该能力（`false` 或缺省）的 dedicated Actor
   告警，每个 Actor client 实例最多一次。准入保持兼容，runtime 继续使用 env/none。
 
-### 7.6 按请求选择模型（#397 增量提案，待评审）
+### 7.6 按请求选择模型（#397 增量，已实现）
 
-本节为非规范性内容，§8 / §9 已按维护者批准的增量补充条目；实现与 TCK 通过前
-`modelSelection` 不声明为 `true`。[设计文档](model-selection.md)记录决策、数据流与
-失败模式。以下扩展以能力协商并显式声明为前提。
+本节为规范性内容，§8 / §9 已同步维护者批准的增量条目；三个内置 adapter 均已通过
+TCK `modelSelection` 组并在支持的配置下声明 `modelSelection: true`。
+[设计文档](model-selection.md)记录决策、数据流与失败模式。以下扩展以能力协商并显式声明为前提。
 
-- `features.modelSelection` 拟为可选布尔值，缺省或 `false` 表示不支持。只有实现按
-  submission 固定模型、恢复沿用、支持会话内逐轮切换且不静默回退，并在 TCK 验证
-  通过后才声明 `true`。
-- `POST /submissions` 拟增加可选顶层字段 `model`，值为具体 `ModelRef`：
+- `features.modelSelection` 为可选布尔值，缺省或 `false` 表示不支持。仅当实现按
+  submission 固定模型、恢复沿用、支持会话内逐轮切换且不静默回退，并通过 TCK 验证
+  后声明 `true`。
+- `POST /submissions` 增加可选顶层字段 `model`，值为具体 `ModelRef`：
 
   ```json
   "model": {"provider": "agentgateway", "id": "gpt-6-astra"}
@@ -854,7 +854,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
   `"model": ModelRef`，表示实际使用的有效模型；既有 `answer.provider` /
   `answer.model` 必须与该值一致。未声明能力的 runtime 不返回该字段。
 - 未携带 `model` 的既有请求行为、`GET /submissions/:id` 其他既有字段以及 v1/v2 既有
-  语义保持不变。`modelSelection` 只在实现并通过 TCK 后声明为 `true`。
+  语义保持不变。实现并通过 TCK 的 runtime 声明 `modelSelection: true`。
 
 ## 8. 能力矩阵 v2（建议取值与降级）
 
@@ -870,7 +870,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 | `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | `"final"` | 不计量 / 不做配额 |
 | `artifacts` | `true`（D3a/D3b：`publish_artifact` + `GET` 本 submission 产出 + §7.2.3 content） | `true`（D3b：同一完整路径） | `true`（D3b：同一完整路径） | 不展示产物 |
 | `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | `"echo"` | 不记录配置版本 |
-| `modelSelection` | `false`（实现并通过 TCK 后声明 `true`） | `false`（实现并通过 TCK 后声明 `true`） | `false`（实现并通过 TCK 后声明 `true`） | 不发送 `model`；目录 `selectable:false`，显式选择返回 `400 model selection not supported` |
+| `modelSelection` | `true` | `true` | `true`（仅文件 store / `durableResume` 配置；内存 store 不声明） | 不发送 `model`；目录 `selectable:false`，显式选择返回 `400 model selection not supported` |
 | `submissionIdentity` | `true`（PostgreSQL） | `true`（文件 store） | `true`（文件 store）；内存 store 为 `false` | env/none；所有缺能力的 dedicated Actor 告警，准入兼容（§7.5） |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | `"none"`（`toolCallFullOutput:"none"`） | 不提供下载 |
 
@@ -924,7 +924,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 - `runUsage`：新增，`false` | `"final"` | `"live+final"`。
 - `artifacts`：新增，`false` | `true`（三个内置 adapter 在 D3a/D3b 后均声明 `true` 并实现 §7.2.1–7.2.3）。
 - `configRevision`：新增，`false` | `"echo"` | `"verify"`。
-- `modelSelection`：新增，`false` | `true`（§7.6；实现并通过 TCK 后才声明 `true`）。
+- `modelSelection`：新增，`false` | `true`（§7.6；三个内置 adapter 在对应持久化配置下已通过 TCK 并声明 `true`）。
 - `submissionIdentity`：新增，`false` | `true`（§7.5）。
 - `suspend`：key 不变，v2 下含义扩展——同时声明任一挂起类能力时必须支持挂起态休眠（§4.7）。
 - 其余既有 key（`toolCall*`、`thinking`、`images`、`usage`、`durableResume`）取值与语义不变。
@@ -990,7 +990,8 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 
 TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变更）与第三方 adapter 接入的唯一验收标准。
 
-- **当前实现**：`tck/`（零依赖 Node ESM）已实现用例组 1、2、3、4、5、6、7、8、9，支持
+- **当前实现**：`tck/`（零依赖 Node ESM）已实现用例组 1、2、3、4、5、6、7、8、9 以及 v2 §7.6
+  的 `modelSelection` 组（支持 `TCK_MODEL_SELECTION_REQUIRED=1` 强制要求能力声明），支持
   `TCK_TARGET_URL` 指向外部第三方 runtime；两个内置 adapter 与 LangGraph（Python）adapter 均通过。
   组 7 按 `features.handoff`/`agentIdentity` 门控：`openai-agents` 在 `VELA_HANDOFF_DEMO=1` 下实际执行
   多 agent 脚本化 handoff（按 `kind:"handoff"` 识别、不依赖工具名；`/tools` 记录、`agent`/

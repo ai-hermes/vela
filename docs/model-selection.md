@@ -1,6 +1,6 @@
-# 按请求选择模型（#397 设计提案）
+# 按请求选择模型（#397 设计）
 
-状态：**提案（docs only，stage 1）**，尚未实现。对应
+状态：**已实现（stage 3 集成，待合并评审）**。对应
 [#397](https://github.com/ai-hermes/vela/issues/397)。所有实现子任务以
 [固定接口契约](https://github.com/ai-hermes/vela/issues/397#issuecomment-8297269446) 为准。
 #188 的模型别名与租户路由继续暂缓，其已记录的 8 项决定保留；决定 8（不新增 wire 字段）

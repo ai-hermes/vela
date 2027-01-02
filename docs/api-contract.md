@@ -332,10 +332,10 @@ version. Publishing `{"schemaVersion":1,"providers":{}}` withdraws all quotes
 for new roots and preserves the D5 missing-price behavior. Tenant routes and
 daily token quota accounting keep their existing contracts.
 
-### Proposed: per-request model selection (additive, #397)
+### New: per-request model selection (additive, #397)
 
-This section is non-normative and not yet implemented. The fixed interface
-contract is
+This section is implemented (stage 3 integration, pending review). The fixed
+interface contract is
 [#397 comment 8297269446](https://github.com/ai-hermes/vela/issues/397#issuecomment-8297269446).
 The [model selection design](model-selection.md) records goals, data flow,
 per-turn semantics, and failure modes.
