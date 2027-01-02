@@ -4379,6 +4379,10 @@ components:
           type: string
           enum: [shared, dedicated]
           default: shared
+        configSwitchOptIn:
+          type: boolean
+          default: false
+          description: Opts this shared Actor binding into config switching. Requires shared isolation.
         harnessAdapter:
           type: string
           description: |

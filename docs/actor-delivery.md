@@ -497,6 +497,10 @@ epoch 做条件写重新验证；条件不匹配即停，后续写回也加同�
 `interrupted` 时返回成功（`docs/runtime-protocol-v2.md:422-432`），所以只有 `running` 工作阻塞切换。
 shared 的 fence 必须覆盖整个 binding，不能只检查 digest。
 
+Admin 注册的 `configSwitchOptIn: true` 与 shared binding 在同一事务创建 assignment；
+无 assignment 即未 opt-in。`switch_phase` 非空时整个 shared binding 被 fence，lease 过期后
+fence 仍保留，直至新 owner 收敛并清除。常规 assignment lease 的更新不触发 fence。
+
 **派生模板追踪 base 漂移**。模板名由 `base template name+uid+version` 与 `bundleDigest` 的 hash 派生，
 满足 DNS label 长度。assignment 保存 base name/uid/version 与派生模板名。Reconciler 定期
 `GetActorTemplate(base)`，base 变化时把 assignment 标为 `stale`，重新派生并在 fence 下切换，避免
