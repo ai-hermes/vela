@@ -40,7 +40,7 @@ func (p *Provisioner) verifiedSuspendWorker(ctx context.Context, s *store.Store,
 }
 
 func (p *Provisioner) guardedRevert(ctx context.Context, ateClient AteAPI, profile actor.Profile,
-	binding domain.Binding, check func(context.Context) error) (string, bool, error) {
+	binding domain.Binding, lease store.ConfigSwitchLease, check func(context.Context) error) (string, bool, error) {
 	s, ok := p.Store.(*store.Store)
 	if !ok || !revertSupported(profile) {
 		return "", false, nil
@@ -53,11 +53,21 @@ func (p *Provisioner) guardedRevert(ctx context.Context, ateClient AteAPI, profi
 	if err != nil || !verified {
 		return "", false, err
 	}
+	// Persist the pending-revert marker under the recovery lease before the RPC
+	// so an interrupted Revert (process halt, lost response, expired lease) is
+	// completed by the next takeover instead of reopening dispatch with
+	// unverified references.
+	if err := s.SetRevertPending(ctx, lease, binding.ID, true); err != nil {
+		return "", false, err
+	}
 	_, snapshotID, err := client.RevertActor(ctx, binding.Atespace, binding.ActorName, ateapi.RevertGuard{
 		Supported: true, UID: binding.ActorUID, OriginalWorker: worker, CheckLease: check,
 	})
 	if errors.Is(err, ateapi.ErrActorPrecondition) {
 		p.logger().Warn("guarded revert rejected; using normal failure recovery", "binding_id", binding.ID, "error", err)
+		if clearErr := s.SetRevertPending(ctx, lease, binding.ID, false); clearErr != nil {
+			return "", false, clearErr
+		}
 		return "", false, nil
 	}
 	if err != nil {
@@ -97,26 +107,78 @@ func (p *Provisioner) recoverAbnormalSuspendedResume(ctx context.Context, ateCli
 	if err != nil || current.UID != binding.ActorUID || current.State != "ACTOR_STATE_CRASHED" {
 		return false, nil
 	}
-	snapshotID, reverted, err := p.guardedRevert(ctx, ateClient, profile, binding, checkResume)
-	if err != nil || !reverted {
-		return false, err
-	}
+	// Convert the resume lease into a recovery fence BEFORE the Revert RPC so
+	// the pending-revert marker and fence survive an interrupted Revert or
+	// epoch write and the resume lease cannot expire mid-RPC.
 	lease, err := s.ClaimSuspendedRecovery(ctx, binding, owner, p.lease())
 	if err != nil {
 		return false, err
 	}
+	check := func(ctx context.Context) error { return s.CheckRollbackLease(ctx, lease) }
+	snapshotID, reverted, err := p.guardedRevert(ctx, ateClient, profile, binding, lease, check)
+	if err != nil || !reverted {
+		return false, err
+	}
+	recovered, err := p.finishRevertedSuspendedRecovery(ctx, ateClient, binding, harnessAdapter, lease, snapshotID)
+	if err != nil {
+		return false, err
+	}
+	return recovered, nil
+}
+
+// finishRevertedSuspendedRecovery runs the post-Revert half of a suspended
+// recovery under the already-claimed recovery fence: advance the rollback epoch
+// (clearing the pending-revert marker), resume the reverted Actor, GET-check the
+// captured references and finish the recovery.
+func (p *Provisioner) finishRevertedSuspendedRecovery(ctx context.Context, ateClient AteAPI,
+	binding domain.Binding, harnessAdapter string, lease store.ConfigSwitchLease, snapshotID string) (bool, error) {
+	s, ok := p.Store.(*store.Store)
+	if !ok {
+		return false, nil
+	}
+	check := func(ctx context.Context) error { return s.CheckRollbackLease(ctx, lease) }
 	revertEpoch, err := p.beginRollback(ctx, s, binding, lease, snapshotID)
 	if err != nil {
 		return false, err
 	}
 	opCtx, cancel := context.WithTimeout(ctx, min(p.operationTimeout(), p.lease()))
 	defer cancel()
-	check := func(ctx context.Context) error { return s.CheckRollbackLease(ctx, lease) }
 	finish := func(ctx context.Context) error { return s.FinishSuspendedRecovery(ctx, lease) }
 	if err := p.completeRevertedRecovery(opCtx, ateClient, binding, harnessAdapter, lease, check, finish, revertEpoch); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// completeSuspendedPendingRevert finishes a Revert that already applied (the
+// Actor is SUSPENDED) but whose rollback epoch was never persisted: it converts
+// the resume lease into a recovery fence, advances the epoch (clearing the
+// pending-revert marker), GET-checks the captured references and finishes the
+// recovery. Dispatch stays fenced until the GET checks complete.
+func (p *Provisioner) completeSuspendedPendingRevert(ctx context.Context, ateClient AteAPI, profile actor.Profile,
+	binding domain.Binding, owner string, epoch int64, harnessAdapter string) (bool, error) {
+	s, ok := p.Store.(*store.Store)
+	if !ok || !revertSupported(profile) {
+		return false, nil
+	}
+	if _, ok := ateClient.(revertCapableAte); !ok {
+		return false, nil
+	}
+	checkResume := func(ctx context.Context) error {
+		return p.Store.CheckAggregateResumeLease(ctx, binding.TenantID, binding.AgentID, binding.AggregateID, owner, binding.ID, epoch)
+	}
+	if _, verified, err := p.verifiedSuspendWorker(ctx, s, binding, checkResume); err != nil || !verified {
+		return false, err
+	}
+	lease, err := s.ClaimSuspendedRecovery(ctx, binding, owner, p.lease())
+	if err != nil {
+		return false, err
+	}
+	recovered, err := p.finishRevertedSuspendedRecovery(ctx, ateClient, binding, harnessAdapter, lease, "")
+	if err != nil {
+		return false, err
+	}
+	return recovered, nil
 }
 
 func (p *Provisioner) completeRevertedRecovery(ctx context.Context, ateClient AteAPI, binding domain.Binding,
