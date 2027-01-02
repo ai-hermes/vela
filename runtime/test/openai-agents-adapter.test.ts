@@ -10,7 +10,8 @@ import {
   createOpenAIHarnessAdapter,
 } from "../src/adapters/openai-agents/adapter.js";
 import { ConversationStore, WorkspaceStore } from "../src/adapters/openai-agents/store.js";
-import type { OpenAIHarnessAdapter, ProgressSnapshot } from "../src/adapters/openai-agents/types.js";
+import type { StorageBackend } from "../src/adapters/openai-agents/storage.js";
+import type { OpenAIHarnessAdapter, ProgressSnapshot, SubmissionRecord, SubmissionStatus } from "../src/adapters/openai-agents/types.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
 async function collectUntilEnd(adapter: OpenAIHarnessAdapter, submissionId: number, timeoutMs = 10000): Promise<ProgressSnapshot[]> {
@@ -195,6 +196,90 @@ test("prepareSleep then wake reopens the adapter", async () => {
   } finally {
     await adapter.close();
     await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});
+
+test("prepareSleep succeeds while a parked run's interrupted record write is still in flight", async () => {
+  // The waiting checkpoint (with unresolved pending) is persisted before `finalizeInterrupted`
+  // flips the record status to "interrupted". Hold that flip open so prepare-sleep lands inside
+  // the window where GET already reports the durable pending: it must sleep (v2 §4.7), not 409.
+  const marker = `park-${Date.now()}`;
+  const callId = `call_sleep_event_${marker}`;
+  const mock = await createMockModelServer((call) => {
+    if (call.index === 1) {
+      return { toolCalls: [{ id: callId, name: "wait_for_event", arguments: { source: "webhook", key: `sleep:${marker}` } }] };
+    }
+    return { text: "resumed" };
+  });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
+  let parkGate: Promise<void> | undefined;
+  let releasePark: (() => void) | undefined;
+  let gated = false;
+  const backend: StorageBackend = {
+    workspaceStore: () => new WorkspaceStore(join(stateRoot, "openai-agents")),
+    sessionStore: (conversationId) => {
+      const inner = new ConversationStore(workspaceRoot, stateRoot, conversationId);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          if (prop === "updateSubmission") {
+            return async (
+              record: SubmissionRecord,
+              options?: { onlyIfActive?: boolean; allowInterrupted?: boolean },
+            ): Promise<boolean> => {
+              if (record.status === "interrupted" && options?.allowInterrupted && !gated) {
+                gated = true;
+                if (!parkGate) {
+                  parkGate = new Promise<void>((resolve) => { releasePark = resolve; });
+                }
+                await parkGate;
+              }
+              return inner.updateSubmission(record, options);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: mock.url,
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions",
+    workspaceRoot,
+    stateRoot,
+    durablePending: true,
+    storage: backend,
+  });
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit("req-park-window", "park on event then sleep");
+    // The durable pending view appears as soon as the waiting checkpoint lands, while the
+    // interrupted record write is still gated.
+    let seen: SubmissionStatus | undefined;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      seen = await adapter.status(submissionId);
+      if (Array.isArray(seen.pendingInputs) && seen.pendingInputs.length === 1 && parkGate !== undefined) break;
+      await delay(10);
+    }
+    assert.ok(Array.isArray(seen?.pendingInputs) && seen.pendingInputs.length === 1, JSON.stringify(seen).slice(0, 500));
+    assert.ok(parkGate !== undefined, "interrupted record write must be held open");
+    assert.equal(seen?.state, "interrupted", "GET already reports the parked wait");
+    const health = await adapter.prepareSleep();
+    assert.equal(health.state, "sleeping");
+    releasePark!();
+    parkGate = undefined;
+    const woken = await adapter.wake();
+    assert.equal(woken.state, "ready");
+  } finally {
+    if (parkGate !== undefined) releasePark?.();
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   }
 });
 

@@ -3835,14 +3835,24 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
                 activeSubmissions.delete(submissionId);
                 continue;
               }
-              if (record.status === "running") throw new BusyError();
               let checkpoint: RunCheckpoint | undefined;
               try {
                 checkpoint = await readCheckpointCompat(store, record);
               } catch {
                 throw new BusyError();
               }
-              if (!checkpoint || checkpoint.phase !== "waiting") throw new BusyError();
+              // Sleepability follows the durable view, not the record status: the waiting
+              // checkpoint with unresolved pending is written before `finalizeInterrupted` flips
+              // the record status to "interrupted", so a sleep arriving in that window is a
+              // parked wait (v2 §4.7) and must not be refused. Anything else — a live/resuming
+              // run, a degraded record, or a checkpoint with no pending left — keeps the
+              // process up.
+              if (
+                checkpoint?.phase !== "waiting" ||
+                unresolvedPending(checkpoint).length === 0
+              ) {
+                throw new BusyError();
+              }
             }
           }
         };
