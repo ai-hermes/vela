@@ -11,6 +11,8 @@ Environment:
 - ``VELA_HARNESS_PREFIX`` (required in Actor mode)
 - ``VELA_WORKSPACE_ROOT`` (tool workspace), ``VELA_STATE_DIR`` (durable file store)
 - ``VELA_LLM_BASE_URL`` / ``VELA_LLM_API_KEY`` / ``VELA_LLM_MODEL``
+- ``VELA_LLM_AVAILABLE_MODELS`` (comma-separated model IDs selectable per submission;
+  the default ``VELA_LLM_MODEL`` is always available)
 - ``VELA_APPROVAL_TOOLS`` (comma-separated local tools needing approval)
 - ``VELA_DURABLE_PENDING`` (``1|true|yes|on`` enables pending/approval capabilities)
 - ``VELA_TOOL_AUDIT_ENABLED`` (``1`` enables the Runtime Protocol v2 §12 tool audit

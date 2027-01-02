@@ -36,6 +36,7 @@ from .protocol import (
     Capabilities,
     ConfigRef,
     InputRequest,
+    ModelRef,
     PendingInput,
     ProgressSnapshot,
     RunUsage,
@@ -45,6 +46,7 @@ from .protocol import (
     ToolCallPage,
     ToolCallRecord,
     build_capabilities,
+    parse_model_ref,
 )
 from .reference import ReferenceAdapter, ReferenceToolCall, ReferenceTurn
 from .store import FileStateStore, MemoryStateStore, StateStore
@@ -68,6 +70,7 @@ __all__ = [
     "InputRequest",
     "InputResult",
     "MemoryStateStore",
+    "ModelRef",
     "PROTOCOL_VERSION",
     "PendingInput",
     "ProgressSnapshot",
@@ -87,6 +90,7 @@ __all__ = [
     "load_pricing_snapshot",
     "lookup_price",
     "map_adapter_error",
+    "parse_model_ref",
     "validate_pricing_ref",
 ]
 

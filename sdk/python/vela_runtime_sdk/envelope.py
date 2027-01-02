@@ -687,8 +687,11 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                     raise AdapterNotFoundError("submission not found")
                 result = record.to_dict() if hasattr(record, "to_dict") else dict(record)
                 if isinstance(result, dict):
-                    if adapter.capabilities().features.get("artifacts") is not True:
+                    features = adapter.capabilities().features
+                    if features.get("artifacts") is not True:
                         result.pop("artifacts", None)
+                    if features.get("modelSelection") is not True:
+                        result.pop("model", None)
                 _send_json(handler, 200, result)
                 return
             if method == "GET" and action == "stream":

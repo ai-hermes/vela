@@ -20,7 +20,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
-from vela_runtime_sdk.protocol import json_dumps_compact, stable_stringify
+from vela_runtime_sdk.protocol import ModelRef, json_dumps_compact, stable_stringify
 from vela_runtime_sdk.tool_call_policy import ToolCallPolicy
 
 from .config import LangGraphConfig
@@ -334,10 +334,11 @@ def build_agent_graph(
     system_texts: list[str],
     policy: ToolPolicy | None = None,
     hook_policy: ToolCallPolicy | None = None,
+    model: ModelRef,
 ):
     system_messages = [SystemMessage(content=text) for text in system_texts]
     llm = ChatOpenAI(
-        model=config.llm_model,
+        model=model.id,
         api_key=config.llm_api_key,
         base_url=config.llm_base_url,
         temperature=0,
@@ -369,8 +370,8 @@ def build_agent_graph(
             unenforceable = config.test_run_budget_unenforceable
             call = PreparedModelCall(
                 call_id=uuid4().hex,
-                provider=config.llm_provider,
-                model=config.llm_model,
+                provider=model.provider,
+                model=model.id,
                 input_items=items,
                 framing_tokens=None if unenforceable else framing,
                 provider_output_limit=config.test_run_budget_max_output_tokens,
@@ -404,7 +405,7 @@ def build_agent_graph(
         usage = _merge_usage(
             list(state.get("usage") or []),
             response,
-            config.llm_model,
+            model.id,
         )
         text = _extract_text(response.content)
         if text:

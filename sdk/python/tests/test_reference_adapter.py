@@ -19,6 +19,7 @@ from vela_runtime_sdk import (
     FileStateStore,
     HttpError,
     MemoryStateStore,
+    ModelRef,
     ReferenceAdapter,
     ReferenceToolCall,
     ReferenceTurn,
@@ -138,6 +139,7 @@ class ReferenceAdapterSubmissionTests(unittest.TestCase):
         for request in (
             SubmitRequest(requestId="req-1", prompt="different", aggregateId="agg"),
             SubmitRequest(requestId="req-1", prompt="p", aggregateId="other"),
+            SubmitRequest(requestId="req-1", prompt="ignored", model={"invalid": True}),
             SubmitRequest(
                 requestId="req-1",
                 prompt="different",
@@ -723,13 +725,18 @@ class ReferenceAdapterMessageAndSleepTests(unittest.TestCase):
             adapter.open()
             self.addCleanup(adapter.close)
             config = ConfigRef(revisionId="rev_parent", digest="opaque digest")
-            parent = adapter.submit(SubmitRequest("parent", "original", config=config))
+            model = ModelRef(provider="reference", id="chosen-model")
+            parent = adapter.submit(SubmitRequest("parent", "original", config=config, model=model))
             message = parse_input_request({
                 "idempotencyKey": "follow-up", "kind": "message", "payload": {"text": "child"},
             })
             receipt = adapter.input(parent.submissionId, message)
             child = adapter.status(receipt.createdSubmissionId)
             self.assertEqual(child.config, config.to_dict())
+            self.assertEqual(child.model, model.to_dict())
+            independent = adapter.submit(SubmitRequest("independent", "next"))
+            self.assertIsNone(adapter.status(independent.submissionId).model)
+            adapter.cancel(independent.submissionId)
             adapter.cancel(parent.submissionId)
             adapter.cancel(receipt.createdSubmissionId)
             adapter.close()
@@ -743,7 +750,9 @@ class ReferenceAdapterMessageAndSleepTests(unittest.TestCase):
             })
             with patch.object(reopened, "_submit_locked", side_effect=AssertionError):
                 self.assertEqual(reopened.input(parent.submissionId, explicit_mode), receipt)
-            self.assertEqual(reopened.status(receipt.createdSubmissionId).config, config.to_dict())
+            restored_child = reopened.status(receipt.createdSubmissionId)
+            self.assertEqual(restored_child.config, config.to_dict())
+            self.assertEqual(restored_child.model, model.to_dict())
             reopened.close()
 
     def test_message_is_gated_on_input_injection_capability(self) -> None:

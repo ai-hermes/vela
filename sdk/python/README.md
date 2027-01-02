@@ -89,6 +89,12 @@ Adapters implementing v2 §7.5 call `protocol.validate_submission_identity(reque
 after `requestId` deduplication. The helper returns the original pair or `None` when
 both fields were omitted. Other adapters can ignore these fields.
 
+`SubmitRequest` also carries the raw optional v2 §7.6 `model`. Capable adapters call
+`request.validated_model()` only after `requestId` deduplication, persist the effective `ModelRef`,
+and echo it from status. Reference follow-up messages inherit the addressed submission's model;
+an independent submission does not inherit another turn's selection. The reference adapter itself
+does not declare `modelSelection`, so the HTTP envelope omits its internal `model` status field.
+
 To validate a config reference during admission, set `HarnessAdapter.defer_config_validation`
 to `True` and call `request.validated_config()` after `requestId` deduplication.
 The envelope validates config references by default and passes a typed `ConfigRef` to
@@ -139,6 +145,7 @@ store.save_checkpoint(submission_id, {...})           # namespace "checkpoints"
 | `VELA_HARNESS_PREFIX` | `RuntimeServer` | Required in Actor mode. The harness ID is `<prefix>:<atespace>/<name>` |
 | `VELA_STATE_DIR` | example / LangGraph servers | Enables `FileStateStore` at this directory; otherwise in-memory (`durableResume:false`) |
 | `VELA_WORKSPACE_ROOT`, `VELA_LLM_BASE_URL`, `VELA_LLM_API_KEY`, `VELA_LLM_MODEL` | LangGraph server | Tool workspace and OpenAI-compatible Chat Completions endpoint/model |
+| `VELA_LLM_AVAILABLE_MODELS` | LangGraph server | Comma-separated model IDs available for per-submission selection, in addition to the default `VELA_LLM_MODEL`; `provider` must exactly match `VELA_LLM_PROVIDER` (default `openai`) |
 | `VELA_APPROVAL_TOOLS`, `VELA_DURABLE_PENDING` | LangGraph server | Approval-gated local tools and opt-in durable pending/approval capability switch (default off; invalid boolean fails loudly) |
 
 Pending/approval support is intentionally **not** exposed as an env switch on the reference example
@@ -146,6 +153,13 @@ server: it is only constructible in-process with `ReferenceAdapter(enable_pendin
 for SDK unit tests. External TCK pending groups (3/4) require a real model adapter; the reference
 server omits all pending capabilities so those groups skip honestly. The LangGraph adapter exposes
 pending/approval via `VELA_DURABLE_PENDING=1`.
+
+LangGraph declares `features.modelSelection:true` only with a durable file store; the memory-store
+configuration reports `false`. A selected model is validated against the configured provider and
+available IDs, persisted at admission, used by every model call in that submission (including pending
+resume after restart), and returned by `GET /submissions/:id`. Separate submissions in one
+`aggregateId` can switch models; omitting `model` uses the environment default rather than the prior
+turn's selection.
 
 The stock `examples/langgraph_server.py` uses Actor mode when launched with the mounted
 metadata and prefix above. Leave `VELA_HARNESS_ID` unset so `RuntimeServer` derives it. For a
@@ -160,9 +174,9 @@ the readiness and authentication behavior.
 | --- | --- |
 | v1 endpoints `/health`, `/readyz`, `/capabilities`, `POST /submissions`, `GET /submissions/:id`, `/stream`, `/tools`, `/prepare-sleep`, `/wake` | Implemented. Bearer auth on all; JSON errors; 404 unknown; 401 missing/wrong bearer; unsupported `Transfer-Encoding` rejected with 400 + `Connection: close` (no pipelined request smuggling) |
 | v1 capabilities vocabulary | `build_capabilities` always emits all required v1 keys; unimplemented features are honest `false`/`"none"` |
-| `POST /submissions` validation | `requestId` non-blank ≤200 UTF-16 code units (matching the TS envelope), `prompt` non-blank, `aggregateId` DNS-1123 label (default `default`), optional `config` §7.3; unknown top-level fields ignored; 64 KiB body cap (413); `202 {submissionId, requestId, created}` (`created` is an additive field) |
+| `POST /submissions` validation | `requestId` non-blank ≤200 UTF-16 code units (matching the TS envelope), `prompt` non-blank, `aggregateId` DNS-1123 label (default `default`), optional `config` §7.3 and deferred `model` §7.6; unknown top-level fields ignored; 64 KiB body cap (413); `202 {submissionId, requestId, created}` (`created` is an additive field) |
 | `POST /submissions` idempotency | Duplicate `requestId` always returns the existing submission (`created:false`) regardless of prompt/aggregate/config; first admission's config wins and is never compared/overridden (v2 §7.3 / decision J; never 409) |
-| `GET /submissions/:id` | Terminal status/answer/reason/usage/config; non-terminal `state` + unresolved `pendingInputs`; includes `artifacts[]` only when the adapter advertises `features.artifacts:true`; submission ids above JS safe-integer range answer 400 `Invalid submission ID` |
+| `GET /submissions/:id` | Terminal status/answer/reason/usage/config; non-terminal `state` + unresolved `pendingInputs`; includes `artifacts[]` and effective `model` only when the adapter advertises their respective capabilities; submission ids above JS safe-integer range answer 400 `Invalid submission ID` |
 | `GET /submissions/:id/artifacts/:artifactId/content` | Available only with `features.artifacts:true`; returns original private bytes with measured size/digest headers and `nosniff`; unknown submission/artifact answers 404 |
 | `GET /submissions/:id/stream` | SSE `event: progress` snapshots with monotonic `seq`, `state`, `thinking`, `text`, `tools`, `updatedAt`, optional `pendingInputs`; keepalive comments; clean close on terminal; terminal replay frame; JSON 404 before headers |
 | `GET /submissions/:id/tools` | `limit` default 50, integer 1..200 (400 otherwise); opaque cursor validated (400 invalid); stable keyset pagination ordered by `startedAt` (missing sorts last by write order; cursor includes write-order tie-breaker for duplicate `(startedAt, callId)`); records bounded to v1 budgets (64 KiB total; arguments 8 KiB, output 24 KiB, details 24 KiB, structuredOutput 8 KiB, usage 4 KiB; diagnostics ≤64 entries, each ≤2048; error ≤512 chars) with `truncated`/`originalBytes`; `{"tools":[],"nextCursor":null}` empty page |

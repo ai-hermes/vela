@@ -62,6 +62,7 @@ if HAVE_LANGGRAPH:
         HttpError,
         InputRequest,
         MemoryStateStore,
+        ModelRef,
         RuntimeServer,
         SubmitRequest,
     )
@@ -193,7 +194,7 @@ class ScriptedChatServer:
                     "id": f"chatcmpl-{index}",
                     "object": "chat.completion",
                     "created": index,
-                    "model": "mock-model",
+                    "model": body.get("model", "mock-model"),
                     "choices": [{"index": 0, "finish_reason": finish, "message": message}],
                     "usage": usage,
                 }
@@ -321,6 +322,7 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
             ):
                 self.assertNotIn(key, features)
             self.assertTrue(features["artifacts"])
+            self.assertIs(features["modelSelection"], True)
             self.assertFalse(adapter.supports_input())
 
             pending_config = LangGraphConfig.from_env(
@@ -337,6 +339,7 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
             self.assertTrue(p_features["subagentCalls"])
             self.assertTrue(p_features["eventWaits"])
             self.assertFalse(p_features["durableResume"])
+            self.assertIs(p_features["modelSelection"], False)
             self.assertIs(p_features["submissionIdentity"], False)
             self.assertNotIn("inputInjection", p_features)
             self.assertTrue(pending.supports_input())
@@ -586,6 +589,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         identity_env=None,
         pricing: str | None = None,
         config_mode: str = "echo",
+        available_models: str | None = None,
     ):
         env = {
             "VELA_LLM_BASE_URL": self.mock.base_url,
@@ -600,6 +604,8 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         }
         if pricing is not None:
             env["VELA_RUN_BUDGET_PRICING"] = pricing
+        if available_models is not None:
+            env["VELA_LLM_AVAILABLE_MODELS"] = available_models
         env.update(artifact_env or {})
         env.update(identity_env or {})
         return LangGraphConfig.from_env(env)
@@ -783,6 +789,132 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         status, capabilities = request("GET", "/capabilities")
         self.assertEqual(status, 200)
         self.assertEqual(capabilities["features"]["configRevision"], "verify")
+
+    def test_model_admission_dedup_get_echo_and_file_persistence(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(
+            store=store, available_models="mock-model,mock-model-a,mock-model-b",
+        )
+        self.addCleanup(adapter.close)
+        token = "test-token-1234567890"
+        server = RuntimeServer(adapter, token=token, port=0).start()
+        self.addCleanup(server.stop)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(connection.close)
+
+        def request(method, path, body=None):
+            connection.request(
+                method, path, json.dumps(body) if body is not None else None,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        def submit(request_id, model=Ellipsis):
+            body = {"requestId": request_id, "prompt": "hello"}
+            if model is not Ellipsis:
+                body["model"] = model
+            return request("POST", "/submissions", body)
+
+        invalid = (
+            None, [], "openai/mock-model-a", {}, {"provider": "openai"},
+            {"provider": "openai", "id": "mock-model-a", "extra": True},
+            {"provider": " ", "id": "mock-model-a"},
+            {"provider": "openai", "id": "x" * 129},
+        )
+        for index, model in enumerate(invalid):
+            with self.subTest(model=model):
+                self.assertEqual(
+                    submit(f"invalid-{index}", model), (400, {"error": "invalid model"}),
+                )
+        for index, model in enumerate((
+            {"provider": "other", "id": "mock-model"},
+            {"provider": "openai", "id": "not-configured"},
+        )):
+            self.assertEqual(
+                submit(f"unavailable-{index}", model),
+                (400, {"error": "model not available"}),
+            )
+        self.assertEqual(store.list("submissions"), {})
+        self.assertEqual(store.list("requests"), {})
+        self.assertIsNone(store.get("meta", "nextSubmissionId"))
+
+        selected = {"provider": "openai", "id": "mock-model-a"}
+        status, admitted = submit("selected", selected)
+        self.assertEqual(status, 202, admitted)
+        # A replay returns the original admission before looking at the invalid model.
+        self.assertEqual(submit("selected", None), (202, {
+            "submissionId": admitted["submissionId"], "requestId": "selected", "created": False,
+        }))
+        status, record = request("GET", f'/submissions/{admitted["submissionId"]}')
+        self.assertEqual((status, record["model"]), (200, selected))
+        done = wait_terminal(adapter, admitted["submissionId"])
+        self.assertEqual(done.model, selected)
+        self.assertEqual(self.mock.calls[-1]["body"]["model"], selected["id"])
+        self.assertEqual(store.get("submissions", str(done.submissionId))["model"], selected)
+
+        adapter.close()
+        reopened = self.make_adapter(store=FileStateStore(self.state_dir))
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.status(done.submissionId).model, selected)
+
+    def test_model_switches_per_submission_within_one_conversation(self) -> None:
+        adapter = self.make_adapter(available_models="mock-model,mock-model-a,mock-model-b")
+        self.addCleanup(adapter.close)
+        self.mock.set_script([{"text": "a"}, {"text": "default"}, {"text": "b"}])
+        selected = (
+            ModelRef("openai", "mock-model-a"),
+            Ellipsis,
+            ModelRef("openai", "mock-model-b"),
+        )
+        expected = ("mock-model-a", "mock-model", "mock-model-b")
+        for index, (model, model_id) in enumerate(zip(selected, expected)):
+            admission = adapter.submit(SubmitRequest(
+                f"turn-{index}", f"prompt-{index}", aggregateId="shared", model=model,
+            ))
+            done = wait_terminal(adapter, admission.submissionId)
+            self.assertEqual(done.status, "done")
+            self.assertEqual(done.model, {"provider": "openai", "id": model_id})
+            self.assertEqual(done.usage[0]["model"], model_id)
+        self.assertEqual(
+            [call["body"]["model"] for call in self.mock.calls], list(expected),
+        )
+
+    def test_pending_restart_resumes_with_persisted_model(self) -> None:
+        selected = ModelRef("openai", "mock-model-a")
+        config = self.make_config(
+            pending=True, approvals="bash", available_models="mock-model,mock-model-a",
+        )
+        adapter = LangGraphAdapter(config=config, store=FileStateStore(self.state_dir))
+        adapter.open()
+        self.addCleanup(adapter.close)
+        self.mock.set_script([
+            {"toolCalls": [{
+                "id": "call_model", "name": "bash",
+                "arguments": {"command": "printf persisted"},
+            }]},
+            {"text": "resumed"},
+        ])
+        admission = adapter.submit(SubmitRequest("persisted-model", "park", model=selected))
+        pending = wait_pending(adapter, admission.submissionId).pendingInputs[0]
+        adapter.close()
+
+        reopened = LangGraphAdapter(config=config, store=FileStateStore(self.state_dir))
+        reopened.open()
+        self.addCleanup(reopened.close)
+        restored = wait_pending(reopened, admission.submissionId)
+        self.assertEqual(restored.model, selected.to_dict())
+        self.assertEqual(restored.pendingInputs[0]["id"], pending["id"])
+        reopened.input(
+            admission.submissionId,
+            InputRequest("approve-model", "approve", {}, pending["id"]),
+        )
+        done = wait_terminal(reopened, admission.submissionId)
+        self.assertEqual((done.status, done.answer), ("done", "resumed"))
+        self.assertEqual(done.model, selected.to_dict())
+        self.assertEqual(
+            [call["body"]["model"] for call in self.mock.calls], [selected.id] * 2,
+        )
 
     def test_config_echo_preserves_opaque_digest(self) -> None:
         adapter = self.make_adapter()

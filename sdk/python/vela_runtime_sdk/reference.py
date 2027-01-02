@@ -43,6 +43,7 @@ from .protocol import (
     ConfigRef,
     InputRequest,
     InputResult,
+    ModelRef,
     PendingInput,
     ProgressSnapshot,
     RunUsage,
@@ -582,6 +583,7 @@ class ReferenceAdapter(HarnessAdapter):
                 )
         request.reject_unsupported_tool_call_policy()
         config = request.validated_config()
+        model = request.validated_model()
         if isinstance(existing, dict):
             # Stale index entry (submission record missing): drop it and re-admit.
             self._store.delete(_REQUESTS_NS, request.requestId)
@@ -601,6 +603,7 @@ class ReferenceAdapter(HarnessAdapter):
             "answer": None,
             "reason": None,
             "config": config.to_dict() if config is not None else None,
+            "model": model.to_dict() if model is not None else None,
             "usage": None,
             "createdAt": now,
             "updatedAt": now,
@@ -676,6 +679,7 @@ class ReferenceAdapter(HarnessAdapter):
                 config=record.get("config"),
                 requestId=record.get("requestId"),
                 aggregateId=record.get("aggregateId"),
+                model=record.get("model") if isinstance(record.get("model"), dict) else None,
             )
 
     # ------------------------------------------------------------------
@@ -912,6 +916,10 @@ class ReferenceAdapter(HarnessAdapter):
                         prompt=text,
                         aggregateId=str(record.get("aggregateId") or "default"),
                         config=ConfigRef.from_dict(config) if config is not None else None,
+                        model=(
+                            ModelRef.from_dict(record["model"])
+                            if isinstance(record.get("model"), dict) else Ellipsis
+                        ),
                     )
                 )
                 checkpoint = checkpoint or self._new_checkpoint(submission_id)
@@ -1093,7 +1101,10 @@ class ReferenceAdapter(HarnessAdapter):
                     record["reason"] = None
                     record["usage"] = [
                         RunUsage(
-                            model=self._model,
+                            model=(
+                                record["model"]["id"]
+                                if isinstance(record.get("model"), dict) else self._model
+                            ),
                             inputTokens=max(1, len(run.prompt)),
                             outputTokens=max(1, len(answer)),
                             requests=1,

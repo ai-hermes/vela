@@ -35,6 +35,7 @@ AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS = 512
 ARTIFACT_REF_MAX_BYTES = 2 * 1024
 ARTIFACTS_MAX_ITEMS = 64
 CONFIG_REF_FIELD_MAX_CHARS = 256
+MODEL_REF_FIELD_MAX_BYTES = 128
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 
 DEFAULT_TOOL_PAGE_LIMIT = 50
@@ -203,6 +204,19 @@ class ConfigRef:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "ConfigRef":
         return cls(revisionId=value["revisionId"], digest=value["digest"])
+
+
+@dataclass(frozen=True)
+class ModelRef:
+    provider: str
+    id: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"provider": self.provider, "id": self.id}
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "ModelRef":
+        return parse_model_ref(value)
 
 
 @dataclass
@@ -478,6 +492,7 @@ class SubmissionRecord:
     aggregateId: str | None = None
     artifacts: list[dict[str, Any]] | None = None
     budgetCharge: dict[str, Any] | None = None
+    model: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -504,6 +519,8 @@ class SubmissionRecord:
             out["artifacts"] = self.artifacts
         if self.budgetCharge is not None:
             out["budgetCharge"] = self.budgetCharge
+        if self.model is not None:
+            out["model"] = self.model
         return out
 
 
@@ -524,6 +541,8 @@ class SubmitRequest:
     runBudget: Any = field(default=Ellipsis, repr=False)
     _raw_config: Any = field(default=Ellipsis, repr=False, kw_only=True)
     toolCallPolicy: Any = field(default=Ellipsis, repr=False, kw_only=True)
+    # Preserve raw JSON until an adapter has deduplicated requestId.
+    model: Any = field(default=Ellipsis, repr=False, kw_only=True)
 
     def reject_unsupported_tool_call_policy(self) -> None:
         if self.toolCallPolicy is not Ellipsis:
@@ -534,6 +553,14 @@ class SubmitRequest:
         if self._raw_config is not Ellipsis:
             return parse_config_ref(self._raw_config)
         return self.config
+
+    def validated_model(self) -> ModelRef | None:
+        """Resolve the optional model after requestId deduplication."""
+        if self.model is Ellipsis:
+            return None
+        if isinstance(self.model, ModelRef):
+            return parse_model_ref(self.model.to_dict())
+        return parse_model_ref(self.model)
 
 
 @dataclass
@@ -659,6 +686,7 @@ def parse_submit_request(
         runBudget=parsed.get("runBudget", Ellipsis),
         _raw_config=raw_config if defer_config_validation else Ellipsis,
         toolCallPolicy=parsed.get("toolCallPolicy", Ellipsis),
+        model=parsed.get("model", Ellipsis),
     )
     if not defer_tool_call_policy_validation:
         request.reject_unsupported_tool_call_policy()
@@ -684,6 +712,24 @@ def validate_submission_identity(request: SubmitRequest) -> tuple[str, str] | No
     if not isinstance(agent_id, str) or not _SUBMISSION_AGENT_ID_PATTERN.fullmatch(agent_id):
         raise HttpError(400, "agentId must be a UUID string")
     return tenant_id, agent_id
+
+
+def parse_model_ref(value: Any) -> ModelRef:
+    """Validate a v2 §7.6 ModelRef without normalizing its exact strings."""
+    if not is_plain_object(value) or set(value) != {"provider", "id"}:
+        raise HttpError(400, "invalid model")
+    fields: dict[str, str] = {}
+    for name in ("provider", "id"):
+        field_value = value.get(name)
+        if not isinstance(field_value, str) or not field_value.strip():
+            raise HttpError(400, "invalid model")
+        try:
+            if utf8_len(field_value) > MODEL_REF_FIELD_MAX_BYTES:
+                raise HttpError(400, "invalid model")
+        except UnicodeEncodeError:
+            raise HttpError(400, "invalid model") from None
+        fields[name] = field_value
+    return ModelRef(provider=fields["provider"], id=fields["id"])
 
 
 def parse_config_ref(value: Any) -> ConfigRef:
