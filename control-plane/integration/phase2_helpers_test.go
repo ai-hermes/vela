@@ -205,6 +205,8 @@ type phase2ActorStub struct {
 	prepareStatus int
 	prepareCalls  int
 	readyCalls    int
+	queryCalls    int
+	queryStatus   int
 	submitCalls   int
 	toolCalls     int
 	toolPages     map[int64]actor.ToolCallPage
@@ -279,6 +281,18 @@ func (s *phase2ActorStub) prepareCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.prepareCalls
+}
+
+func (s *phase2ActorStub) queryCallCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queryCalls
+}
+
+func (s *phase2ActorStub) setQueryStatus(status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queryStatus = status
 }
 
 func (s *phase2ActorStub) setToolPage(submissionID int64, page actor.ToolCallPage) {
@@ -422,6 +436,13 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		idText := strings.TrimPrefix(path, "/submissions/")
 		id := parseSubmissionID(idText)
 		s.mu.Lock()
+		s.queryCalls++
+		if s.queryStatus != 0 {
+			status := s.queryStatus
+			s.mu.Unlock()
+			w.WriteHeader(status)
+			return
+		}
 		submission, ok := s.submissions[id]
 		if !ok {
 			s.mu.Unlock()
