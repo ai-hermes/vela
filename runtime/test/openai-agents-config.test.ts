@@ -36,6 +36,36 @@ test("resolveConfig defaults the state root outside the workspace", () => {
   assert.ok(config.adapterRoot !== config.workspaceRoot, "metadata must not live in the workspace root");
 });
 
+test("resolveConfig resolves the provider and available models per §7.6", () => {
+  const env: NodeJS.ProcessEnv = {
+    VELA_LLM_BASE_URL: "http://x/v1",
+    VELA_LLM_API_KEY: "k",
+    VELA_LLM_MODEL: "default-model",
+    VELA_LLM_PROVIDER: "openai-compatible",
+    VELA_LLM_AVAILABLE_MODELS: " model-a, model-b, model-a ",
+  };
+  const config = resolveConfig({}, env);
+  assert.equal(config.provider, "openai-compatible");
+  // The deployment default is always available; duplicates are dropped.
+  assert.deepEqual(config.availableModels, ["default-model", "model-a", "model-b"]);
+
+  // Provider defaults to openai-compatible and the test-only extra id is honoured.
+  const extra = resolveConfig(
+    { baseURL: "http://x/v1", apiKey: "k", model: "m" },
+    { VELA_TEST_LLM_EXTRA_MODEL_ID: "mock-extra" },
+  );
+  assert.equal(extra.provider, "openai-compatible");
+  assert.deepEqual(extra.availableModels, ["m", "mock-extra"]);
+
+  // An explicit options list wins over the env.
+  const overridden = resolveConfig(
+    { baseURL: "http://x/v1", apiKey: "k", model: "m", provider: "internal-gw", availableModels: ["a", "b"] },
+    { VELA_LLM_AVAILABLE_MODELS: "env-a" },
+  );
+  assert.equal(overridden.provider, "internal-gw");
+  assert.deepEqual(overridden.availableModels, ["m", "a", "b"]);
+});
+
 test("resolveConfig reads Vela env and explicit options win", () => {
   const env: NodeJS.ProcessEnv = {
     VELA_LLM_BASE_URL: "https://lab.example/v1",

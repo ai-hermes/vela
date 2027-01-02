@@ -21,6 +21,7 @@ import type {
   Capabilities,
   ConfigRef,
   InputRequest,
+  ModelRef,
   PendingInput,
   ProtocolObject,
   RunUsage,
@@ -58,8 +59,12 @@ export interface OpenAIAdapterOptions {
   baseURL?: string;
   /** `VELA_LLM_API_KEY`: the API key sent to the base URL. Required. */
   apiKey?: string;
-  /** `VELA_LLM_MODEL`: the model id passed to the provider. Required. */
+  /** `VELA_LLM_MODEL`: the default model id passed to the provider. Required. */
   model?: string;
+  /** `VELA_LLM_PROVIDER`: provider label used in wire `ModelRef`s (default `openai-compatible`). */
+  provider?: string;
+  /** `VELA_LLM_AVAILABLE_MODELS`: extra selectable model ids on the configured provider. */
+  availableModels?: readonly string[];
   /**
    * `VELA_LLM_API`: which OpenAI capability surface to use. Defaults to `responses` (the full
    * surface); `chat_completions` is an explicit, documented downgrade for endpoints that only
@@ -180,7 +185,10 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   pricingSnapshot?: PricingRef & { bytesBase64: string };
   runBudget?: import("../../run-budget.js").RunBudgetConfig & PricingRef;
   budgetSnapshot?: string;
+  /** Effective model id (also the deployment default for legacy records). */
   model: string;
+  /** §7.6 effective model reference persisted at admission; absent on legacy records. */
+  modelRef?: ModelRef;
   api: OpenAIAdapterApi;
   createdAt: number;
   updatedAt: number;
@@ -257,6 +265,7 @@ export interface OpenAIHarnessAdapter {
     identity?: SubmissionIdentityFields,
     runBudget?: unknown,
     toolCallPolicy?: unknown,
+    model?: unknown,
   ): Promise<SubmitResult>;
   /** Pricing persisted at admission. Older and unbudgeted submissions have no snapshot. */
   pricingTable(submissionId: number): Promise<PricingTable | undefined>;

@@ -13,6 +13,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTraceProcessors, setTracingDisabled } from "@openai/agents";
+import { AGENTGATEWAY_PROVIDER, agentGatewayModels } from "../../agentgateway.js";
 import type { OpenAIAdapterApi, OpenAIAdapterOptions } from "./types.js";
 import { OPENAI_HARNESS } from "./types.js";
 
@@ -28,6 +29,10 @@ export interface ResolvedConfig {
   baseURL: string;
   apiKey: string;
   model: string;
+  /** Provider label used in wire `ModelRef`s (`VELA_LLM_PROVIDER`, default `openai-compatible`). */
+  provider: string;
+  /** Model ids this runtime can serve (`VELA_LLM_MODEL`, `VELA_LLM_AVAILABLE_MODELS`, test extra). */
+  availableModels: string[];
   api: OpenAIAdapterApi;
   workspaceRoot: string;
   /** Root that holds durable adapter metadata, separate from the agent's workspace (see `VELA_STATE_DIR`). */
@@ -107,6 +112,21 @@ export function parseApprovalTools(explicit: readonly string[] | undefined, env:
   return out;
 }
 
+function parseModelIds(explicit: readonly string[] | undefined, env: NodeJS.ProcessEnv): string[] {
+  const raw = explicit === undefined
+    ? (env.VELA_LLM_AVAILABLE_MODELS ?? "")
+    : explicit.join(",");
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const id = part.trim();
+    if (id === "" || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 function parseBoolean(raw: string | undefined, field = "VELA_DURABLE_PENDING"): boolean | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim().toLowerCase();
@@ -171,6 +191,14 @@ export function resolveConfig(
     throw new ConfigError("VELA_LLM_MODEL is required when an OpenAI-compatible endpoint is selected");
   }
 
+  const provider = trimmed(options.provider) ?? trimmed(env.VELA_LLM_PROVIDER) ?? "openai-compatible";
+  const available = new Set<string>([model, ...parseModelIds(options.availableModels, env)]);
+  const extra = trimmed(env.VELA_TEST_LLM_EXTRA_MODEL_ID);
+  if (extra !== undefined) available.add(extra);
+  if (provider === AGENTGATEWAY_PROVIDER) {
+    for (const entry of agentGatewayModels) available.add(entry.id);
+  }
+
   const api = options.api ?? parseApi(env.VELA_LLM_API);
   const workspaceRoot = resolveWorkspaceRoot(options.workspaceRoot, env);
   const stateRoot = resolveStateRoot(options.stateRoot, env);
@@ -184,6 +212,8 @@ export function resolveConfig(
     baseURL,
     apiKey,
     model,
+    provider,
+    availableModels: [...available],
     api,
     workspaceRoot,
     stateRoot,

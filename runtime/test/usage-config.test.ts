@@ -193,6 +193,7 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       cancel: "cooperative",
       suspend: true,
       durableResume: true,
+      modelSelection: true,
       artifacts: true,
       runUsage: "final",
       configRevision: "echo",

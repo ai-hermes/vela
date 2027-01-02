@@ -48,9 +48,12 @@ import {
 } from "@openai/agents";
 import {
   CALL_AGENT_TOOL_NAME,
+  MODEL_SELECTION_ERROR_INVALID,
+  MODEL_SELECTION_ERROR_UNAVAILABLE,
   PROTOCOL_VERSION,
   WAIT_FOR_EVENT_TOOL_NAME,
   validateConfigRef,
+  validateModelRef,
   validateRunBudgetPricing,
   validateSubmissionIdentity,
   type CancelRequest,
@@ -59,6 +62,7 @@ import {
   type Capabilities,
   type InputKind,
   type InputRequest,
+  type ModelRef,
   type PendingInput,
   type ProtocolJson,
   type ProtocolObject,
@@ -642,17 +646,9 @@ function sumTokenDetails(details: unknown, keys: readonly string[]): number | un
   return found ? total : undefined;
 }
 
-/** Best-effort actual SDK model identifier; fall back to the configured model string. */
-function effectiveModelName(model: unknown, fallback: string): string {
-  if (typeof model === "string" && model.trim() !== "") return model;
-  if (model !== null && typeof model === "object") {
-    const record = model as Record<string, unknown>;
-    for (const key of ["_model", "model", "modelId"]) {
-      const value = record[key];
-      if (typeof value === "string" && value.trim() !== "") return value;
-    }
-  }
-  return fallback;
+/** §7.6: effective wire model for a submission; legacy records predate `modelRef`. */
+function submissionModelRef(record: Pick<SubmissionRecord, "model" | "modelRef">, fallbackProvider: string): ModelRef {
+  return record.modelRef ?? { provider: fallbackProvider, id: record.model };
 }
 
 /** §7.1: aggregate the SDK's final run usage into the per-model protocol shape. */
@@ -739,7 +735,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   }
   const testHookAdmission = env.VELA_TEST_TOOL_CALL_POLICY === "1" && pendingEnabled && configMode === "verify";
   const testRunBudget = env.VELA_TEST_RUN_BUDGET === "1" && env.VELA_RUN_BUDGET_PRICING === "1" && pendingEnabled;
-  const runBudgetProvider = (env.VELA_LLM_PROVIDER ?? "").trim() || "openai";
   const runBudgetUnenforceable = env.VELA_TEST_RUN_BUDGET_UNENFORCEABLE === "1";
   const runBudgetMaxOutputTokens = Number(env.VELA_TEST_RUN_BUDGET_MAX_OUTPUT_TOKENS ?? 4096);
   if (!Number.isSafeInteger(runBudgetMaxOutputTokens) || runBudgetMaxOutputTokens <= 0) {
@@ -758,6 +753,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   let workspace: WorkspaceStore | undefined;
   let provider: OpenAIProvider | undefined;
   let model: Awaited<ReturnType<OpenAIProvider["getModel"]>> | undefined;
+  /** §7.6: one SDK model wrapper per available model id (populated at open). */
+  let models = new Map<string, Model>();
   let runner: Runner | undefined;
   let artifactStore: ArtifactStore | undefined;
   let artifactLimitsConfig: ReturnType<typeof artifactLimits> | undefined;
@@ -939,11 +936,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       toolSchemaOverheadTokens: tools.length > 0 ? 2 : 0,
       maxOutputTokens: runBudgetMaxOutputTokens,
     };
+    const effectiveModel = submissionModelRef(run.submission, config!.provider);
     const prepared = await gate.prepare(request, {
       callId,
       pendingId: `budget-${view.generation}`,
-      provider: runBudgetProvider,
-      model: config!.model,
+      provider: effectiveModel.provider,
+      model: effectiveModel.id,
       messages: messages.map(canonicalJson),
       toolSchemas: tools.map(canonicalJson),
       ...(bounds === undefined ? {} : { bounds }),
@@ -952,7 +950,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       if (prepared.missingPriceWarning) {
         console.warn(JSON.stringify({
           event: "run_budget_pricing_unavailable",
-          provider: runBudgetProvider, model: config!.model,
+          provider: effectiveModel.provider, model: effectiveModel.id,
         }));
       }
       return { callId, request: prepared.request };
@@ -1072,7 +1070,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         baseURL: config.baseURL,
         useResponses: config.api === "responses",
       });
-      model = await provider.getModel(config.model);
+      models = new Map();
+      for (const id of new Set([config.model, ...config.availableModels])) {
+        models.set(id, await provider.getModel(id));
+      }
+      model = models.get(config.model);
+      if (model === undefined) throw new ConfigError("Default model wrapper was not created");
       runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
       state = "ready";
       return health();
@@ -1106,6 +1109,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const current = provider;
     provider = undefined;
     model = undefined;
+    models = new Map();
     runner = undefined;
     if (current) {
       try {
@@ -1506,6 +1510,16 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     });
   }
 
+  /** §7.6: SDK model wrapper for this submission's persisted effective model. */
+  function modelForSubmission(record: SubmissionRecord): Model {
+    const ref = submissionModelRef(record, config!.provider);
+    const found = models.get(ref.id);
+    if (found === undefined) {
+      throw new ConfigError(`Model ${ref.provider}/${ref.id} is not available in this runtime`);
+    }
+    return found;
+  }
+
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
   function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
     const cfg = config!;
@@ -1524,7 +1538,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         new Agent({
           name: spec.name,
           instructions: spec.instructions,
-          model: budgetModelFor(run, model!),
+          model: budgetModelFor(run, modelForSubmission(run.submission)),
           tools,
         }),
       );
@@ -2324,7 +2338,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       }
       if (interruptions.length === 0) {
         const answer = finalAnswer(result.newItems, result.finalOutput);
-        const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, run.submission.model));
+        const effectiveModel = submissionModelRef(run.submission, config!.provider);
+        const usage = runUsageFromSdk(result.state.usage, effectiveModel.id);
         await persistHistory(session, result);
         await finalizeRun(
           run,
@@ -3295,6 +3310,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
           // effects remain at-least-once.
           durableResume: true,
+          modelSelection: true,
           ...(handoffDemo
             ? { handoff: "live+history" as const, agentIdentity: "live+history" as const }
             : {}),
@@ -3343,6 +3359,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       identityFields: SubmissionIdentityFields = {},
       runBudget?: unknown,
       toolCallPolicy?: unknown,
+      rawModel?: unknown,
     ): Promise<SubmitResult> {
       return serial(async () => {
         readyConfig();
@@ -3361,6 +3378,18 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const existing = await conversationStore(existingConversationId).findByRequestId(requestId);
           if (existing) return { submissionId: existing.submissionId, requestId };
         }
+        // §7.6: validate only after requestId deduplication; a replay ignores `model` entirely.
+        let requestedModel: ModelRef | undefined;
+        if (rawModel !== undefined) {
+          const checkedModel = validateModelRef(rawModel);
+          if (checkedModel.error !== undefined) throw new BadRequestError(checkedModel.error);
+          const candidate = checkedModel.model!;
+          if (candidate.provider !== config!.provider || !config!.availableModels.includes(candidate.id)) {
+            throw new BadRequestError(MODEL_SELECTION_ERROR_UNAVAILABLE);
+          }
+          requestedModel = candidate;
+        }
+        const effectiveModel = requestedModel ?? { provider: config!.provider, id: config!.model };
         if (toolCallPolicy !== undefined && !testHookAdmission) throw new BadRequestError(TOOL_CALL_POLICY_UNSUPPORTED);
         let hookPolicy: ReturnType<typeof parseToolCallPolicy>;
         try {
@@ -3453,7 +3482,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             },
           }),
           ...(budgetSnapshot === undefined ? {} : { budgetSnapshot }),
-          model: config!.model,
+          model: effectiveModel.id,
+          modelRef: effectiveModel,
           api: config!.api,
           createdAt: now(),
           updatedAt: now(),
@@ -3621,6 +3651,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         ...publicRecord
       } = record;
       const statusRecord: SubmissionStatus = publicRecord;
+      statusRecord.modelRef = submissionModelRef(record, config?.provider ?? OPENAI_HARNESS);
       statusRecord.artifacts = await publishedArtifactRefs(store, submissionId);
       if (record.budgetSnapshot !== undefined) {
         try {
