@@ -18,6 +18,12 @@ JOIN vela.actor_bindings b ON b.id = a.active_binding_id
 JOIN vela.binding_config_gates g ON g.binding_id = b.id
 WHERE a.tenant_id = $1 AND a.agent_id = $2 AND b.cluster_id = ANY($3::text[])
   AND a.state NOT IN ('failed', 'retired') AND g.mode = 'verify' AND g.substrate_version = $4
+UNION ALL
+SELECT FROM vela.actor_bindings b
+JOIN vela.actor_config_assignments x ON x.binding_id = b.id AND x.actor_uid = b.actor_uid
+JOIN vela.binding_config_gates g ON g.binding_id = b.id
+WHERE b.tenant_id = $1 AND b.agent_id = $2 AND b.cluster_id = ANY($3::text[])
+  AND b.aggregate_id IS NULL AND x.status <> 'retired' AND g.mode = 'verify' AND g.substrate_version = $4
 )`, tenant, agentID, clusters, domain.ConfigImageVolumeVersion).Scan(&needed)
 	return needed, err
 }
