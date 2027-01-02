@@ -2,14 +2,48 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/jackc/pgx/v5"
 )
+
+func (r *Reconciler) replayConfigMismatch(ctx context.Context, s *store.Store,
+	claim store.DispatchClaim, request domain.Request) error {
+	if released, err := s.ReleaseRejectedDispatch(ctx, claim); err != nil {
+		return fmt.Errorf("release config mismatch replay claim: %w", err)
+	} else if !released {
+		return errors.New("config mismatch replay claim is no longer current")
+	}
+	binding, err := s.GetBinding(ctx, request.BindingID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.MarkConfigAssignmentStale(ctx, binding.ID, binding.ActorUID, store.ConfigMismatchReason); err != nil {
+		return err
+	}
+	now := time.Now()
+	if !request.CreatedAt.IsZero() && !now.Before(request.CreatedAt.Add(10*time.Minute)) {
+		return s.SettleRequest(ctx, domain.SettleRequestInput{
+			ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
+			Result:    json.RawMessage(`{"status":"actor_failed","reason":"config_revision_unavailable"}`),
+			LastError: "config revision unavailable",
+		})
+	}
+	next := now.Add(defaultRetryBase)
+	if !request.CreatedAt.IsZero() {
+		if deadline := request.CreatedAt.Add(defaultConfigWait); next.After(deadline) {
+			next = deadline
+		}
+	}
+	_, err = s.DeferDispatch(ctx, request, next)
+	return err
+}
 
 func (r *Reconciler) replayDispatch(ctx context.Context) error {
 	s, ok := r.Store.(*store.Store)
@@ -52,6 +86,9 @@ func (r *Reconciler) replayDispatch(ctx context.Context) error {
 		TenantID: request.TenantID, AgentID: request.AgentID, Config: config,
 	})
 	if err != nil {
+		if errors.Is(err, actor.ErrConfigMismatch) {
+			return r.replayConfigMismatch(work, s, claim, request)
+		}
 		return fmt.Errorf("replay pinned Submit: %w", err)
 	}
 	_, err = s.UpdateClaimedDispatch(work, claim, result.SubmissionID)
