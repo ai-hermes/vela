@@ -44,6 +44,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     cancel: "cooperative",
     suspend: true,
     durableResume: true,
+    modelSelection: true,
     runUsage: "final",
     configRevision: "echo",
     submissionIdentity: true,

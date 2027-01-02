@@ -213,20 +213,38 @@ test("pi-durable: model validation, availability, dedup-first and GET echo", { t
   }
 });
 
-test("openai-agents does not declare modelSelection and rejects `model`", { timeout: 40000 }, async () => {
+test("openai-agents declares modelSelection, validates and echoes the effective model", { timeout: 40000 }, async () => {
   const server = await mock(() => ({ text: "ok" }));
-  const actor = await launch({ harnessId: `model-oa-${randomUUID().slice(0, 8)}`, mockUrl: server.url, adapter: "openai-agents" });
+  const actor = await launch({
+    harnessId: `model-oa-${randomUUID().slice(0, 8)}`,
+    mockUrl: server.url,
+    adapter: "openai-agents",
+    extraModel: "mock-extra",
+  });
   try {
     const caps = await actor.api("/capabilities");
-    assert.equal(caps.features.modelSelection, undefined, "openai-agents must not declare it yet (stage 2)");
-    // The envelope never forwards `model` to an undeclared runtime; it fails loudly instead.
+    assert.equal(caps.features.modelSelection, true, "openai-agents declares modelSelection");
     assert.deepEqual(
-      await actor.api("/submissions", { requestId: "oa-model", prompt: "x", model: MODEL_REF }, 400),
+      await actor.api("/submissions", { requestId: "oa-bad", prompt: "x", model: { provider: "", id: "mock-model" } }, 400),
+      { error: "invalid model" },
+    );
+    assert.deepEqual(
+      await actor.api("/submissions", { requestId: "oa-missing", prompt: "x", model: EXTRA_REF }, 400),
       { error: "model not available" },
     );
-    // The plain path is unchanged.
+    const selected = await actor.api(
+      "/submissions",
+      { requestId: "oa-model", prompt: "x", model: { provider: "openai-compatible", id: "mock-extra" } },
+      202,
+    );
+    const record = await actor.done(selected.submissionId);
+    assert.deepEqual(record.model, EXTRA_REF);
+    assert.equal(record.answerEntry.model[0].provider, "openai-compatible");
+    assert.equal(record.answerEntry.model[0].model, "mock-extra");
+    // The plain path is unchanged and uses the deployment default.
     const plain = await actor.api("/submissions", { requestId: "oa-plain", prompt: "x" }, 202);
-    assert.equal(plain.status, undefined);
+    const plainRecord = await actor.done(plain.submissionId);
+    assert.deepEqual(plainRecord.model, MODEL_REF);
   } finally {
     await actor.stop();
     await server.close();

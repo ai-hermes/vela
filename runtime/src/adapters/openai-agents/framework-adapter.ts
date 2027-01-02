@@ -18,6 +18,7 @@ import type {
   CancelState,
   Capabilities,
   InputRequest,
+  ModelRef,
   PendingInput,
   ToolCallPage,
 } from "../../protocol.js";
@@ -103,6 +104,11 @@ export interface CreateFrameworkAdapterOptions {
   localTools?: OpenAIAdapterOptions["localTools"];
 }
 
+/** §7.6: effective wire model for a submission; legacy records fall back to the harness label. */
+function submissionModelRef(record: SubmissionRecord): ModelRef {
+  return record.modelRef ?? { provider: OPENAI_HARNESS, id: record.model };
+}
+
 function namedError(name: string, message: string, status?: number): Error {
   const error = new Error(message);
   error.name = name;
@@ -141,15 +147,17 @@ export function frameworkSubmissionView(
   const pending = pendingInputs === undefined || pendingInputs.length === 0 ? {} : { pendingInputs };
   const recordState = (record as SubmissionRecord & { state?: "running" | "waiting" | "interrupted" }).state;
   const state = recordState === undefined ? {} : { state: recordState };
+  const modelRef = submissionModelRef(record);
   if (record.status === "done") {
     return {
       submissionId: record.submissionId,
       status: "done",
+      model: modelRef,
       answerEntry: {
         model: [
           {
-            provider: OPENAI_HARNESS,
-            model: record.model,
+            provider: modelRef.provider,
+            model: modelRef.id,
             content: [{ type: "text", text: record.answer ?? "" }],
           },
         ],
@@ -164,6 +172,7 @@ export function frameworkSubmissionView(
     return {
       submissionId: record.submissionId,
       status: "placed",
+      model: modelRef,
       ...config,
       ...artifacts,
       ...state,
@@ -173,6 +182,7 @@ export function frameworkSubmissionView(
   return {
     submissionId: record.submissionId,
     status: "unanswered",
+    model: modelRef,
     ...(record.error === null ? {} : { reason: record.error }),
     ...config,
     ...artifacts,
@@ -211,6 +221,7 @@ export function createOpenAIHarnessAdapter(
         { tenantId: input.tenantId, agentId: input.agentId },
         input.runBudget,
         input.toolCallPolicy,
+        input.model,
       );
       return { submissionId: result.submissionId, status: "placed" };
     } catch (error) {

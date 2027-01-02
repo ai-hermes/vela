@@ -97,8 +97,9 @@ test("framework shim wires open/ready/submit/status/progress/toolCalls end to en
 
     const status = (await adapter.status(submitted.submissionId)) as FrameworkSubmission;
     assert.equal(status.status, "done");
+    assert.deepEqual(status.model, { provider: "openai-compatible", id: "mock-model" });
     const answerEntry = (status as unknown as { answerEntry: AnswerEntry }).answerEntry;
-    assert.equal(answerEntry.model[0]!.provider, "openai-agents");
+    assert.equal(answerEntry.model[0]!.provider, "openai-compatible");
     assert.equal(answerEntry.model[0]!.model, "mock-model");
     assert.deepEqual(answerEntry.model[0]!.content, [{ type: "text", text: "wire answer" }]);
 
