@@ -233,8 +233,13 @@ func main() {
 		queuedRecovery := &worker.QueuedRecovery{Store: db, Stream: redisStream, Interval: cfg.ReconcileInterval, Logger: logger}
 		run("queued-recovery", queuedRecovery.Run)
 	}
+	canceler := &worker.Canceler{
+		Store: db, Resolver: resolver, Resumer: provisioner, Logger: logger,
+		Interval: cfg.CancelInterval, Batch: cfg.CancelBatch, Lease: cfg.CancelLease,
+		MaxAttempts: cfg.CancelMaxAttempts, RetryBase: cfg.CancelRetryBase, RetryMax: cfg.CancelRetryMax,
+	}
 	if cfg.Mode == "all" || cfg.Mode == "dispatcher" {
-		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, Resumer: provisioner, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}
+		dispatcher := &worker.Dispatcher{Canceler: canceler, Store: db, Stream: redisStream, Resolver: resolver, Resumer: provisioner, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}
 		run("dispatcher", dispatcher.Run)
 	}
 	var materializer *skills.Materializer
@@ -281,6 +286,7 @@ func main() {
 			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
 		reconciler := &worker.Reconciler{
+			Canceler: canceler,
 			Config: &worker.ConfigReconciler{Store: db, Publisher: publisher, Switch: provisioner, Skills: materializer, Logger: logger,
 				Profiles: profiles, CheckTemplate: provisioner.ConfigTemplateCompatible, BaseStale: provisioner.ConfigBaseStale,
 				TemplateRecheckInterval: cfg.ConfigTemplateRecheckInterval},
@@ -310,11 +316,6 @@ func main() {
 			Store: db, Logger: logger, Interval: cfg.WaitTimeoutInterval, Batch: cfg.WaitTimeoutBatch,
 		}
 		run("wait-timeout", timeoutScanner.Run)
-		canceler := &worker.Canceler{
-			Store: db, Resolver: resolver, Resumer: provisioner, Logger: logger,
-			Interval: cfg.CancelInterval, Batch: cfg.CancelBatch, Lease: cfg.CancelLease,
-			MaxAttempts: cfg.CancelMaxAttempts, RetryBase: cfg.CancelRetryBase, RetryMax: cfg.CancelRetryMax,
-		}
 		run("canceler", canceler.Run)
 		if provisioner != nil {
 			stops := &provision.EmergencyStops{
