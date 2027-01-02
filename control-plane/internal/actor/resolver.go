@@ -61,6 +61,18 @@ type Profile struct {
 	AdapterTemplates map[string]string `json:"adapterTemplates,omitempty"`
 	EgressRules      []EgressRule      `json:"egressRules,omitempty"`
 	SubstrateVersion string            `json:"substrateVersion,omitempty"`
+	// RuntimeStateLocation declares whether the Actor keeps durable submission
+	// state inside its snapshot or in external storage. Empty defaults to snapshot.
+	RuntimeStateLocation string `json:"runtimeStateLocation,omitempty"`
+}
+
+// RuntimeLocation returns the configured runtime state location, defaulting to
+// snapshot per the #176 deployment contract.
+func (p Profile) RuntimeLocation() string {
+	if p.RuntimeStateLocation == "" {
+		return "snapshot"
+	}
+	return p.RuntimeStateLocation
 }
 
 // AdapterTemplate resolves the ActorTemplate for a harness adapter on this
@@ -195,6 +207,11 @@ func LoadProfiles(path string) (map[string]Profile, error) {
 	for id, profile := range result {
 		if err := ValidateEgressRules(profile.EgressRules); err != nil {
 			return nil, fmt.Errorf("invalid actor profile %q egressRules: %w", id, err)
+		}
+		switch profile.RuntimeStateLocation {
+		case "", "snapshot", "external":
+		default:
+			return nil, fmt.Errorf("invalid actor profile %q runtimeStateLocation %q", id, profile.RuntimeStateLocation)
 		}
 	}
 	return result, nil

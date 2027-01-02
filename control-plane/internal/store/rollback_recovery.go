@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -222,4 +226,221 @@ WHERE id = $1 AND binding_id = $2 AND outcome = 'pending'`,
 		return fmt.Errorf("mark rollback reference: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) ClaimSuspendedRecovery(ctx context.Context, b domain.Binding, owner string, ttl time.Duration) (ConfigSwitchLease, error) {
+	l := ConfigSwitchLease{BindingID: b.ID, Owner: owner}
+	err := s.pool.QueryRow(ctx, `UPDATE vela.aggregate_bindings a
+SET state = 'config_switching', switch_kind = 'recover', switch_phase = 'recovering',
+    config_fence_epoch = config_fence_epoch + 1, lease_owner = $2,
+    lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE a.active_binding_id = $1 AND a.tenant_id = $4 AND a.agent_id = $5 AND a.aggregate_id = $6
+  AND a.state = 'suspended' AND a.lease_owner = $2 AND a.lease_expires_at > clock_timestamp()
+RETURNING a.config_fence_epoch`, b.ID, owner, ttl.Microseconds(), b.TenantID, b.AgentID, b.AggregateID).Scan(&l.Epoch)
+	if err != nil {
+		return ConfigSwitchLease{}, aggregateLeaseError(err)
+	}
+	return l, nil
+}
+
+func (s *Store) CheckRollbackLease(ctx context.Context, lease ConfigSwitchLease) error {
+	var valid bool
+	err := s.pool.QueryRow(ctx, `SELECT true FROM vela.aggregate_bindings a WHERE `+switchDrainOwner,
+		lease.BindingID, lease.Owner, lease.Epoch).Scan(&valid)
+	return aggregateLeaseError(err)
+}
+
+func (s *Store) FinishSuspendedRecovery(ctx context.Context, lease ConfigSwitchLease) error {
+	rows, err := s.pool.Exec(ctx, `UPDATE vela.aggregate_bindings a SET state = 'active',
+    switch_kind = NULL, switch_phase = NULL, lease_owner = NULL, lease_expires_at = NULL,
+    recovery_dispatch_request_id = NULL, last_error = NULL, suspended_at = NULL,
+    last_activity_at = clock_timestamp(), updated_at = clock_timestamp()
+WHERE `+switchDrainOwner+` AND a.switch_kind = 'recover'`,
+		lease.BindingID, lease.Owner, lease.Epoch)
+	if err == nil && rows.RowsAffected() != 1 {
+		return domain.ErrAggregateStateChanged
+	}
+	return err
+}
+
+func (s *Store) CurrentRollbackEpoch(ctx context.Context, bindingID uuid.UUID) (int64, bool, error) {
+	var epoch int64
+	var pending bool
+	err := s.pool.QueryRow(ctx, `SELECT st.revert_epoch,
+    st.revert_epoch > st.reconciled_epoch OR EXISTS (
+        SELECT FROM vela.rollback_runtime_refs r
+        WHERE r.binding_id = st.binding_id AND r.revert_epoch = st.revert_epoch AND r.outcome = 'pending')
+FROM vela.binding_rollback_states st WHERE st.binding_id = $1`, bindingID).Scan(&epoch, &pending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("load current rollback epoch: %w", err)
+	}
+	return epoch, pending, nil
+}
+
+func (s *Store) SettleRollbackMissingRequest(ctx context.Context, lease ConfigSwitchLease, epoch int64,
+	requestID uuid.UUID, submissionID int64) (bool, error) {
+	if epoch <= 0 || requestID == uuid.Nil || submissionID <= 0 {
+		return false, errors.New("settle missing rollback request requires an epoch, request and submission")
+	}
+	const event = "request.snapshot_rollback"
+	settled := false
+	var tenantID string
+	var quotaCharged int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := lockRollbackLease(ctx, tx, lease); err != nil {
+			return err
+		}
+		var status string
+		var actorSubmissionID pgtype.Int8
+		if err := tx.QueryRow(ctx, `SELECT tenant_id, status, actor_submission_id
+FROM vela.agent_requests WHERE id = $1 AND binding_id = $2 FOR UPDATE`, requestID, lease.BindingID).
+			Scan(&tenantID, &status, &actorSubmissionID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("load missing rollback request: %w", err)
+		}
+		if status != "admitted" || !actorSubmissionID.Valid || actorSubmissionID.Int64 != submissionID {
+			return nil
+		}
+		result, err := json.Marshal(map[string]string{"status": "unknown_submission", "reason": domain.RollbackReasonSnapshot})
+		if err != nil {
+			return err
+		}
+		charged, err := s.settleRequestTx(ctx, s.queries.WithTx(tx), domain.SettleRequestInput{
+			ID: requestID, Status: "failed", Result: result, LastError: "actor no longer has this submission",
+		}, nil, false)
+		if err != nil {
+			return err
+		}
+		quotaCharged, settled = charged, true
+		if !s.businessAudit {
+			return nil
+		}
+		return s.enqueueBusinessAudit(ctx, tx, fmt.Sprintf("%s:%d:%s", event, epoch, requestID),
+			AuditEvent{TenantID: &tenantID, Event: event, Result: audit.ResultSuccess, Actor: "recovery"},
+			rollbackAuditAttrs(lease.BindingID, epoch, map[string]any{
+				"request_id": requestID, "submission_id": submissionID,
+			}))
+	})
+	if err != nil {
+		return false, fmt.Errorf("settle missing rollback request: %w", err)
+	}
+	if settled {
+		metrics.AddTenantTokensUsed(quotaCharged)
+		if !s.businessAudit {
+			audit.Log(s.logger(), event, audit.ResultSuccess, "binding_id", lease.BindingID,
+				"request_id", requestID, "submission_id", submissionID, "revert_epoch", epoch)
+		}
+	}
+	return settled, nil
+}
+
+func (s *Store) RecordRollbackChildLoss(ctx context.Context, lease ConfigSwitchLease, epoch int64,
+	receiptID uuid.UUID, createdSubmissionID int64) (bool, error) {
+	if epoch <= 0 || receiptID == uuid.Nil || createdSubmissionID <= 0 {
+		return false, errors.New("rollback child loss requires an epoch, receipt and submission")
+	}
+	const event = "request.input.snapshot_rollback"
+	added := false
+	var tenantID string
+	var requestID uuid.UUID
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := lockRollbackLease(ctx, tx, lease); err != nil {
+			return err
+		}
+		var agentID uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT r.tenant_id, r.agent_id, r.id
+FROM vela.request_input_receipts i JOIN vela.agent_requests r ON r.id = i.request_uuid
+WHERE r.binding_id = $1 AND i.id = $2 AND i.wait_id IS NULL AND i.kind = 'message'
+  AND i.state = 'accepted' AND i.accepted_at IS NOT NULL AND i.created_submission_id = $3
+FOR UPDATE OF r`, lease.BindingID, receiptID, createdSubmissionID).Scan(&tenantID, &agentID, &requestID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("load rollback child receipt: %w", err)
+		}
+		created := createdSubmissionID
+		count, err := insertRollbackNotice(ctx, tx, tenantID, agentID, requestID, lease.BindingID, epoch,
+			domain.RollbackNotice{ReceiptID: &receiptID, CreatedSubmissionID: &created, Reason: domain.RollbackReasonSnapshot})
+		if err != nil || count == 0 {
+			return err
+		}
+		added = true
+		if _, err := tx.Exec(ctx, `UPDATE vela.agent_requests SET updated_at = clock_timestamp() WHERE id = $1`, requestID); err != nil {
+			return fmt.Errorf("advance request updatedAt: %w", err)
+		}
+		if !s.businessAudit {
+			return nil
+		}
+		return s.enqueueBusinessAudit(ctx, tx, fmt.Sprintf("%s:%d:%s:%d", event, epoch, receiptID, createdSubmissionID),
+			AuditEvent{TenantID: &tenantID, Event: event, Result: audit.ResultSuccess, Actor: "recovery"},
+			rollbackAuditAttrs(lease.BindingID, epoch, map[string]any{
+				"request_id": requestID, "receipt_id": receiptID, "created_submission_id": createdSubmissionID,
+			}))
+	})
+	if err != nil {
+		return false, fmt.Errorf("record rollback child loss: %w", err)
+	}
+	if added && !s.businessAudit {
+		audit.Log(s.logger(), event, audit.ResultSuccess, "binding_id", lease.BindingID, "request_id", requestID,
+			"receipt_id", receiptID, "created_submission_id", createdSubmissionID, "revert_epoch", epoch)
+	}
+	return added, nil
+}
+
+func (s *Store) CompleteRollbackReconciliation(ctx context.Context, lease ConfigSwitchLease, epoch int64) (int, error) {
+	if epoch <= 0 {
+		return 0, errors.New("completing rollback reconciliation requires an epoch")
+	}
+	inserted, marked := 0, 0
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := lockRollbackLease(ctx, tx, lease); err != nil {
+			return err
+		}
+		err := tx.QueryRow(ctx, `WITH inserted AS (
+    INSERT INTO vela.request_rollback_notices
+        (tenant_id, agent_id, request_uuid, binding_id, revert_epoch, reason)
+    SELECT r.tenant_id, r.agent_id, r.id, $1, $2, $3
+    FROM vela.agent_requests r
+    WHERE r.binding_id = $1 AND (
+        r.status IN ('queued', 'admitted')
+        OR EXISTS (SELECT FROM vela.rollback_runtime_refs f
+                   WHERE f.binding_id = $1 AND f.revert_epoch = $2
+                     AND f.kind = 'request' AND f.request_uuid = r.id))
+    ON CONFLICT DO NOTHING RETURNING request_uuid
+), touched AS (
+    UPDATE vela.agent_requests SET updated_at = clock_timestamp()
+    WHERE id IN (SELECT request_uuid FROM inserted) RETURNING id
+), complete AS (
+    UPDATE vela.binding_rollback_states
+    SET reconciled_epoch = GREATEST(reconciled_epoch, $2), updated_at = clock_timestamp()
+    WHERE binding_id = $1 AND revert_epoch >= $2 AND NOT EXISTS (
+        SELECT FROM vela.rollback_runtime_refs p
+        WHERE p.binding_id = $1 AND p.revert_epoch = $2 AND p.outcome = 'pending')
+    RETURNING binding_id
+)
+SELECT (SELECT count(*) FROM inserted), (SELECT count(*) FROM complete)`,
+			lease.BindingID, epoch, domain.RollbackReasonWorkspace).Scan(&inserted, &marked)
+		if err != nil {
+			return fmt.Errorf("complete rollback reconciliation: %w", err)
+		}
+		if marked != 1 {
+			return domain.ErrAggregateStateChanged
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("complete rollback reconciliation: %w", err)
+	}
+	return inserted, nil
+}
+
+func rollbackAuditAttrs(bindingID uuid.UUID, epoch int64, attrs map[string]any) map[string]any {
+	attrs["binding_id"], attrs["revert_epoch"] = bindingID, epoch
+	return attrs
 }
