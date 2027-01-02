@@ -74,6 +74,7 @@ var FileNames = []string{
 	"059_request_rollback_notices.sql",
 	"060_rollback_targeted_waits.sql",
 	"061_ready_skill_license_basis.sql",
+	"062_shared_config_switch_target.sql",
 }
 
-const Version = 61
+const Version = 62
