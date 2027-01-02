@@ -26,6 +26,10 @@ type Config struct {
 	CallbackAllowlist              []string
 	CallbackPerEndpointConcurrency int
 
+	// CredentialEnvExemptionsFile is the operator-maintained approved legacy
+	// CredentialEnv list with expiry (P7c). Empty denies all legacy use.
+	CredentialEnvExemptionsFile string
+
 	ProfilesFile        string
 	BootstrapFile       string
 	DatabaseURL         string
@@ -221,6 +225,7 @@ func Load() (Config, error) {
 		ArtifactDir:                env("CONTROL_ARTIFACT_DIR", "/var/lib/vela/artifacts"),
 	}
 	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
+	cfg.CredentialEnvExemptionsFile = os.Getenv("CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE")
 	cfg.ConfigBundleRegistry = os.Getenv("CONTROL_CONFIG_BUNDLE_REGISTRY")
 	cfg.ConfigBundleRepositoryPrefix = env("CONTROL_CONFIG_BUNDLE_REPOSITORY_PREFIX", "vela")
 	cfg.ConfigBundleCredentialsFile = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE")

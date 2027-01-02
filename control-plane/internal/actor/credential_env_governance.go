@@ -1,9 +1,14 @@
 package actor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,9 +29,30 @@ const (
 // CredentialEnvExemption approves a set of credential references for one
 // profile until ExpiresAt (RFC3339). Keys are the map keys in CredentialEnv.
 type CredentialEnvExemption struct {
-	Profile   string
-	Keys      []string
-	ExpiresAt string
+	Profile   string   `json:"profile"`
+	Keys      []string `json:"keys"`
+	ExpiresAt string   `json:"expiresAt"`
+}
+
+// LoadCredentialEnvExemptions reads and validates the operator-maintained
+// approved legacy list from a JSON file. Strict decoding rejects unknown
+// fields so a typo fails at startup instead of silently approving nothing.
+// Errors never include file paths or list contents.
+func LoadCredentialEnvExemptions(path string) (CredentialEnvExemptions, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return CredentialEnvExemptions{}, errors.New("cannot read credentialEnv exemptions file")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var exemptions []CredentialEnvExemption
+	if err := decoder.Decode(&exemptions); err != nil {
+		return CredentialEnvExemptions{}, errors.New("invalid credentialEnv exemptions JSON")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return CredentialEnvExemptions{}, errors.New("invalid credentialEnv exemptions JSON")
+	}
+	return NewCredentialEnvExemptions(exemptions)
 }
 
 type credentialEnvApproval struct {
@@ -102,6 +128,12 @@ func (approval credentialEnvApproval) status(refs map[string]string, now time.Ti
 		return CredentialEnvExpired
 	}
 	return CredentialEnvApprovedActive
+}
+
+// Status classifies a profile's CredentialEnv refs against the approved list
+// at now. The zero exemptions deny every profile (fail closed).
+func (exemptions CredentialEnvExemptions) Status(profile string, refs map[string]string, now time.Time) CredentialEnvStatus {
+	return exemptions.approvals[profile].status(refs, now)
 }
 
 // Count returns the number of profiles in the given status.

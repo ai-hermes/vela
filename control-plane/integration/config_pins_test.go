@@ -115,10 +115,16 @@ func TestConfigPinDispatchAndRetry(t *testing.T) {
 	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
 	pki := newPhase2PKI(t)
 	router := startPhase2Router(t, pki, strings.TrimPrefix(runtime.URL, "http://"))
+	exemptions, err := actor.NewCredentialEnvExemptions([]actor.CredentialEnvExemption{
+		{Profile: "substrate", Keys: []string{"vela"}, ExpiresAt: "2099-01-01T00:00:00Z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	resolver, err := actor.NewResolver(db, map[string]actor.Profile{"substrate": {
 		RouterAddr: router, Port: 8787, Atespaces: []string{"test"},
 		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, 2*time.Second, pki.routerTLS)
+	}}, 2*time.Second, pki.routerTLS, actor.WithCredentialEnvExemptions(exemptions))
 	if err != nil {
 		t.Fatal(err)
 	}

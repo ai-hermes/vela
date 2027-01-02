@@ -159,9 +159,13 @@ type Resolver struct {
 	routerTLS *RouterTLS
 	// responseMaxBytes bounds JSON bodies read from Actor /submissions/:id.
 	responseMaxBytes int64
-	mu               sync.Mutex
-	cache            map[uuid.UUID]*list.Element
-	lru              *list.List
+	// credentialEnvExemptions is the operator-approved legacy CredentialEnv
+	// list with expiry. The zero value denies every profile using the legacy
+	// source, which is the fail-closed baseline for the transition period.
+	credentialEnvExemptions CredentialEnvExemptions
+	mu                      sync.Mutex
+	cache                   map[uuid.UUID]*list.Element
+	lru                     *list.List
 }
 
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -209,6 +213,13 @@ func WithResponseMaxBytes(bytes int64) ResolverOption {
 	}
 }
 
+// WithCredentialEnvExemptions restricts legacy CredentialEnv use to the
+// operator-approved profile/ref pairs until their expiry. The zero value
+// (default) denies every profile using CredentialEnv at startup.
+func WithCredentialEnvExemptions(exemptions CredentialEnvExemptions) ResolverOption {
+	return func(r *Resolver) { r.credentialEnvExemptions = exemptions }
+}
+
 func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.Duration, routerTLS *RouterTLS, options ...ResolverOption) (*Resolver, error) {
 	if routerTLS == nil {
 		return nil, errors.New("router TLS material is required")
@@ -222,10 +233,20 @@ func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.D
 	if len(profiles) == 0 {
 		return nil, ErrRoute
 	}
+	now := time.Now()
 	for id, p := range profiles {
 		if id == "" || p.RouterAddr == "" || p.Port < 1 || p.Port > 65535 || len(p.Atespaces) == 0 ||
 			(len(p.CredentialFiles) == 0 && len(p.CredentialEnv) == 0) {
 			return nil, ErrRoute
+		}
+		// Fail closed: legacy CredentialEnv use is only loaded for approved
+		// profile/ref pairs whose expiry has not passed. The error never
+		// includes reference names, environment variable names, or values.
+		if len(p.CredentialEnv) > 0 {
+			status := r.credentialEnvExemptions.Status(id, p.CredentialEnv, now)
+			if status != CredentialEnvApprovedActive {
+				return nil, fmt.Errorf("actor profile %q credentialEnv use is %s", id, status)
+			}
 		}
 		tokens, err := loadProfileCredentials(id, p)
 		if err != nil {

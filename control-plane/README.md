@@ -658,6 +658,11 @@ deletion are handled by the reconciler; use the admin `suspend`/`resume`/
 
 `CONTROL_ACTOR_PROFILES_FILE` maps cluster IDs to a fixed router, port,
 atespace allowlist, and credential-reference → environment-variable mapping.
+Legacy `credentialEnv` use is fail-closed: it loads only for profile/ref pairs
+on the operator-approved list with expiry, read from
+`CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE` (JSON array of
+`{"profile","keys","expiresAt"}`). Without that file the control plane
+refuses to start any profile that still uses `credentialEnv`.
 Dedicated actors add the optional profile fields `ateApiAddr`, `actorTemplate`,
 `adapterTemplates`, and `egressRules` (two `tlsPassthrough` rules: PostgreSQL
 5432 exact SNI and LLM host 443 exact hostname). `adapterTemplates` maps a
