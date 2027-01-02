@@ -77,6 +77,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       throw new Error('VELA_PI_CONFIG_REVISION must be "echo" or "verify"');
     }
     this.configMode = configMode;
+    const testHookAdmission = env.VELA_TEST_TOOL_CALL_POLICY === "1" && durablePending && configMode === "verify";
     const configDir = env.VELA_CONFIG_DIR || "/run/vela/config";
     this.runtime = new AgentRuntime({
       connection: options.connection ?? databaseConfig(),
@@ -87,6 +88,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       leaseDurationMs: readLeaseMs(env),
       approvalTools: parseApprovalTools(env.VELA_APPROVAL_TOOLS),
       durablePending,
+      toolCallPolicyAdmission: testHookAdmission,
       mcpServers,
       // Timeout is only meaningful (and only validated) when MCP is configured.
       mcpTimeoutMs: mcpServers === undefined ? undefined : parseMcpTimeoutMs(env),

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,28 @@ export function appendCall(file, value) {
   return { id: `call_${randomUUID()}`, name: TOOL, arguments: { command: `printf '${value}' >> ${file}` } };
 }
 
+async function findWorkspaceFile(directory, name) {
+  let entries;
+  try { entries = await readdir(directory, { withFileTypes: true }); }
+  catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name === name) return join(directory, entry.name);
+    if (entry.isDirectory()) {
+      const found = await findWorkspaceFile(join(directory, entry.name), name);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
 export async function effect(runtime, file, aggregateId) {
+  if (runtime.adapter === "pi-durable") {
+    const found = await findWorkspaceFile(runtime.workspaceRoot, file);
+    return found === undefined ? null : readFile(found, "utf8");
+  }
   try {
     const path = runtime.adapter === "openai-agents" ? [aggregateId, file] : [file];
     return await readFile(join(runtime.workspaceRoot, ...path), "utf8");
