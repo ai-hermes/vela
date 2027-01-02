@@ -137,6 +137,17 @@ VALUES ($1, 'worker-old', $2, 'suspend', 0)`, binding.ID, binding.ActorUID)
 	if len(next) != 4 || next[0].RevertEpoch != 2 {
 		t.Fatalf("second epoch refs = %+v", next)
 	}
+	// The recovery exit must refuse to release the fence until this epoch's
+	// captured references are reconciled.
+	if err := db.FinishRecoverySwitch(ctx, lease, store.DispatchClaim{}); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("finish before epoch reconciliation = %v, want aggregate state changed", err)
+	}
+	for _, ref := range next {
+		must(db.MarkRollbackReference(ctx, lease, ref.ID, domain.RollbackOutcomeAlive, "", ""))
+	}
+	if _, err := db.CompleteRollbackReconciliation(ctx, lease, epoch); err != nil {
+		t.Fatal(err)
+	}
 	must(db.FinishRecoverySwitch(ctx, lease, store.DispatchClaim{}))
 }
 

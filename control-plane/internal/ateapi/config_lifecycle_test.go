@@ -25,6 +25,7 @@ type lifecycleFake struct {
 	workerErr    error
 	revert       *pb.RevertActorRequest_Options
 	reverted     *pb.Actor
+	revertErr    error
 	actorReads   int
 	workerReads  int
 }
@@ -64,6 +65,9 @@ func (f *lifecycleFake) GetWorker(context.Context, *pb.GetWorkerRequest, ...grpc
 }
 func (f *lifecycleFake) RevertActor(_ context.Context, req *pb.RevertActorRequest, _ ...grpc.CallOption) (*pb.RevertActorResponse, error) {
 	f.revert = req.Options
+	if f.revertErr != nil {
+		return nil, f.revertErr
+	}
 	return &pb.RevertActorResponse{Actor: f.reverted}, nil
 }
 
@@ -232,8 +236,50 @@ func TestRevertActorGuard(t *testing.T) {
 	}
 	fake.revert = nil
 	fake.reverted.Status.Snapshots[0].Uuid = "unexpected-snapshot"
-	if _, id, err := client.RevertActor(ctx, "space", "actor", guard); !errors.Is(err, ErrActorPrecondition) || fake.revert == nil || id != "" {
-		t.Fatalf("unexpected restored snapshot accepted: %q, %v", id, err)
+	if _, id, err := client.RevertActor(ctx, "space", "actor", guard); !errors.Is(err, ErrRevertResultUnknown) ||
+		errors.Is(err, ErrActorPrecondition) || fake.revert == nil || id != "" {
+		t.Fatalf("unexpected restored snapshot classified as not executed: %q, %v", id, err)
+	}
+
+	// The RPC succeeded but returned an unverifiable actor/snapshot: the
+	// outcome is unknown, never a confirmed precondition rejection.
+	for name, corrupt := range map[string]func(*pb.Actor){
+		"snapshot generation changed": func(a *pb.Actor) { a.Status.Snapshots[0].Generation = 99 },
+		"snapshot not completed": func(a *pb.Actor) {
+			a.Status.Snapshots[0].DurableSnapshot.State = pb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+		},
+		"wrong returned actor state": func(a *pb.Actor) { a.Status.State = pb.ActorState_ACTOR_STATE_RUNNING },
+		"wrong returned actor uid":   func(a *pb.Actor) { a.Metadata.Uid = "other-uid" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake.revert = nil
+			fake.reverted = proto.CloneOf(switchActor())
+			corrupt(fake.reverted)
+			if _, id, err := client.RevertActor(ctx, "space", "actor", guard); !errors.Is(err, ErrRevertResultUnknown) ||
+				errors.Is(err, ErrActorPrecondition) || fake.revert == nil || id != "" {
+				t.Fatalf("unverified revert response: id=%q err=%v rpc=%v", id, err, fake.revert)
+			}
+		})
+	}
+
+	fake.reverted = switchActor()
+	for name, tc := range map[string]struct {
+		rpcErr error
+		want   error
+	}{
+		"deadline exceeded": {status.Error(codes.DeadlineExceeded, "timed out"), ErrUnavailable},
+		"unavailable":       {status.Error(codes.Unavailable, "connection dropped"), ErrUnavailable},
+		"unknown":           {status.Error(codes.Unknown, "lost"), ErrUnknown},
+	} {
+		t.Run("rpc "+name, func(t *testing.T) {
+			fake.revert, fake.revertErr = nil, tc.rpcErr
+			defer func() { fake.revertErr = nil }()
+			if _, id, err := client.RevertActor(ctx, "space", "actor", guard); err == nil ||
+				errors.Is(err, ErrActorPrecondition) || !errors.Is(err, ErrRevertResultUnknown) ||
+				!errors.Is(err, tc.want) || fake.revert == nil || id != "" {
+				t.Fatalf("RPC %s classification: id=%q err=%v rpc=%v", name, id, err, fake.revert)
+			}
+		})
 	}
 }
 

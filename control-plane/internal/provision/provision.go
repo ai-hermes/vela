@@ -791,7 +791,9 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
 		if recovered, recoverErr := recoverAbnormal(); recoverErr != nil {
-			return uuid.Nil, fmt.Errorf("%w: recover abnormal resume: %w", ErrProvisionFailed, recoverErr)
+			wrapped := fmt.Errorf("recover abnormal resume: %w", recoverErr)
+			markFailed(wrapped)
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 		} else if recovered {
 			logger.Info("dedicated actor recovered after guarded revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
 			return bindingID, nil
@@ -811,7 +813,9 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
 	if err != nil {
 		if recovered, recoverErr := recoverAbnormal(); recoverErr != nil {
-			return uuid.Nil, fmt.Errorf("%w: recover abnormal resume: %w", ErrProvisionFailed, recoverErr)
+			wrapped := fmt.Errorf("recover abnormal resume: %w", recoverErr)
+			markFailed(wrapped)
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 		} else if recovered {
 			logger.Info("dedicated actor recovered after guarded revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
 			return bindingID, nil
@@ -1021,17 +1025,20 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
 	)
+	finishRevertedRecovery := func(snapshotID string) error {
+		epoch, err := p.beginRollback(opCtx, s, binding, l, snapshotID)
+		if err != nil {
+			return err
+		}
+		finish := func(ctx context.Context) error { return s.FinishRecoverySwitch(ctx, l, own) }
+		return p.completeRevertedRecovery(opCtx, ateClient, binding, harnessAdapter, l, check, finish, epoch)
+	}
 	revertRecovery := func() (bool, error) {
 		snapshotID, reverted, err := p.guardedRevert(opCtx, ateClient, profile, binding, l, check)
 		if err != nil || !reverted {
 			return false, err
 		}
-		epoch, err := p.beginRollback(opCtx, s, binding, l, snapshotID)
-		if err != nil {
-			return false, err
-		}
-		finish := func(ctx context.Context) error { return s.FinishRecoverySwitch(ctx, l, own) }
-		if err := p.completeRevertedRecovery(opCtx, ateClient, binding, harnessAdapter, l, check, finish, epoch); err != nil {
+		if err := finishRevertedRecovery(snapshotID); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -1040,11 +1047,14 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	// was interrupted. The marker is set under the recovery lease before the
 	// Revert RPC and cleared when the epoch is persisted; a SUSPENDED Actor
 	// means the Revert applied remotely, a CRASHED one that it never did.
-	// Either way the epoch must be advanced and the captured references
-	// GET-checked before dispatch reopens.
+	// Either way the epoch must be advanced once, the Actor resumed and
+	// verified, and the captured references GET-checked before dispatch reopens.
 	if pendingRevert, err := s.RevertPending(opCtx, binding.ID); err != nil {
 		return err
 	} else if pendingRevert {
+		if err := check(opCtx); err != nil {
+			return err
+		}
 		current, err := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
 		if err != nil {
 			return fmt.Errorf("read actor for pending revert: %w", err)
@@ -1054,11 +1064,11 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 		}
 		switch current.State {
 		case "ACTOR_STATE_SUSPENDED":
-			if epoch, err := p.beginRollback(opCtx, s, binding, l, ""); err != nil {
-				return err
-			} else if err := p.ReconcileRollback(opCtx, binding, l, epoch); err != nil {
+			if err := finishRevertedRecovery(""); err != nil {
 				return err
 			}
+			logger.Info("recovered dedicated actor after pending revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
 		case "ACTOR_STATE_CRASHED":
 			snapshotID, reverted, err := p.guardedRevert(opCtx, ateClient, profile, binding, l, check)
 			if err != nil {
@@ -1067,11 +1077,11 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 			if !reverted {
 				return fmt.Errorf("%w: retry of pending guarded revert was rejected", ErrProvisionFailed)
 			}
-			if epoch, err := p.beginRollback(opCtx, s, binding, l, snapshotID); err != nil {
-				return err
-			} else if err := p.ReconcileRollback(opCtx, binding, l, epoch); err != nil {
+			if err := finishRevertedRecovery(snapshotID); err != nil {
 				return err
 			}
+			logger.Info("recovered dedicated actor after pending guarded revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
 		default:
 			return fmt.Errorf("%w: pending revert actor in state %q", ErrProvisionFailed, current.State)
 		}

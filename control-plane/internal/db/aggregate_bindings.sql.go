@@ -144,6 +144,9 @@ SET state = 'active',
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'suspended' AND active_binding_id = $4::uuid AND lease_owner = $5::text
   AND config_fence_epoch = $6::bigint AND lease_expires_at > clock_timestamp()
+  AND NOT EXISTS (SELECT FROM vela.binding_rollback_states st
+    WHERE st.binding_id = $4::uuid
+      AND (st.revert_pending OR st.revert_epoch > st.reconciled_epoch))
 `
 
 type CommitAggregateResumeParams struct {

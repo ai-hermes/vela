@@ -81,7 +81,11 @@ func (s *Store) FinishRecoverySwitch(ctx context.Context, l ConfigSwitchLease, o
 	rows, err := s.pool.Exec(ctx, `UPDATE vela.aggregate_bindings a SET state = 'active',
 		switch_kind = NULL, switch_phase = NULL, lease_owner = NULL, lease_expires_at = NULL,
 		recovery_dispatch_request_id = NULL, updated_at = clock_timestamp()
-	WHERE `+recoveryOwner+` AND `+recoveryDrained, l.BindingID, l.Owner, l.Epoch, own.RequestID, own.Owner)
+	WHERE `+recoveryOwner+` AND `+recoveryDrained+`
+	  AND NOT EXISTS (SELECT FROM vela.binding_rollback_states st
+	    WHERE st.binding_id = a.active_binding_id
+	      AND (st.revert_pending OR st.revert_epoch > st.reconciled_epoch))`,
+		l.BindingID, l.Owner, l.Epoch, own.RequestID, own.Owner)
 	if err == nil && rows.RowsAffected() != 1 {
 		return domain.ErrAggregateStateChanged
 	}
