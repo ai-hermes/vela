@@ -39,12 +39,21 @@ func (r *Resolver) SubstrateVersion(clusterID string) string {
 
 // Profiles are operator-controlled; credential values are never read from PG.
 type Profile struct {
-	RouterAddr    string            `json:"routerAddr"`
-	Port          int               `json:"port"`
-	Atespaces     []string          `json:"atespaces"`
+	RouterAddr string   `json:"routerAddr"`
+	Port       int      `json:"port"`
+	Atespaces  []string `json:"atespaces"`
+	// CredentialEnv is the legacy inbound bearer source: it maps a credential
+	// reference to a control-plane process environment variable. New and
+	// migrated profiles use CredentialFiles instead; this compatibility source
+	// remains until the legacy removal phase.
 	CredentialEnv map[string]string `json:"credentialEnv"`
-	AteAPIAddr    string            `json:"ateApiAddr,omitempty"`
-	ActorTemplate string            `json:"actorTemplate,omitempty"`
+	// CredentialFiles maps a credential reference to a controlled, read-only
+	// file containing the Actor inbound bearer token. It keeps the Runtime v1
+	// Authorization: Bearer wire unchanged while moving the control-plane
+	// source off process environment variables.
+	CredentialFiles map[string]string `json:"credentialFiles,omitempty"`
+	AteAPIAddr      string            `json:"ateApiAddr,omitempty"`
+	ActorTemplate   string            `json:"actorTemplate,omitempty"`
 	// AdapterTemplates maps an operator-defined harness adapter name to the
 	// ActorTemplate used for lazily created dedicated Actors. It may be omitted
 	// entirely; pi-durable then falls back to ActorTemplate while any other
@@ -214,17 +223,15 @@ func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.D
 		return nil, ErrRoute
 	}
 	for id, p := range profiles {
-		if id == "" || p.RouterAddr == "" || p.Port < 1 || p.Port > 65535 || len(p.Atespaces) == 0 || len(p.CredentialEnv) == 0 {
+		if id == "" || p.RouterAddr == "" || p.Port < 1 || p.Port > 65535 || len(p.Atespaces) == 0 ||
+			(len(p.CredentialFiles) == 0 && len(p.CredentialEnv) == 0) {
 			return nil, ErrRoute
 		}
-		r.tokens[id] = make(map[string]string)
-		for ref, env := range p.CredentialEnv {
-			token := os.Getenv(env)
-			if ref == "" || len(token) < 16 {
-				return nil, fmt.Errorf("actor credential reference %q is not configured", ref)
-			}
-			r.tokens[id][ref] = token
+		tokens, err := loadProfileCredentials(id, p)
+		if err != nil {
+			return nil, err
 		}
+		r.tokens[id] = tokens
 		// adapterTemplates is optional, but when present every key must be a
 		// valid adapter name with a non-empty ActorTemplate so a typo fails at
 		// startup instead of during the first dedicated request.
