@@ -36,6 +36,21 @@ func BeginDrainRPC(ctx context.Context, persistence any, request domain.Request)
 	return DrainRPC{Context: work, store: s, claim: claim, cancel: cancel}, nil
 }
 
+func beginSharedConfigRPC(ctx context.Context, s *store.Store, r domain.Request,
+	b domain.Binding, submissionID int64, version string) (DrainRPC, error) {
+	const ttl = time.Minute
+	work, cancel := context.WithTimeout(ctx, ttl-time.Second)
+	claim, err := s.ClaimSharedConfigRPC(work, r, b, submissionID, version, ttl)
+	if err != nil {
+		cancel()
+		if errors.Is(err, store.ErrSharedConfigNotOptedIn) {
+			return DrainRPC{Context: ctx}, nil
+		}
+		return DrainRPC{Context: ctx}, err
+	}
+	return DrainRPC{Context: work, store: s, claim: claim, cancel: cancel}, nil
+}
+
 func (op DrainRPC) Switching() bool { return op.claim.Switching }
 
 func (op DrainRPC) Check() error {

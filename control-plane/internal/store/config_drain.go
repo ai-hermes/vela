@@ -34,6 +34,9 @@ func (s *Store) ClaimConfigDrain(ctx context.Context, r domain.Request, ttl time
 }
 
 func (s *Store) CheckConfigDrain(ctx context.Context, c DrainClaim) (bool, error) {
+	if c.Epoch == -1 {
+		return s.checkSharedConfigRPC(ctx, c)
+	}
 	var ok bool
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
     SELECT FROM vela.config_drain_claims c JOIN vela.aggregate_bindings a ON a.active_binding_id = c.binding_id

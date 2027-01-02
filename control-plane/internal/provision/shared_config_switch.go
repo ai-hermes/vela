@@ -242,6 +242,12 @@ func (p *Provisioner) continueSharedSnapshotWait(ctx context.Context, s *store.S
 		return fmt.Errorf("read shared snapshot fallback demand: %w", err)
 	}
 	if !wake {
+		wake, err = s.SharedConfigSnapshotInputDemand(ctx, lease.AssignmentKey)
+		if err != nil {
+			return fmt.Errorf("read shared snapshot fallback input demand: %w", err)
+		}
+	}
+	if !wake {
 		return s.ScheduleSharedSnapshotRecheck(ctx, lease)
 	}
 	return p.finishSharedSnapshotFallback(ctx, s, lease, b, client, current)
