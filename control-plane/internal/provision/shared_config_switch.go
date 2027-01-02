@@ -124,6 +124,11 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 				return fmt.Errorf("%w: Actor woke after durable suspension", ateapi.ErrActorPrecondition)
 			}
 			if phase != "prepared" {
+				if phase == "draining" || phase == "preparing" {
+					if err := s.SettleExpiredSharedConfigBusyWaits(ctx, lease); err != nil {
+						return err
+					}
+				}
 				if phase != "preparing" {
 					if err := advance("preparing"); err != nil {
 						return err
@@ -131,7 +136,16 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 				}
 				if err := p.prepareSharedSwitchActor(ctx, b); err != nil {
 					if errors.Is(err, actor.ErrActorBusy) {
-						return errors.Join(err, advance("draining"))
+						expired, scheduleErr := s.ScheduleSharedConfigBusyRecheck(ctx, lease)
+						if scheduleErr != nil || !expired {
+							return scheduleErr
+						}
+						phase = "draining"
+						observed, readErr := read()
+						if readErr != nil || observed.State != sharedActorRunning {
+							return errors.Join(err, readErr, errors.New("cannot confirm the pinned Actor is running after busy drain"))
+						}
+						return restore(observed, store.ConfigSwitchBusy, err)
 					}
 					observed, readErr := read()
 					if readErr != nil || observed.State != sharedActorRunning {

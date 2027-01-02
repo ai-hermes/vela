@@ -17,6 +17,7 @@ type SharedConfigSwitchTarget struct {
 	PreviousAtespace string              `json:"previousAtespace"`
 	PreviousTemplate string              `json:"previousTemplate"`
 	Mount            VerifiedConfigMount `json:"mount"`
+	BusyUntil        *time.Time          `json:"busyUntil,omitempty"`
 }
 
 // SharedConfigSwitchProbe identifies the running Actor and the template
@@ -45,6 +46,7 @@ func (s *Store) ClaimSharedConfigSwitch(ctx context.Context, b domain.Binding, l
 	target.Mount.Digests = slices.Clone(mount.Digests)
 	slices.Sort(target.Mount.Digests)
 	target.Mount.Digests = slices.Compact(target.Mount.Digests)
+	target.BusyUntil = nil
 	err := s.pool.QueryRow(ctx, `WITH locked AS MATERIALIZED (
     SELECT b.id FROM vela.actor_config_assignments x JOIN vela.actor_bindings b ON b.id = x.binding_id
     WHERE x.binding_id = $1 AND x.actor_uid = $2 AND b.actor_uid = $2
@@ -54,6 +56,7 @@ func (s *Store) ClaimSharedConfigSwitch(ctx context.Context, b domain.Binding, l
 UPDATE vela.actor_config_assignments
 SET status = 'applying', switch_phase = 'claimed', shared_switch_target = $8::jsonb,
     target_digest = $6, desired_digests = $7, attempts = LEAST(attempts, 63) + 1,
+    busy_window_seconds = CASE WHEN target_digest = $6 THEN busy_window_seconds ELSE 0 END,
     fence_epoch = fence_epoch + 1, lease_expires_at = clock_timestamp() + $11::bigint * interval '1 microsecond',
     blocked_reason = NULL, retry_at = NULL, last_error = NULL, updated_at = clock_timestamp()
 FROM locked
@@ -160,7 +163,8 @@ func (s *Store) FinishSharedConfigSwitch(ctx context.Context, lease AssignmentLe
 SET status = 'ready', switch_phase = NULL, shared_switch_target = NULL,
     mounted_digests = desired_digests, composite_digest = $8,
     derived_template = $7, base_template = $9, base_uid = $10, base_version = $11,
-    lease_owner = NULL, lease_expires_at = NULL, attempts = 0, updated_at = clock_timestamp()
+    lease_owner = NULL, lease_expires_at = NULL, retry_at = NULL, last_error = NULL,
+    busy_window_seconds = 0, attempts = 0, updated_at = clock_timestamp()
 WHERE `+sharedSwitchGuard+` AND switch_phase = 'updated' AND `+configSwitchDrained+`
   AND EXISTS (SELECT FROM vela.actor_bindings b WHERE b.id = $1 AND b.aggregate_id IS NULL
     AND b.actor_uid = $2 AND b.harness_id = $5 AND b.atespace = $6)`,
@@ -178,6 +182,7 @@ func (s *Store) RestoreSharedConfigSwitch(ctx context.Context, lease AssignmentL
 SET status = CASE WHEN $7 THEN 'retry_wait' ELSE 'blocked' END,
     retry_at = CASE WHEN $7 THEN clock_timestamp() + LEAST(60, 1 << LEAST(GREATEST(attempts - 1, 0), 6)) * interval '1 second' END,
     blocked_reason = CASE WHEN NOT $7 THEN $6 END, last_error = $6,
+    busy_window_seconds = CASE WHEN $7 THEN busy_window_seconds ELSE 0 END,
     switch_phase = NULL, shared_switch_target = NULL, lease_owner = NULL, lease_expires_at = NULL,
     updated_at = clock_timestamp()
 WHERE `+sharedSwitchGuard+` AND switch_phase = $5 AND switch_phase <> 'updated' AND `+configSwitchDrained+`

@@ -29,7 +29,7 @@ func TestApplySharedConfigSwitch(t *testing.T) {
 	profile.SubstrateVersion = version
 	env.profiles["substrate"] = profile
 	latestImage := "registry.example/vela/config@" + "sha256:" + strings.Repeat("a", 64)
-	for _, mode := range []string{"busy", "snapshot-pending", "update-failed", "update-rejected", "update-unknown", "probe-mismatch"} {
+	for _, mode := range []string{"busy", "busy-timeout", "snapshot-pending", "update-failed", "update-rejected", "update-unknown", "probe-mismatch"} {
 		t.Run(mode, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -73,10 +73,10 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 				check(err)
 				return store.AssignmentLease{AssignmentKey: key, Owner: owner, Epoch: a.FenceEpoch}
 			}
-			lease, err := db.ClaimSharedConfigSwitch(ctx, b, takeLease("switch"), time.Minute, next.Digest,
-				store.SharedConfigSwitchTarget{PreviousAtespace: b.Atespace, PreviousTemplate: "old",
-					Mount: store.VerifiedConfigMount{Digests: []string{old.Digest, next.Digest}, TemplateName: "target",
-						BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 1, ImageReference: latestImage}})
+			target := store.SharedConfigSwitchTarget{PreviousAtespace: b.Atespace, PreviousTemplate: "old",
+				Mount: store.VerifiedConfigMount{Digests: []string{old.Digest, next.Digest}, TemplateName: "target",
+					BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 1, ImageReference: latestImage}}
+			lease, err := db.ClaimSharedConfigSwitch(ctx, b, takeLease("switch"), time.Minute, next.Digest, target)
 			check(err)
 			ate := &sharedLifecycleAte{current: ateapi.Actor{UID: b.ActorUID, State: "ACTOR_STATE_RUNNING",
 				TemplateAtespace: b.Atespace, TemplateName: "old"}, image: latestImage, mode: mode}
@@ -93,16 +93,14 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 				t.Fatalf("release dispatch: %t, %v", ok, err)
 			}
 			start := env.actorStub.prepareCount()
-			if mode == "busy" {
+			busy := mode == "busy" || mode == "busy-timeout"
+			if busy {
 				env.actorStub.setPrepareStatus(http.StatusConflict)
 				defer env.actorStub.setPrepareStatus(http.StatusOK)
 			}
 			err = apply()
-			if err == nil {
-				t.Fatal("expected first attempt to fail")
-			}
-			if mode == "busy" && !errors.Is(err, actor.ErrActorBusy) {
-				t.Fatalf("busy runtime returned %v", err)
+			if (err == nil) != busy {
+				t.Fatalf("unexpected first result for %s: %v", mode, err)
 			}
 			a, err := db.EnsureActorConfigAssignment(ctx, key)
 			check(err)
@@ -123,7 +121,7 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 				check(err)
 				return
 			}
-			wantPhase := map[string]string{"busy": "draining", "snapshot-pending": "prepared",
+			wantPhase := map[string]string{"busy": "draining", "busy-timeout": "draining", "snapshot-pending": "prepared",
 				"update-unknown": "updating", "probe-mismatch": "updated"}[mode]
 			if a.SwitchPhase == nil || *a.SwitchPhase != wantPhase {
 				t.Fatalf("phase after first attempt: %+v, want %q", a, wantPhase)
@@ -132,9 +130,93 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 				t.Fatalf("new dispatch before target verification: %v", err)
 			}
 			switch mode {
-			case "busy":
-				if ate.suspends != 0 || ate.updates != 0 {
-					t.Fatal("busy runtime was suspended or updated")
+			case "busy", "busy-timeout":
+				if ate.suspends != 0 || ate.updates != 0 || a.BusyWindowSeconds != 1 ||
+					a.SharedSwitchTarget.BusyUntil == nil || a.LeaseExpiresAt == nil ||
+					!a.LeaseExpiresAt.Equal(*a.SharedSwitchTarget.BusyUntil) || a.LeaseOwner == nil || *a.LeaseOwner != lease.Owner ||
+					a.LastError == nil || *a.LastError != "config switch: actor_busy" {
+					t.Fatalf("busy result did not schedule recheck while keeping the fence: %+v", a)
+				}
+				reclaim := func() {
+					t.Helper()
+					leases, err := db.ClaimDrainedSharedConfigSwitches(ctx, "busy-recheck", time.Minute, 1)
+					check(err)
+					if len(leases) != 1 || leases[0].BindingID != b.ID || leases[0].Epoch <= lease.Epoch {
+						t.Fatalf("reclaim scheduled busy switch: %+v", leases)
+					}
+					lease = leases[0]
+				}
+				_, err := conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET lease_expires_at = clock_timestamp() WHERE binding_id = $1`, b.ID)
+				check(err)
+				stale := lease
+				reclaim()
+				if err := p.ApplySharedConfigSwitch(ctx, db, stale); !errors.Is(err, domain.ErrAggregateStateChanged) {
+					t.Fatalf("superseded owner retried: %v", err)
+				}
+				taken, err := db.CurrentSharedConfigSwitch(ctx, lease, true)
+				check(err)
+				if !taken.SharedSwitchTarget.BusyUntil.Equal(*a.SharedSwitchTarget.BusyUntil) {
+					t.Fatalf("takeover changed busy deadline: %+v", taken.SharedSwitchTarget)
+				}
+				if mode == "busy-timeout" {
+					_, err = conn.Exec(ctx, `UPDATE vela.agent_requests SET created_at = clock_timestamp() - interval '11 minutes'
+WHERE id IN ($1, $2)`, request.ID, newRequest.ID)
+					check(err)
+					_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments
+SET shared_switch_target = jsonb_set(shared_switch_target, '{busyUntil}', to_jsonb(clock_timestamp() - interval '1 second'))
+WHERE binding_id = $1`, b.ID)
+					check(err)
+					p.Prober = configGateProber{stubProber{env.actorStub}, "echo", version}
+					if err := apply(); !errors.Is(err, actor.ErrActorBusy) {
+						t.Fatalf("unverified busy timeout returned %v", err)
+					}
+					checkBusy, err := db.CurrentSharedConfigSwitch(ctx, lease, true)
+					check(err)
+					if *checkBusy.SwitchPhase != "draining" || ate.suspends != 0 || ate.resumes != 0 {
+						t.Fatalf("unverified Actor released fence or changed lifecycle: %+v", checkBusy)
+					}
+					p.Prober = probe
+					if err := apply(); !errors.Is(err, actor.ErrActorBusy) {
+						t.Fatalf("verified busy timeout returned %v", err)
+					}
+					failed, err := db.GetRequestByID(ctx, newRequest.ID)
+					check(err)
+					if failed.Status != "failed" || failed.DispatchAttempts != 0 || failed.LastError == nil ||
+						*failed.LastError != "config revision unavailable" || !strings.Contains(string(failed.Result), `"config_revision_unavailable"`) {
+						t.Fatalf("missing digest was not settled by Q12: %+v", failed)
+					}
+					a, err = db.EnsureActorConfigAssignment(ctx, key)
+					check(err)
+					if a.Status != store.AssignmentRetryWait || a.RetryAt == nil || a.SwitchPhase != nil ||
+						a.BusyWindowSeconds != 1 || !slices.Equal(a.MountedDigests, []string{old.Digest}) ||
+						ate.suspends != 0 || ate.resumes != 0 {
+						t.Fatalf("verified busy timeout did not release fence into backoff: %+v", a)
+					}
+					oldClaim, err := db.ClaimOptedInSharedDispatch(ctx, request, b, version, time.Minute)
+					check(err)
+					if ok, err := db.ReleaseDispatchClaim(ctx, oldClaim); err != nil || !ok {
+						t.Fatalf("release old dispatch after busy backoff: %t, %v", ok, err)
+					}
+					waiting, _, err := db.CreateRequest(ctx, b.TenantID, b.AgentID, "waiting", "default", "work")
+					check(err)
+					var created time.Time
+					check(conn.QueryRow(ctx, `UPDATE vela.agent_requests
+SET created_at = clock_timestamp() - interval '10 minutes' + interval '1.5 seconds'
+WHERE id = $1 RETURNING created_at`, waiting.ID).Scan(&created))
+					_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET retry_at = clock_timestamp() WHERE binding_id = $1`, b.ID)
+					check(err)
+					plan := takeLease("busy-retry")
+					check(db.SaveSharedConfigPlan(ctx, plan, domain.BindingConfigGate{}, next.Digest, target.Mount.Digests, store.AssignmentPending, ""))
+					lease, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, target)
+					check(err)
+					check(apply())
+					a, err = db.EnsureActorConfigAssignment(ctx, key)
+					check(err)
+					if a.BusyWindowSeconds != 2 || a.SharedSwitchTarget.BusyUntil == nil ||
+						!a.SharedSwitchTarget.BusyUntil.Equal(created.Add(domain.ConfigWaitLimit)) {
+						t.Fatalf("next busy window did not double and honor Q12: %+v", a)
+					}
+					return
 				}
 				env.actorStub.setPrepareStatus(http.StatusOK)
 			case "snapshot-pending":
@@ -154,7 +236,7 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 			check(apply())
 			a, err = db.EnsureActorConfigAssignment(ctx, key)
 			check(err)
-			if a.Status != store.AssignmentReady || a.SwitchPhase != nil || len(a.MountedDigests) != 2 ||
+			if a.Status != store.AssignmentReady || a.SwitchPhase != nil || a.BusyWindowSeconds != 0 || a.LastError != nil || len(a.MountedDigests) != 2 ||
 				!slices.Contains(a.MountedDigests, old.Digest) || !slices.Contains(a.MountedDigests, next.Digest) ||
 				ate.updates != 1 || ate.resumes != 1 || ate.current.TemplateName != "target" {
 				t.Fatalf("switch not verified or replay repeated a mutation: assignment=%+v Actor=%+v updates=%d resumes=%d",
