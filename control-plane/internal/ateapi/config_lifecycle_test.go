@@ -121,6 +121,12 @@ func TestUpdateActorConfigImage(t *testing.T) {
 	next.Volumes[1].Image.ProtoReflect().SetUnknown(nil)
 	rejectSwap("fork field loss")
 	next.Volumes[1].Image.ProtoReflect().SetUnknown(old.Volumes[1].Image.ProtoReflect().GetUnknown())
+	same := proto.CloneOf(old)
+	same.Metadata.Name = "same"
+	fake.templates["same"] = same
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "same", liveConfigLease); !errors.Is(err, ErrConfigUpdateRejected) || fake.updated != nil {
+		t.Fatalf("same template reference = %v, update %v, want ErrConfigUpdateRejected", err, fake.updated)
+	}
 	result, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", liveConfigLease)
 	if err != nil || result.UID != "uid" || fake.updated.GetMetadata().GetVersion() != 6 || fake.updated.GetActorTemplate().GetName() != "next" ||
 		old.Volumes[1].Image.Reference != "old-image" {

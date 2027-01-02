@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -303,6 +304,9 @@ func (f *configExitATE) SuspendActorForConfigSwitch(context.Context, string, str
 }
 
 func (f *configExitATE) UpdateActorConfigImage(_ context.Context, _, _, _, name string, _ func(context.Context) error) (ateapi.Actor, error) {
+	if f.actor.TemplateName == name {
+		return ateapi.Actor{}, fmt.Errorf("%w: template change is not limited to the config image reference", ateapi.ErrConfigUpdateRejected)
+	}
 	f.updates++
 	if f.updateError == nil || f.updateDespiteError {
 		f.actor.TemplateName = name

@@ -240,6 +240,18 @@ func writeResponse(writer io.Writer, status int, body string) {
 		status, http.StatusText(status), len(body), body)
 }
 
+func TestSubmitPreservesTypedConfigMismatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"config mismatch"}`))
+	}))
+	defer server.Close()
+	client := &Client{baseURL: server.URL, http: server.Client()}
+	if _, err := client.Submit(context.Background(), SubmitRequest{RequestID: "r"}); !errors.Is(err, ErrConfigMismatch) {
+		t.Fatalf("Submit 409 config mismatch = %v, want ErrConfigMismatch", err)
+	}
+}
+
 func TestSubmissionRejectsMismatchedRequestID(t *testing.T) {
 	body := `{"submissionId":2,"requestId":"other"}`
 	server := newTunnelServer(t, body)

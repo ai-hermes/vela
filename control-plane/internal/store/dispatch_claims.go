@@ -12,6 +12,10 @@ import (
 )
 
 var ErrDispatchConfigNotMounted = errors.New("pinned dispatch config is not mounted")
+
+// ErrDispatchOutcomeUnknown means a possible Submit or an outstanding dispatch
+// claim exists, so the request cannot be settled as confirmed non-admitted.
+var ErrDispatchOutcomeUnknown = errors.New("dispatch outcome is unknown")
 var ErrSharedConfigNotOptedIn = errors.New("shared binding has not opted into config switching")
 
 type DispatchClaim struct {
@@ -235,6 +239,29 @@ FROM candidate a WHERE c.request_id = a.request_id AND c.expires_at <= clock_tim
 RETURNING c.request_id, c.binding_id, c.fence_epoch, c.expires_at`, c.Owner, micros).
 		Scan(&c.RequestID, &c.BindingID, &c.Epoch, &c.ExpiresAt)
 	return c, err
+}
+
+// ReleaseRejectedDispatch releases a claim after a definitive 409 rejection.
+// The runtime did not create a submission, so the possible-Submit marker is
+// cleared and no unknown-outcome replay is needed.
+func (s *Store) ReleaseRejectedDispatch(ctx context.Context, c DispatchClaim) (bool, error) {
+	var released bool
+	err := s.pool.QueryRow(ctx, `WITH owned AS (
+    SELECT request_id FROM vela.dispatch_claims
+    WHERE request_id = $1 AND binding_id = $2 AND owner = $3 AND fence_epoch = $4
+      AND expires_at > clock_timestamp()
+), deleted AS (
+    DELETE FROM vela.dispatch_claims c USING owned o
+    WHERE c.request_id = o.request_id RETURNING c.request_id
+), reset AS (
+    UPDATE vela.agent_requests r SET dedicated_dispatch_started = false, updated_at = clock_timestamp()
+    FROM deleted d WHERE r.id = d.request_id AND r.status = 'queued' AND r.actor_submission_id IS NULL
+    RETURNING r.id
+) SELECT EXISTS (SELECT FROM reset)`, c.RequestID, c.BindingID, c.Owner, c.Epoch).Scan(&released)
+	if err != nil {
+		return false, fmt.Errorf("release rejected dispatch claim: %w", err)
+	}
+	return released, nil
 }
 
 // ReleaseDispatchClaim is for an owner whose dispatch outcome is known.
