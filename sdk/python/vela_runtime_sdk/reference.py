@@ -13,8 +13,9 @@ for SDK tests, local smoke runs and as a worked example of the adapter seam:
 - restart recovery on ``FileStateStore``: ``close()`` leaves non-terminal work in the
   store, and ``open()`` restores pending entries, receipts, tool history, submission
   ids and scripted run checkpoints so ``wake``/``/input`` can resume after restart;
-- honest capabilities: only implemented features are advertised (``durableResume`` is
-  true only for a durable store; ``inputInjection:"followUp"`` only with pending).
+- honest capabilities: only implemented features are advertised (``durableResume`` and
+  §7.6 ``modelSelection`` are true only for a durable store; ``inputInjection:"followUp"``
+  only with pending).
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from .protocol import (
     ConfigRef,
     InputRequest,
     InputResult,
+    MODEL_SELECTION_ERROR_UNAVAILABLE,
     ModelRef,
     PendingInput,
     ProgressSnapshot,
@@ -247,6 +249,7 @@ class ReferenceAdapter(HarnessAdapter):
 
     defer_config_validation = True
     defer_tool_call_policy_validation = True
+    defer_model_validation = True
 
     def __init__(
         self,
@@ -309,6 +312,8 @@ class ReferenceAdapter(HarnessAdapter):
             "durableResume": self._durable_resume,
             "runUsage": "final",
             "configRevision": "echo",
+            # §7.6 recovery needs durable persistence; memory-only runs do not declare it.
+            "modelSelection": self._durable_resume,
         }
         if self._enable_pending:
             features["approvals"] = "live+decisions"
@@ -581,9 +586,11 @@ class ReferenceAdapter(HarnessAdapter):
                     requestId=request.requestId,
                     created=False,
                 )
+        model = request.validated_model()
+        if model is not None and not self._durable_resume:
+            raise HttpError(400, MODEL_SELECTION_ERROR_UNAVAILABLE)
         request.reject_unsupported_tool_call_policy()
         config = request.validated_config()
-        model = request.validated_model()
         if isinstance(existing, dict):
             # Stale index entry (submission record missing): drop it and re-admit.
             self._store.delete(_REQUESTS_NS, request.requestId)

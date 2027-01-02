@@ -27,11 +27,14 @@ import (
 )
 
 type modelSelectionRuntime struct {
-	mu           sync.Mutex
-	capabilities actor.Capabilities
-	capErr       error
-	submissions  []actor.SubmitRequest
-	nextID       int64
+	mu            sync.Mutex
+	capabilities  actor.Capabilities
+	capErr        error
+	submitErr     error
+	acceptThenErr error
+	attempts      []actor.SubmitRequest
+	submissions   []actor.SubmitRequest
+	nextID        int64
 }
 
 func (r *modelSelectionRuntime) setCapabilities(capabilities actor.Capabilities) {
@@ -40,13 +43,32 @@ func (r *modelSelectionRuntime) setCapabilities(capabilities actor.Capabilities)
 	r.capabilities = capabilities
 }
 
+func (r *modelSelectionRuntime) setCapabilityError(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.capErr = err
+}
+
+func (r *modelSelectionRuntime) setSubmitBehavior(err, acceptThenErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.submitErr, r.acceptThenErr = err, acceptThenErr
+}
+
 func (r *modelSelectionRuntime) Ready(context.Context) error { return nil }
 
 func (r *modelSelectionRuntime) Submit(_ context.Context, input actor.SubmitRequest) (actor.Submission, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.attempts = append(r.attempts, input)
 	r.nextID++
+	if r.submitErr != nil {
+		return actor.Submission{}, r.submitErr
+	}
 	r.submissions = append(r.submissions, input)
+	if r.acceptThenErr != nil {
+		return actor.Submission{}, r.acceptThenErr
+	}
 	return actor.Submission{SubmissionID: r.nextID, RequestID: input.RequestID}, nil
 }
 
@@ -70,6 +92,12 @@ func (r *modelSelectionRuntime) submission(index int) actor.SubmitRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.submissions[index]
+}
+
+func (r *modelSelectionRuntime) attemptCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.attempts)
 }
 
 type modelSelectionResolver struct{ runtime actor.Runtime }
@@ -335,7 +363,15 @@ func (s *staticDispatchStream) Ack(_ context.Context, id string) error {
 	return nil
 }
 
-func dispatchOneModelRequest(t *testing.T, ctx context.Context, db *store.Store, runtime *modelSelectionRuntime, requestID uuid.UUID) {
+func dispatchOneModelRequest(t *testing.T, ctx context.Context, db *store.Store, runtime *modelSelectionRuntime, requestID uuid.UUID, wantStatus string) {
+	t.Helper()
+	dispatchModelRequestUntil(t, ctx, db, runtime, requestID, func(ctx context.Context) bool {
+		current, err := db.GetRequestByID(ctx, requestID)
+		return err == nil && current.Status == wantStatus
+	})
+}
+
+func dispatchModelRequestUntil(t *testing.T, ctx context.Context, db *store.Store, runtime *modelSelectionRuntime, requestID uuid.UUID, ready func(context.Context) bool) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	queue := &staticDispatchStream{messages: []stream.Message{{
@@ -349,10 +385,7 @@ func dispatchOneModelRequest(t *testing.T, ctx context.Context, db *store.Store,
 			MinIdle: time.Second, Logger: logger,
 		}).Run(runCtx)
 	}()
-	eventually(t, 5*time.Second, func() bool {
-		current, err := db.GetRequestByID(ctx, requestID)
-		return err == nil && current.Status == "admitted"
-	})
+	eventually(t, 5*time.Second, func() bool { return ready(ctx) })
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("dispatcher stopped: %v", err)
@@ -360,7 +393,7 @@ func dispatchOneModelRequest(t *testing.T, ctx context.Context, db *store.Store,
 }
 
 func TestModelSelectionDispatchBodyIntegration(t *testing.T) {
-	ctx, db, _ := setupNotifyTest(t)
+	ctx, db, conn := setupNotifyTest(t)
 	runtime := &modelSelectionRuntime{}
 	server := newModelSelectionServer(t, db, runtime)
 	agent := register(t, server.URL, "integration", "model-dispatch-agent")
@@ -371,19 +404,163 @@ func TestModelSelectionDispatchBodyIntegration(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("create model request created=%v err=%v", created, err)
 	}
-	dispatchOneModelRequest(t, ctx, db, runtime, first.ID)
+	dispatchOneModelRequest(t, ctx, db, runtime, first.ID, "admitted")
 	if runtime.submissionCount() != 1 || !domain.ModelRefEqual(runtime.submission(0).Model, model) {
 		t.Fatalf("capable dispatch submission = %+v", runtime.submission(0))
 	}
 
+	// Capability loss after admission is fixed: reject definitively, release the
+	// claim, and never submit without the fixed model.
 	runtime.setCapabilities(actor.Capabilities{})
 	second, created, err := db.CreateRequest(ctx, "integration", agent.Agent.ID, "model-incapable", "default", "hello", model)
 	if err != nil || !created {
 		t.Fatalf("create second request created=%v err=%v", created, err)
 	}
-	dispatchOneModelRequest(t, ctx, db, runtime, second.ID)
+	dispatchOneModelRequest(t, ctx, db, runtime, second.ID, "failed")
+	if runtime.attemptCount() != 1 || runtime.submissionCount() != 1 {
+		t.Fatalf("incapable dispatch attempts=%d submissions=%d", runtime.attemptCount(), runtime.submissionCount())
+	}
+	settled, err := db.GetRequestByID(ctx, second.ID)
+	var settledResult struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}
+	if err == nil {
+		err = json.Unmarshal(settled.Result, &settledResult)
+	}
+	if err != nil || settled.LastError == nil || *settled.LastError != "model selection not supported" ||
+		settledResult.Status != "actor_failed" || settledResult.Reason != "model_selection_unsupported" {
+		t.Fatalf("incapable dispatch settled = %+v result=%+v, %v", settled, settledResult, err)
+	}
+	var claimCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.dispatch_claims WHERE request_id = $1`, second.ID).Scan(&claimCount); err != nil || claimCount != 0 {
+		t.Fatalf("incapable dispatch left claims = %d, err=%v", claimCount, err)
+	}
+
+	// A transient capability probe failure backs off without submitting. A
+	// request without a fixed model never probes capabilities at all.
+	runtime.setCapabilityError(errors.New("capabilities temporarily unavailable"))
+	third, created, err := db.CreateRequest(ctx, "integration", agent.Agent.ID, "model-probe-error", "default", "hello", model)
+	if err != nil || !created {
+		t.Fatalf("create probe-error request created=%v err=%v", created, err)
+	}
+	dispatchModelRequestUntil(t, ctx, db, runtime, third.ID, func(ctx context.Context) bool {
+		current, err := db.GetRequestByID(ctx, third.ID)
+		return err == nil && current.DispatchAttempts == 1 && current.DispatchNextAttemptAt != nil
+	})
+	retrying, err := db.GetRequestByID(ctx, third.ID)
+	if err != nil || retrying.Status != "queued" || runtime.submissionCount() != 1 {
+		t.Fatalf("probe-error request = %+v submissions=%d err=%v", retrying, runtime.submissionCount(), err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.dispatch_claims WHERE request_id = $1`, third.ID).Scan(&claimCount); err != nil || claimCount != 0 {
+		t.Fatalf("probe-error dispatch left claims = %d, err=%v", claimCount, err)
+	}
+
+	nilModel, created, err := db.CreateRequest(ctx, "integration", agent.Agent.ID, "model-nil-probe-error", "default", "hello", nil)
+	if err != nil || !created {
+		t.Fatalf("create nil-model request created=%v err=%v", created, err)
+	}
+	dispatchOneModelRequest(t, ctx, db, runtime, nilModel.ID, "admitted")
 	if runtime.submissionCount() != 2 || runtime.submission(1).Model != nil {
-		t.Fatalf("incapable dispatch submission = %+v", runtime.submission(1))
+		t.Fatalf("nil-model dispatch submission = %+v", runtime.submission(1))
+	}
+}
+
+func TestModelSelectionExplicitRejectionIntegration(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &modelSelectionRuntime{}
+	server := newModelSelectionServer(t, db, runtime)
+	agent := register(t, server.URL, "integration", "model-rejected-agent")
+	model := &domain.ModelRef{Provider: "p", ID: "missing"}
+	runtime.setCapabilities(actor.Capabilities{Features: actor.CapabilitiesFeatures{ModelSelection: true}})
+	runtime.setSubmitBehavior(actor.ErrModelNotAvailable, nil)
+	request, created, err := db.CreateRequest(ctx, "integration", agent.Agent.ID, "model-rejected", "default", "hello", model)
+	if err != nil || !created {
+		t.Fatalf("create rejected request created=%v err=%v", created, err)
+	}
+	dispatchOneModelRequest(t, ctx, db, runtime, request.ID, "failed")
+	if runtime.attemptCount() != 1 || runtime.submissionCount() != 0 {
+		t.Fatalf("rejected dispatch attempts=%d submissions=%d", runtime.attemptCount(), runtime.submissionCount())
+	}
+	settled, err := db.GetRequestByID(ctx, request.ID)
+	var settledResult struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}
+	if err == nil {
+		err = json.Unmarshal(settled.Result, &settledResult)
+	}
+	if err != nil || settled.LastError == nil || *settled.LastError != "model not available" ||
+		settledResult.Status != "actor_failed" || settledResult.Reason != "model_not_available" {
+		t.Fatalf("rejected dispatch settled = %+v result=%+v, %v", settled, settledResult, err)
+	}
+	var claimCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.dispatch_claims WHERE request_id = $1`, request.ID).Scan(&claimCount); err != nil || claimCount != 0 {
+		t.Fatalf("rejected dispatch left claims = %d, err=%v", claimCount, err)
+	}
+}
+
+func TestModelSelectionReplayPreservesUnknownOutcomeIntegration(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &modelSelectionRuntime{}
+	server := newModelSelectionServer(t, db, runtime)
+	agent := register(t, server.URL, "integration", "model-replay-agent")
+	model := &domain.ModelRef{Provider: "p", ID: "a"}
+	runtime.setCapabilities(actor.Capabilities{Features: actor.CapabilitiesFeatures{ModelSelection: true}})
+	runtime.setSubmitBehavior(nil, context.DeadlineExceeded)
+	request, created, err := db.CreateRequest(ctx, "integration", agent.Agent.ID, "model-lost-response", "default", "hello", model)
+	if err != nil || !created {
+		t.Fatalf("create request created=%v err=%v", created, err)
+	}
+	dispatchModelRequestUntil(t, ctx, db, runtime, request.ID, func(ctx context.Context) bool {
+		var claims int
+		return conn.QueryRow(ctx, `SELECT count(*) FROM vela.dispatch_claims WHERE request_id = $1`, request.ID).Scan(&claims) == nil && claims == 1 && runtime.submissionCount() == 1
+	})
+	queued, err := db.GetRequestByID(ctx, request.ID)
+	if err != nil || queued.Status != "queued" {
+		t.Fatalf("queued after lost response = %+v, %v", queued, err)
+	}
+	var originalOwner uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT owner FROM vela.dispatch_claims WHERE request_id = $1`, request.ID).Scan(&originalOwner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.dispatch_claims SET expires_at = clock_timestamp() WHERE request_id = $1`, request.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The earlier response was lost after acceptance, and now the runtime no
+	// longer declares model selection. Replay must keep the claim recoverable
+	// instead of releasing it and failing terminally, and must not submit again
+	// without the fixed model.
+	runtime.setCapabilities(actor.Capabilities{})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- (&worker.Reconciler{
+			Store: db, Resolver: modelSelectionResolver{runtime: runtime},
+			Interval: 10 * time.Millisecond, Logger: logger,
+		}).Run(runCtx)
+	}()
+	eventually(t, 5*time.Second, func() bool {
+		var owner uuid.UUID
+		return conn.QueryRow(ctx, `SELECT owner FROM vela.dispatch_claims WHERE request_id = $1`, request.ID).Scan(&owner) == nil && owner != originalOwner
+	})
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("reconciler stopped: %v", err)
+	}
+
+	current, err := db.GetRequestByID(ctx, request.ID)
+	if err != nil || current.Status != "queued" || current.ActorSubmissionID != nil || current.LastError != nil {
+		t.Fatalf("replay changed unknown request = %+v, %v", current, err)
+	}
+	var claimCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.dispatch_claims WHERE request_id = $1`, request.ID).Scan(&claimCount); err != nil || claimCount != 1 {
+		t.Fatalf("replay claims = %d, err=%v", claimCount, err)
+	}
+	if runtime.attemptCount() != 1 || runtime.submissionCount() != 1 {
+		t.Fatalf("replay submitted again attempts=%d submissions=%d", runtime.attemptCount(), runtime.submissionCount())
 	}
 }
 

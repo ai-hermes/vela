@@ -89,11 +89,18 @@ Adapters implementing v2 §7.5 call `protocol.validate_submission_identity(reque
 after `requestId` deduplication. The helper returns the original pair or `None` when
 both fields were omitted. Other adapters can ignore these fields.
 
-`SubmitRequest` also carries the raw optional v2 §7.6 `model`. Capable adapters call
-`request.validated_model()` only after `requestId` deduplication, persist the effective `ModelRef`,
-and echo it from status. Reference follow-up messages inherit the addressed submission's model;
-an independent submission does not inherit another turn's selection. The reference adapter itself
-does not declare `modelSelection`, so the HTTP envelope omits its internal `model` status field.
+`SubmitRequest` also carries the raw optional v2 §7.6 `model`. Adapters handling §7.6 set
+`HarnessAdapter.defer_model_validation = True` and call `request.validated_model()` only after
+`requestId` deduplication, persist the effective `ModelRef`, and echo it from status. A duplicate
+`requestId` replays the original submission without validating, comparing or overriding `model`;
+on a new admission an invalid shape answers `400 invalid model`, and a model outside the adapter's
+available set (or any `model` on an adapter that does not declare `modelSelection`) answers
+`400 model not available` without creating a submission. The envelope rejects `model` for
+adapters that neither defer model validation nor declare `modelSelection`. Both built-in adapters
+declare `modelSelection` only with a durable file store; memory-store configurations reject
+`model` and the envelope omits it from `GET /submissions/:id`. Reference follow-up messages
+inherit the addressed submission's model; an independent submission does not inherit another
+turn's selection.
 
 To validate a config reference during admission, set `HarnessAdapter.defer_config_validation`
 to `True` and call `request.validated_config()` after `requestId` deduplication.
@@ -155,11 +162,12 @@ server omits all pending capabilities so those groups skip honestly. The LangGra
 pending/approval via `VELA_DURABLE_PENDING=1`.
 
 LangGraph declares `features.modelSelection:true` only with a durable file store; the memory-store
-configuration reports `false`. A selected model is validated against the configured provider and
-available IDs, persisted at admission, used by every model call in that submission (including pending
-resume after restart), and returned by `GET /submissions/:id`. Separate submissions in one
-`aggregateId` can switch models; omitting `model` uses the environment default rather than the prior
-turn's selection.
+configuration reports `false` and rejects a new `model` admission (`400 model not available`),
+while still replaying an existing `requestId` first. A selected model is validated against the
+configured provider and available IDs, persisted at admission, used by every model call in that
+submission (including pending resume after restart), and returned by `GET /submissions/:id`.
+Separate submissions in one `aggregateId` can switch models; omitting `model` uses the environment
+default rather than the prior turn's selection.
 
 The stock `examples/langgraph_server.py` uses Actor mode when launched with the mounted
 metadata and prefix above. Leave `VELA_HARNESS_ID` unset so `RuntimeServer` derives it. For a

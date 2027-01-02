@@ -81,6 +81,9 @@ class HarnessAdapter(ABC):
     defer_config_validation = False
     # Opt in when submit checks the policy after deduplication.
     defer_tool_call_policy_validation = False
+    # Opt in when submit validates §7.6 `model` after deduplication. Adapters that do not
+    # opt in are rejected by the envelope when they do not declare modelSelection.
+    defer_model_validation = False
 
     @property
     @abstractmethod
