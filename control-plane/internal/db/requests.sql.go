@@ -93,7 +93,7 @@ func (q *Queries) DeferDispatch(ctx context.Context, arg DeferDispatchParams) (i
 }
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, e.url AS callback_url
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, r.model, e.url AS callback_url
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
 WHERE r.id = $1
@@ -155,13 +155,14 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (GetRequestB
 		&i.VelaAgentRequest.DispatchReenqueuedAt,
 		&i.VelaAgentRequest.DedicatedDispatchStarted,
 		&i.VelaAgentRequest.AdmittedAt,
+		&i.VelaAgentRequest.Model,
 		&i.CallbackUrl,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, e.url AS callback_url, b.override_digest AS run_budget_override_digest
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, r.model, e.url AS callback_url, b.override_digest AS run_budget_override_digest
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
 LEFT JOIN vela.request_run_budgets b ON b.request_id = r.id
@@ -231,6 +232,7 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.VelaAgentRequest.DispatchReenqueuedAt,
 		&i.VelaAgentRequest.DedicatedDispatchStarted,
 		&i.VelaAgentRequest.AdmittedAt,
+		&i.VelaAgentRequest.Model,
 		&i.CallbackUrl,
 		&i.RunBudgetOverrideDigest,
 	)
@@ -256,7 +258,7 @@ func (q *Queries) GetRequestDispatchState(ctx context.Context, id uuid.UUID) (Ge
 }
 
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, e.url AS callback_url
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, r.model, e.url AS callback_url
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
 WHERE r.tenant_id = $1 AND r.id = $2
@@ -323,6 +325,7 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.VelaAgentRequest.DispatchReenqueuedAt,
 		&i.VelaAgentRequest.DedicatedDispatchStarted,
 		&i.VelaAgentRequest.AdmittedAt,
+		&i.VelaAgentRequest.Model,
 		&i.CallbackUrl,
 	)
 	return i, err
@@ -331,8 +334,8 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 const insertRequest = `-- name: InsertRequest :execrows
 INSERT INTO vela.agent_requests
     (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
-     agent_id, binding_id, status, budget_tokens, budget_deadline_at, callback_endpoint_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12)
+     agent_id, binding_id, status, budget_tokens, budget_deadline_at, callback_endpoint_id, model)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12, $13::jsonb)
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING
 `
 
@@ -349,6 +352,7 @@ type InsertRequestParams struct {
 	BudgetTokens       pgtype.Int8        `json:"budget_tokens"`
 	BudgetDeadlineAt   pgtype.Timestamptz `json:"budget_deadline_at"`
 	CallbackEndpointID uuid.NullUUID      `json:"callback_endpoint_id"`
+	Model              []byte             `json:"model"`
 }
 
 func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error) {
@@ -365,6 +369,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 		arg.BudgetTokens,
 		arg.BudgetDeadlineAt,
 		arg.CallbackEndpointID,
+		arg.Model,
 	)
 	if err != nil {
 		return 0, err
@@ -374,7 +379,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 
 const listAdmitted = `-- name: ListAdmitted :many
 WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, batch.issued_at::timestamptz AS issued_at
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, r.model, batch.issued_at::timestamptz AS issued_at
 FROM vela.agent_requests r CROSS JOIN batch
 WHERE r.status = 'admitted' AND r.id > $1::uuid
   AND r.harvest_state IS DISTINCT FROM 'pending'
@@ -449,6 +454,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 			&i.VelaAgentRequest.DispatchReenqueuedAt,
 			&i.VelaAgentRequest.DedicatedDispatchStarted,
 			&i.VelaAgentRequest.AdmittedAt,
+			&i.VelaAgentRequest.Model,
 			&i.IssuedAt,
 		); err != nil {
 			return nil, err
@@ -462,7 +468,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 }
 
 const listChildRequests = `-- name: ListChildRequests :many
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, e.url AS callback_url
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, r.model, e.url AS callback_url
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
 WHERE r.tenant_id = $1
@@ -560,6 +566,7 @@ func (q *Queries) ListChildRequests(ctx context.Context, arg ListChildRequestsPa
 			&i.VelaAgentRequest.DispatchReenqueuedAt,
 			&i.VelaAgentRequest.DedicatedDispatchStarted,
 			&i.VelaAgentRequest.AdmittedAt,
+			&i.VelaAgentRequest.Model,
 			&i.CallbackUrl,
 		); err != nil {
 			return nil, err
@@ -573,7 +580,7 @@ func (q *Queries) ListChildRequests(ctx context.Context, arg ListChildRequestsPa
 }
 
 const listRequests = `-- name: ListRequests :many
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, e.url AS callback_url
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, r.admitted_at, r.model, e.url AS callback_url
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
 WHERE r.tenant_id = $1
@@ -668,6 +675,7 @@ func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]L
 			&i.VelaAgentRequest.DispatchReenqueuedAt,
 			&i.VelaAgentRequest.DedicatedDispatchStarted,
 			&i.VelaAgentRequest.AdmittedAt,
+			&i.VelaAgentRequest.Model,
 			&i.CallbackUrl,
 		); err != nil {
 			return nil, err

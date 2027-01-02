@@ -11,25 +11,26 @@ import (
 // events (docs/callbacks.md §5.2). It intentionally omits prompt, prompt
 // preview, result/answer, and raw pending inputs.
 type RequestPayload struct {
-	ID                string          `json:"id"`
-	TenantID          string          `json:"tenantId"`
-	AgentID           string          `json:"agentId"`
-	HarnessID         string          `json:"harnessId"`
-	RequestID         string          `json:"requestId"`
-	AggregateID       string          `json:"aggregateId"`
-	PromptHash        string          `json:"promptHash"`
-	Status            string          `json:"status"`
-	ActorSubmissionID *int64          `json:"actorSubmissionId,omitempty"`
-	LastError         *string         `json:"lastError,omitempty"`
-	Waiting           bool            `json:"waiting"`
-	ParentRequestID   *string         `json:"parentRequestId,omitempty"`
-	BudgetTokens      *int64          `json:"budgetTokens,omitempty"`
-	BudgetDeadlineAt  *time.Time      `json:"budgetDeadlineAt,omitempty"`
-	Artifacts         json.RawMessage `json:"artifacts,omitempty"`
-	ProducedArtifacts json.RawMessage `json:"producedArtifacts,omitempty"`
-	CallbackURL       *string         `json:"callbackUrl,omitempty"`
-	CreatedAt         time.Time       `json:"createdAt"`
-	UpdatedAt         time.Time       `json:"updatedAt"`
+	ID                string           `json:"id"`
+	TenantID          string           `json:"tenantId"`
+	AgentID           string           `json:"agentId"`
+	HarnessID         string           `json:"harnessId"`
+	RequestID         string           `json:"requestId"`
+	AggregateID       string           `json:"aggregateId"`
+	PromptHash        string           `json:"promptHash"`
+	Model             *domain.ModelRef `json:"model"`
+	Status            string           `json:"status"`
+	ActorSubmissionID *int64           `json:"actorSubmissionId,omitempty"`
+	LastError         *string          `json:"lastError,omitempty"`
+	Waiting           bool             `json:"waiting"`
+	ParentRequestID   *string          `json:"parentRequestId,omitempty"`
+	BudgetTokens      *int64           `json:"budgetTokens,omitempty"`
+	BudgetDeadlineAt  *time.Time       `json:"budgetDeadlineAt,omitempty"`
+	Artifacts         json.RawMessage  `json:"artifacts,omitempty"`
+	ProducedArtifacts json.RawMessage  `json:"producedArtifacts,omitempty"`
+	CallbackURL       *string          `json:"callbackUrl,omitempty"`
+	CreatedAt         time.Time        `json:"createdAt"`
+	UpdatedAt         time.Time        `json:"updatedAt"`
 
 	Cancellation *domain.RequestCancellation `json:"cancellation,omitempty"`
 }

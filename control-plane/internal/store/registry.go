@@ -279,6 +279,37 @@ func (s *Store) GetAgentBinding(ctx context.Context, tenantID string, agentID uu
 	return bindingFromDB(row), err
 }
 
+// GetAgentRuntimeBinding returns the shared binding or, for a dedicated Agent,
+// one currently active aggregate binding whose runtime can be probed without
+// provisioning a new Actor. Callers treat pgx.ErrNoRows as "not yet probed".
+func (s *Store) GetAgentRuntimeBinding(ctx context.Context, tenantID string, agentID uuid.UUID) (domain.Binding, error) {
+	row, err := s.queries.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: tenantID, AgentID: agentID})
+	if err == nil {
+		return bindingFromDB(row), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Binding{}, err
+	}
+	var dedicated db.VelaActorBinding
+	err = s.pool.QueryRow(ctx, `SELECT b.id, b.tenant_id, b.agent_id, b.cluster_id, b.atespace, b.actor_name,
+       b.actor_uid, b.harness_id, b.credential_ref, b.created_at, b.aggregate_id
+FROM vela.actor_bindings b
+JOIN vela.aggregate_bindings a
+  ON a.tenant_id = b.tenant_id AND a.agent_id = b.agent_id
+ AND a.aggregate_id = b.aggregate_id AND a.active_binding_id = b.id
+WHERE b.tenant_id = $1 AND b.agent_id = $2 AND a.state IN ('active', 'suspended')
+ORDER BY b.created_at DESC
+LIMIT 1`, tenantID, agentID).Scan(
+		&dedicated.ID, &dedicated.TenantID, &dedicated.AgentID, &dedicated.ClusterID,
+		&dedicated.Atespace, &dedicated.ActorName, &dedicated.ActorUid, &dedicated.HarnessID,
+		&dedicated.CredentialRef, &dedicated.CreatedAt, &dedicated.AggregateID,
+	)
+	if err != nil {
+		return domain.Binding{}, err
+	}
+	return bindingFromDB(dedicated), nil
+}
+
 // LookupOboBinding resolves verified gateway Actor coordinates (cluster,
 // atespace, actor name, UID) to the single authoritative OBO binding projection.
 // Unlike the admin sample lookup it strictly checks every coordinate, returns

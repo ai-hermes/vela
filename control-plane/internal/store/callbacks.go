@@ -172,7 +172,8 @@ func buildCallbackRequestPayload(row db.VelaAgentRequest, callbackURL pgtype.Tex
 	payload := callback.RequestPayload{
 		ID: row.ID.String(), TenantID: row.TenantID, AgentID: row.AgentID.String(),
 		HarnessID: row.HarnessID, RequestID: row.RequestID, AggregateID: row.AggregateID,
-		PromptHash: row.PromptHash, Status: row.Status, Waiting: waiting,
+		PromptHash: row.PromptHash, Model: decodeRequestModel(row.Model),
+		Status: row.Status, Waiting: waiting,
 	}
 	if row.CancelReason.Valid {
 		payload.Cancellation = domain.RequestCancellationFor(

@@ -247,6 +247,36 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/agents/{agentId}/models:
+    get:
+      tags: [tenant]
+      summary: Read the request model catalog for one Agent
+      description: |
+        Returns the active revision's allowed models when the pinned runtime
+        declares `features.modelSelection: true`. When not selectable, `models`
+        is empty and `default` is null.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Agent model catalog
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/agents/{agentId}/requests:
     post:
       tags: [tenant]
@@ -3453,9 +3483,38 @@ components:
             `400 {"error":"callback endpoint not registered"}`. Idempotent
             replay ignores later `callbackUrl` values. Child requests never
             inherit it.
+        model:
+          $ref: '#/components/schemas/ModelRef'
+    ModelRef:
+      type: object
+      additionalProperties: false
+      required: [provider, id]
+      properties:
+        provider:
+          type: string
+          minLength: 1
+          maxLength: 128
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    ModelsResponse:
+      type: object
+      required: [selectable, models, default]
+      properties:
+        selectable:
+          type: boolean
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelRef'
+        default:
+          allOf:
+            - $ref: '#/components/schemas/ModelRef'
+          nullable: true
     Request:
       type: object
-      required: [id, tenantId, agentId, harnessId, requestId, aggregateId, promptHash, promptPreview, promptTruncated, status, waiting, createdAt, updatedAt]
+      required: [id, tenantId, agentId, harnessId, requestId, aggregateId, promptHash, promptPreview, promptTruncated, model, status, waiting, createdAt, updatedAt]
       properties:
         id:
           type: string
@@ -3480,6 +3539,11 @@ components:
         prompt:
           type: string
           description: Present only in `GET /v1/requests/{id}`.
+        model:
+          allOf:
+            - $ref: '#/components/schemas/ModelRef'
+          nullable: true
+          description: Effective model sent to the runtime; null means the runtime default.
         status:
           type: string
           enum: [queued, admitted, completed, failed]

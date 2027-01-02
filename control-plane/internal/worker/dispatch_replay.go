@@ -50,6 +50,7 @@ func (r *Reconciler) replayDispatch(ctx context.Context) error {
 	result, err := runtime.Submit(work, actor.SubmitRequest{
 		RequestID: request.RequestID, Prompt: request.Prompt, AggregateID: request.AggregateID,
 		TenantID: request.TenantID, AgentID: request.AgentID, Config: config,
+		Model: submissionModel(work, runtime, request),
 	})
 	if err != nil {
 		return fmt.Errorf("replay pinned Submit: %w", err)

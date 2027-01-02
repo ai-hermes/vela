@@ -368,6 +368,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.gateBudgetedDispatch(ctx, message, current, runtime, budgetMode, logger)
 		return
 	}
+	model := submissionModel(ctx, runtime, current)
 	begin := func() bool {
 		if !claimed {
 			return d.beginDispatch(ctx, current, binding, message.ID, logger)
@@ -393,7 +394,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	input := actor.SubmitRequest{
 		RequestID: current.RequestID, Prompt: current.Prompt, AggregateID: current.AggregateID,
-		TenantID: binding.TenantID, AgentID: binding.AgentID, Config: config,
+		TenantID: binding.TenantID, AgentID: binding.AgentID, Config: config, Model: model,
 	}
 	submission, err := runtime.Submit(ctx, input)
 	if err != nil && canWake {
