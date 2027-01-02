@@ -741,9 +741,18 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	if err := checkLease(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("%w: revalidate lease before resume: %w", ErrProvisionFailed, err)
 	}
+	recoverAbnormal := func() (bool, error) {
+		return p.recoverAbnormalSuspendedResume(ctx, ateClient, profile, binding, owner, epoch, harnessAdapter)
+	}
 	resumed, _, err := ateClient.ResumeActor(ctx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
+		if recovered, recoverErr := recoverAbnormal(); recoverErr != nil {
+			return uuid.Nil, fmt.Errorf("%w: recover abnormal resume: %w", ErrProvisionFailed, recoverErr)
+		} else if recovered {
+			logger.Info("dedicated actor recovered after guarded revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
+			return bindingID, nil
+		}
 		wrapped := fmt.Errorf("resume actor: %w", err)
 		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
@@ -758,6 +767,12 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	}
 	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
 	if err != nil {
+		if recovered, recoverErr := recoverAbnormal(); recoverErr != nil {
+			return uuid.Nil, fmt.Errorf("%w: recover abnormal resume: %w", ErrProvisionFailed, recoverErr)
+		} else if recovered {
+			logger.Info("dedicated actor recovered after guarded revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
+			return bindingID, nil
+		}
 		wrapped := fmt.Errorf("probe actor: %w", err)
 		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
@@ -888,7 +903,7 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	if err != nil {
 		return err
 	}
-	agentBinding, _, ateClient, actorName, harnessAdapter := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName, resolved.harnessAdapter
+	agentBinding, profile, ateClient, actorName, harnessAdapter := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName, resolved.harnessAdapter
 	record := *loaded
 	if record.DesiredActorName != "" && record.DesiredActorName != actorName {
 		return fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
@@ -963,9 +978,30 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
 	)
+	revertRecovery := func() (bool, error) {
+		snapshotID, reverted, err := p.guardedRevert(opCtx, ateClient, profile, binding, check)
+		if err != nil || !reverted {
+			return false, err
+		}
+		epoch, err := p.beginRollback(opCtx, s, binding, l, snapshotID)
+		if err != nil {
+			return false, err
+		}
+		finish := func(ctx context.Context) error { return s.FinishRecoverySwitch(ctx, l, own) }
+		if err := p.completeRevertedRecovery(opCtx, ateClient, binding, harnessAdapter, l, check, finish, epoch); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	resumed, _, err := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
+		if recovered, recoverErr := revertRecovery(); recoverErr != nil {
+			return recoverErr
+		} else if recovered {
+			logger.Info("recovered dedicated actor after guarded revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
+		}
 		return fmt.Errorf("%w: resume actor: %w", ErrProvisionFailed, err)
 	}
 	if resumed.UID != binding.ActorUID {
@@ -976,6 +1012,12 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	}
 	probed, err := p.Prober.Probe(opCtx, registrationFor(binding, harnessAdapter))
 	if err != nil {
+		if recovered, recoverErr := revertRecovery(); recoverErr != nil {
+			return recoverErr
+		} else if recovered {
+			logger.Info("recovered dedicated actor after guarded revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
+		}
 		return fmt.Errorf("%w: probe actor: %w", ErrProvisionFailed, err)
 	}
 	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
@@ -983,6 +1025,13 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	}
 	if err := p.observeConfigGate(opCtx, ateClient, resumed, binding, probed.ConfigGate, "config_switching", l.Owner, l.Epoch); err != nil {
 		return fmt.Errorf("observe config gate after recovery: %w", err)
+	}
+	if epoch, pending, err := s.CurrentRollbackEpoch(opCtx, binding.ID); err != nil {
+		return err
+	} else if pending {
+		if err := p.ReconcileRollback(opCtx, binding, l, epoch); err != nil {
+			return err
+		}
 	}
 	if err := s.FinishRecoverySwitch(opCtx, l, own); err != nil {
 		return err
