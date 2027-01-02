@@ -315,13 +315,22 @@ func (r *ConfigReconciler) evaluate(ctx context.Context, b domain.Binding, rev d
 }
 
 func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, ref domain.ConfigReference) (int64, error) {
-	status, size, err := r.Store.ConfigLayer(ctx, b.TenantID, ref.Digest)
+	status, size, contentKey, manifestDigest, err := r.Store.ConfigLayer(ctx, b.TenantID, ref.Digest)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return 0, err
 	}
 	enforcesLicense := r.Publisher != nil && r.Publisher.EnforcesSkillLicense()
 	if status == "ready" && size > 0 && !enforcesLicense {
 		return size, nil
+	}
+	if status == "ready" && size > 0 && enforcesLicense {
+		historical, err := r.Store.HasReadySkillLicenseBasis(ctx, b.TenantID, b.AgentID, ref.RevisionID, ref.Digest, contentKey, manifestDigest)
+		if err != nil {
+			return 0, err
+		}
+		if historical {
+			return size, nil
+		}
 	}
 	if status == "failed" || r.Publisher == nil {
 		return 0, errors.New("config layer unavailable")
@@ -336,11 +345,14 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	}
 	var authorization registry.SkillAuthorization
 	if enforcesLicense {
-		authorization, err = r.Publisher.AuthorizeSkills(ctx, r.Skills, config.Skills)
+		authorization, err = r.Publisher.AuthorizeSkills(ctx, r.Skills, b.TenantID, b.AgentID, ref, config.Skills)
 		if err != nil {
 			return 0, err
 		}
 		if status == "ready" && size > 0 {
+			if err := r.Store.RecordReadySkillLicenseBasis(ctx, b.TenantID, b.AgentID, ref.RevisionID, ref.Digest, contentKey, store.ReadySkillLicenseBasisPolicy); err != nil {
+				return 0, err
+			}
 			return size, nil
 		}
 	} else if err := r.Publisher.ValidateSkills(config.Skills); err != nil {

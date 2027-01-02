@@ -424,7 +424,8 @@ func (a API) activateConfigRevision(c *gin.Context) {
 			ctx = work
 		}
 		if publish || a.ConfigBundles.Publisher.EnforcesSkillLicense() {
-			authorization, err = a.ConfigBundles.Publisher.AuthorizeSkills(ctx, a.Skills, config.Skills)
+			authorization, err = a.ConfigBundles.Publisher.AuthorizeSkills(ctx, a.Skills, tenantID, agentID,
+				domain.ConfigReference{RevisionID: revisionID, Digest: current.Digest}, config.Skills)
 			if err != nil {
 				bundleFailure(err)
 				return

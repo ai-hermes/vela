@@ -152,8 +152,9 @@ type Config struct {
 	ConfigTemplateRecheckInterval                        time.Duration
 	ConfigBundleApprovedSkills                           []string
 	// CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED enables the B.2
-	// skill redistribution policy. It defaults off until legacy ready-layer
-	// grandfathering (B3) is available. CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES
+	// skill redistribution policy. It defaults off until operators finish the B3
+	// legacy ready-layer inventory and backfill (operations-runbook §8).
+	// CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES
 	// lists exact parsed registry/repository names trusted for annotated skills.
 	ConfigBundleSkillLicenseEnforcementEnabled bool
 	ConfigBundleTrustedSkillRepositories       []string

@@ -162,10 +162,52 @@ WHERE `+assignmentLeaseGuard+` AND switch_phase IS NULL AND status NOT IN ('appl
 	return err
 }
 
-func (s *Store) ConfigLayer(ctx context.Context, tenant, digest string) (status string, bytes int64, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT status, COALESCE(CASE WHEN unpacked_diff_id = layer_diff_id THEN unpacked_bytes END, 0) FROM vela.config_bundles
-WHERE tenant_id = $1 AND config_digest = $2 AND schema_version = 1`, tenant, digest).Scan(&status, &bytes)
+const (
+	ReadySkillLicenseBasisHistorical = "historical_approval"
+	ReadySkillLicenseBasisPolicy     = "policy_decision"
+)
+
+func (s *Store) ConfigLayer(ctx context.Context, tenant, digest string) (status string, bytes int64, contentKey, manifestDigest string, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT status, COALESCE(CASE WHEN unpacked_diff_id = layer_diff_id THEN unpacked_bytes END, 0),
+  content_key, COALESCE(manifest_digest, '') FROM vela.config_bundles
+WHERE tenant_id = $1 AND config_digest = $2 AND schema_version = 1`, tenant, digest).Scan(&status, &bytes, &contentKey, &manifestDigest)
 	return
+}
+
+// HasReadySkillLicenseBasis reports whether a historical approval or current
+// policy decision matches this exact ready reference.
+func (s *Store) HasReadySkillLicenseBasis(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID, configDigest, contentKey, manifestDigest string) (bool, error) {
+	if contentKey == "" || manifestDigest == "" {
+		return false, nil
+	}
+	var found bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM vela.ready_skill_license_basis
+WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3 AND config_digest = $4
+  AND content_key = $5 AND manifest_digest = $6)`,
+		tenantID, agentID, revisionID, configDigest, contentKey, manifestDigest).Scan(&found)
+	return found, err
+}
+
+// RecordReadySkillLicenseBasis records the license basis for a ready layer. The
+// manifest digest is read from the ready bundle itself so the row always matches
+// the deployed content.
+func (s *Store) RecordReadySkillLicenseBasis(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID, configDigest, contentKey, source string) error {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO vela.ready_skill_license_basis
+(tenant_id, agent_id, revision_id, config_digest, content_key, manifest_digest, basis_source)
+SELECT b.tenant_id, $2, $3, b.config_digest, b.content_key, b.manifest_digest, $6
+FROM vela.config_bundles b
+WHERE b.tenant_id = $1 AND b.config_digest = $4 AND b.content_key = $5
+  AND b.schema_version = 1 AND b.status = 'ready' AND b.manifest_digest IS NOT NULL
+ON CONFLICT (tenant_id, agent_id, revision_id, config_digest, content_key)
+DO UPDATE SET manifest_digest = EXCLUDED.manifest_digest, basis_source = EXCLUDED.basis_source, recorded_at = clock_timestamp()`,
+		tenantID, agentID, revisionID, configDigest, contentKey, source)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrConfigTransition
+	}
+	return nil
 }
 
 func (s *Store) SaveConfigLayerSize(ctx context.Context, tenant, key, diffID string, bytes int64) error {

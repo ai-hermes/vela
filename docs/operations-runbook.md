@@ -1133,3 +1133,94 @@ Content-Type: application/json
 | 2026-12-29 停止声明修订后，本地临时 PostgreSQL 17.9、Redis 7.2.14、Actor 替身，`-race` 连续 5 次 | queued 和 waiting 请求协作取消 | 29.0–56.3 ms |
 | 同一修订后集成环境 | dedicated Actor 未结束，或提交结果未确认，测试宽限期 1 秒 | 1.028–1.095 s |
 | `vela-01` lab，实际 Substrate | 实际 Actor 停止和请求收敛 | 未测量 |
+
+## 8. Skill 再分发许可存量迁移（#249 B3）
+
+B3 在 `vela.ready_skill_license_basis` 中保存 ready 层的许可依据，`basis_source` 区分
+`historical_approval`（切换前按部署记录和 #275 审批证据一次性导入的历史审批）与
+`policy_decision`（切换后由成功授权的发布或激活写入的当前策略决定）。后台 reconciler
+只对命中该表的既有引用走 ready 快路；缺少记录时仍按当前策略校验。新激活、新租户、
+丢失层后的重建都不能复用历史例外。回填不得用 `created_at` 推断许可。
+
+### 8.1 在用 ready 层盘点（启用前执行）
+
+1. 保持 `CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED=false`，先确认数据库已应用
+   migration 060，并列出 active/in-flight 引用的 ready 层（与后台保留 pin 规则一致）：
+
+```sql
+WITH in_use AS (
+    SELECT r.tenant_id, r.agent_id, r.revision_id, r.digest AS config_digest
+    FROM vela.agent_config_revisions r
+    WHERE r.status = 'active'
+    UNION
+    SELECT rev.tenant_id, rev.agent_id, rev.revision_id, rev.digest
+    FROM vela.agent_requests q
+    JOIN vela.request_config_pins pin ON pin.request_id = q.id
+    JOIN vela.agent_config_revisions rev ON rev.id = pin.config_revision_id
+    WHERE q.status IN ('queued', 'dispatching', 'admitted')
+       OR (q.status = 'failed' AND (q.last_error = 'cancel_unconfirmed'
+           OR (q.dedicated_dispatch_started AND q.actor_submission_id IS NULL)
+           OR (q.last_error = 'wait_delivery_failed' AND q.cancel_reason = 'wait_delivery_failed'
+               AND q.cancel_attempts > 0 AND q.cancel_accepted_at IS NULL)))
+)
+SELECT u.tenant_id, u.agent_id, u.revision_id, u.config_digest, b.content_key, b.manifest_digest
+FROM in_use u
+JOIN vela.config_bundles b
+  ON b.tenant_id = u.tenant_id AND b.config_digest = u.config_digest AND b.schema_version = 1
+WHERE b.status = 'ready'
+ORDER BY 1, 2, 3;
+```
+
+2. 盘点 active/draft/pending_approval revision 与 skill 引用，与
+   `CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS` 中的 #275 无注解精确审批条目比对，形成待重新标注/
+   重新发布清单：
+
+```sql
+SELECT tenant_id, agent_id, revision_id, status, digest, config->'skills' AS skills
+FROM vela.agent_config_revisions
+WHERE status IN ('active', 'draft', 'pending_approval')
+ORDER BY tenant_id, agent_id, revision_id;
+```
+
+3. 逐条核对审批证据：完整 OCI 引用与选中 leaf digest、适用租户范围、授权依据和责任人。
+   证据不足的行不导入，保留现有运行路径并先完成重新标注。
+
+### 8.2 受控回填与启用步骤
+
+1. 将 8.1 盘点结果与审批证据逐行复核后，在单事务中以显式值导入历史依据（`ON CONFLICT DO
+   NOTHING` 保持幂等）。只导入 `config_bundles.status='ready'` 且 `manifest_digest` 与盘点一致的
+   行，禁止用 `created_at` 推断：
+
+```sql
+BEGIN;
+INSERT INTO vela.ready_skill_license_basis
+    (tenant_id, agent_id, revision_id, config_digest, content_key, manifest_digest, basis_source)
+VALUES
+    ('<tenant>', '<agent_uuid>'::uuid, '<revision_id>', 'sha256:<64hex>',
+     '<content_key>', 'sha256:<64hex>', 'historical_approval');
+COMMIT;
+```
+
+2. 验证回填：
+
+```sql
+SELECT basis_source, count(*) FROM vela.ready_skill_license_basis GROUP BY 1;
+SELECT basis.tenant_id, basis.agent_id, basis.revision_id
+FROM vela.ready_skill_license_basis basis
+LEFT JOIN vela.config_bundles b
+  ON b.tenant_id = basis.tenant_id AND b.config_digest = basis.config_digest
+ AND b.content_key = basis.content_key AND b.manifest_digest = basis.manifest_digest
+WHERE b.status IS DISTINCT FROM 'ready';
+```
+
+确认第二条查询为空；重新执行 8.1 盘点并对 `ready_skill_license_basis` 做 LEFT JOIN，确认每条在用
+ready 引用都有且仅有一条依据记录。
+
+3. 全部副本升级到带 B3 的版本且回填验证通过后，再在所有发布者上启用
+   `CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED=true`（滚动升级期间先完成全部副本
+   切换）。此后成功授权的发布/激活会写入 `policy_decision` 记录。
+4. 发布方为旧包追加 OCI 注解（`org.opencontainers.image.licenses` 与
+   `io.vela.skill.redistributable:"true"`），校验 `LICENSE`/`NOTICE` 与归属信息，以新 OCI digest
+   创建新 revision（config digest 随之变化），按正常审批和激活切换；迁移完成后删除对应的
+   `historical_approval` 条目。短期无法更新的包保留经核对的精确审批条目，换仓库或 digest 重新
+   审批，旧 digest 按既有保留规则退出挂载。

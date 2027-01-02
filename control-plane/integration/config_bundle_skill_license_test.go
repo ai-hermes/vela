@@ -275,6 +275,10 @@ func TestConfigReconcilerSkillLicensePolicyAndReadyFastPath(t *testing.T) {
 		t.Fatalf("allowed reconciliation did not publish: writes=%d", writes.Load())
 	}
 	pushed := writes.Load()
+	// B3 records a policy basis on the successful publish; drop it so this step
+	// exercises a ready cache without any license basis (it must not bypass policy).
+	_, err = conn.Exec(ctx, `DELETE FROM vela.ready_skill_license_basis`)
+	mustTestErr(t, err)
 	publisher.TrustedSkillRepositories = nil
 	mustTestErr(t, planner.Reconcile(ctx))
 	assignment, err = db.EnsureActorConfigAssignment(ctx, key)
