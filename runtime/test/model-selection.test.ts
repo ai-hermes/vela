@@ -228,19 +228,37 @@ test("openai-agents declares modelSelection, validates and echoes the effective 
       await actor.api("/submissions", { requestId: "oa-bad", prompt: "x", model: { provider: "", id: "mock-model" } }, 400),
       { error: "invalid model" },
     );
+    // EXTRA_REF is configured through VELA_TEST_LLM_EXTRA_MODEL_ID, so use a genuinely
+    // unconfigured id/provider for the negative case.
     assert.deepEqual(
-      await actor.api("/submissions", { requestId: "oa-missing", prompt: "x", model: EXTRA_REF }, 400),
+      await actor.api(
+        "/submissions",
+        { requestId: "oa-missing", prompt: "x", model: { provider: "openai-compatible", id: "mock-not-configured" } },
+        400,
+      ),
+      { error: "model not available" },
+    );
+    assert.deepEqual(
+      await actor.api(
+        "/submissions",
+        { requestId: "oa-missing", prompt: "x", model: { provider: "unconfigured-provider", id: "mock-model" } },
+        400,
+      ),
       { error: "model not available" },
     );
     const selected = await actor.api(
       "/submissions",
-      { requestId: "oa-model", prompt: "x", model: { provider: "openai-compatible", id: "mock-extra" } },
+      { requestId: "oa-model", prompt: "x", model: EXTRA_REF },
       202,
     );
     const record = await actor.done(selected.submissionId);
     assert.deepEqual(record.model, EXTRA_REF);
     assert.equal(record.answerEntry.model[0].provider, "openai-compatible");
     assert.equal(record.answerEntry.model[0].model, "mock-extra");
+    // The rejected admission left no row behind: the same requestId is still fresh.
+    const fresh = await actor.api("/submissions", { requestId: "oa-missing", prompt: "x", model: MODEL_REF }, 202);
+    const freshRecord = await actor.done(fresh.submissionId);
+    assert.deepEqual(freshRecord.model, MODEL_REF);
     // The plain path is unchanged and uses the deployment default.
     const plain = await actor.api("/submissions", { requestId: "oa-plain", prompt: "x" }, 202);
     const plainRecord = await actor.done(plain.submissionId);
