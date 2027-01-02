@@ -22,6 +22,9 @@ func (p *Publisher) PublishComposite(ctx context.Context, tenant string, desired
 	if tenant == "" || len(desired) == 0 {
 		return "", fmt.Errorf("%w: composite requires a tenant and at least one revision", domain.ErrInvalidConfig)
 	}
+	if p.Pusher == nil {
+		return "", &PushError{Kind: PushPermanent, step: "composite publisher configuration"}
+	}
 	layers, err := p.Store.ReadyConfigLayers(ctx, tenant, desired)
 	if err != nil {
 		return "", err

@@ -249,13 +249,21 @@ func main() {
 		}
 		materializer.Credentials = credentials
 		runsReconciler := cfg.Mode == "all" || cfg.Mode == "reconciler"
-		if cfg.ConfigBundleActivationEnabled || (runsReconciler && cfg.ConfigBundleRegistry != "") {
-			pusher, err := registry.NewPusher(cfg)
-			if err != nil {
-				logger.Error("configure config bundle publisher", "error", err)
-				os.Exit(2)
+		needsPusher := cfg.ConfigBundleActivationEnabled || (runsReconciler && cfg.ConfigBundleRegistry != "")
+		if needsPusher || cfg.ConfigBundleSkillLicenseEnforcementEnabled {
+			publisher = &registry.Publisher{
+				Store: db, ApprovedSkills: cfg.ConfigBundleApprovedSkills,
+				EnforceSkillLicense:      cfg.ConfigBundleSkillLicenseEnforcementEnabled,
+				TrustedSkillRepositories: cfg.ConfigBundleTrustedSkillRepositories,
 			}
-			publisher = &registry.Publisher{Store: db, Pusher: pusher, ApprovedSkills: cfg.ConfigBundleApprovedSkills}
+			if needsPusher {
+				pusher, err := registry.NewPusher(cfg)
+				if err != nil {
+					logger.Error("configure config bundle publisher", "error", err)
+					os.Exit(2)
+				}
+				publisher.Pusher = pusher
+			}
 		}
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
@@ -325,11 +333,13 @@ func main() {
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
 		var activation *api.ConfigBundleActivation
-		if cfg.ConfigBundleActivationEnabled {
+		if cfg.ConfigBundleActivationEnabled || (cfg.ConfigBundleSkillLicenseEnforcementEnabled && publisher != nil) {
 			activation = &api.ConfigBundleActivation{Publisher: publisher, Timeout: cfg.ConfigBundleActivationTimeout}
-			for id, profile := range profiles {
-				if profile.SubstrateVersion == domain.ConfigImageVolumeVersion {
-					activation.Clusters = append(activation.Clusters, id)
+			if cfg.ConfigBundleActivationEnabled {
+				for id, profile := range profiles {
+					if profile.SubstrateVersion == domain.ConfigImageVolumeVersion {
+						activation.Clusters = append(activation.Clusters, id)
+					}
 				}
 			}
 		}

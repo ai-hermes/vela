@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -642,5 +643,23 @@ func TestCallbackPerEndpointConcurrencyConfig(t *testing.T) {
 		if _, err := Load(); err == nil {
 			t.Fatalf("invalid CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY=%q accepted", invalid)
 		}
+	}
+}
+
+func TestConfigBundleSkillLicenseConfig(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.ConfigBundleSkillLicenseEnforcementEnabled || len(cfg.ConfigBundleTrustedSkillRepositories) != 0 {
+		t.Fatalf("license policy defaults = %t/%v, want disabled/empty", cfg.ConfigBundleSkillLicenseEnforcementEnabled, cfg.ConfigBundleTrustedSkillRepositories)
+	}
+	t.Setenv("CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED", "true")
+	t.Setenv("CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES", "registry.test/skills/a, registry.test/skills/b")
+	cfg = loadDefaults(t)
+	if !cfg.ConfigBundleSkillLicenseEnforcementEnabled ||
+		!slices.Equal(cfg.ConfigBundleTrustedSkillRepositories, []string{"registry.test/skills/a", "registry.test/skills/b"}) {
+		t.Fatalf("license overrides = %t/%v", cfg.ConfigBundleSkillLicenseEnforcementEnabled, cfg.ConfigBundleTrustedSkillRepositories)
+	}
+	t.Setenv("CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED", "maybe")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED") {
+		t.Fatalf("invalid license switch error = %v", err)
 	}
 }

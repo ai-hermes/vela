@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
+	"github.com/ai-hermes/vela/control-plane/internal/configbundle/registry"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/gin-gonic/gin"
@@ -400,7 +401,12 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	publish := false
+	var authorization registry.SkillAuthorization
 	if a.ConfigBundles != nil {
+		if a.ConfigBundles.Publisher == nil {
+			bundleFailure(errors.New("config bundle publisher unavailable"))
+			return
+		}
 		candidate, ok := revisions.(configBundleActivationStore)
 		if !ok {
 			bundleFailure(errors.New("config bundle activation store unavailable"))
@@ -416,7 +422,10 @@ func (a API) activateConfigRevision(c *gin.Context) {
 			work, cancel := context.WithTimeout(ctx, a.ConfigBundles.Timeout)
 			defer cancel()
 			ctx = work
-			if err := a.ConfigBundles.Publisher.ValidateSkills(config.Skills); err != nil {
+		}
+		if publish || a.ConfigBundles.Publisher.EnforcesSkillLicense() {
+			authorization, err = a.ConfigBundles.Publisher.AuthorizeSkills(ctx, a.Skills, config.Skills)
+			if err != nil {
 				bundleFailure(err)
 				return
 			}
@@ -455,7 +464,7 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		if materialized == nil {
 			materialized = &domain.ConfigMaterialization{}
 		}
-		bundle, publishErr := a.ConfigBundles.Publisher.Publish(ctx, tenantID, current.Config, current.Digest, *materialized)
+		bundle, publishErr := a.ConfigBundles.Publisher.Publish(ctx, tenantID, current.Config, current.Digest, *materialized, authorization)
 		if publishErr != nil || ctx.Err() != nil {
 			bundleFailure(errors.Join(publishErr, ctx.Err()))
 			return

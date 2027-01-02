@@ -316,6 +316,8 @@ subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本�
   - revision 保持原状态（通常 `draft`），现有 active revision 不变；已成功物化的不可变目录可被后续
     重试复用（幂等，不联网），但复用前仍会解析并校验 `credentialRef` 及其绑定的 registry host。
 - 未配置 `Skills` materializer 时激活含 skills 的 revision → `503 {"error":"skill materialization is unavailable"}`。
+- **Skill 再分发许可（#249 B.2，开关默认关闭）**：`CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED` 默认 `false`，待 B3 存量 ready 层回填落地后再启用。开启后激活（含 `echo`/publisher feature off 的只读校验）与后台重建共用 publisher 授权入口：校验选中 leaf manifest 的 `org.opencontainers.image.licenses`（代码白名单 `MIT`/`Apache-2.0`/`BSD-2-Clause`/`BSD-3-Clause`）与 `io.vela.skill.redistributable:"true"`，来源精确匹配 `CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES`；`CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS` 仅在两项注解均缺失时放行精确 `image@digest`。
+- 策略拒绝返回 `400 {"error":"invalid skill artifact"}`，registry 网络/超时返回 `503 {"error":"config bundle materialization failed"}`；不构建、不推送、不切换 active，已有解包缓存与 `ready` 快路均不可绕过，`echo`/feature-off 不发布 bundle。
 
 ### 4.2 registry v2 拉取流程与出站安全
 

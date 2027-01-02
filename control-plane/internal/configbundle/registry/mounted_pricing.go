@@ -18,6 +18,9 @@ import (
 
 // MountedPricing reads the price layers in the last verified binding composite.
 func (p *Publisher) MountedPricing(ctx context.Context, tenant string, assignment store.ActorConfigAssignment) ([]MountedPricingLayer, error) {
+	if p.Pusher == nil {
+		return nil, &PushError{Kind: PushPermanent, step: "mounted pricing publisher configuration"}
+	}
 	pricing := []MountedPricingLayer{}
 	if assignment.CompositeDigest == nil && len(assignment.MountedDigests) == 0 {
 		return pricing, nil // Verified C1 bindings start with the empty placeholder.

@@ -1549,6 +1549,8 @@ Create request:
     outside the list returns `400 {"error":"invalid skill artifact"}`. A registry
     network failure or timeout returns `503 {"error":"config bundle materialization failed"}`
     and preserves the prior active revision for retry. Binding switches stay asynchronous.
+    `CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED` defaults to `false`; when enabled, activation (including echo/activation-flag-off read-only checks) and background rebuilds authorize every skill against OCI license annotations and `CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES` (SPDX allowlist `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`; exact `CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS` only when both annotations are absent).
+    Rejections return `400 {"error":"invalid skill artifact"}`, registry failures `503 {"error":"config bundle materialization failed"}`; warm caches and existing ready bundle rows cannot bypass authorization.
   - Activation requires an identifiable admin principal; an indeterminate principal
     returns `403 {"error":"admin principal is unavailable"}`.
   - `pending_approval` requires an admin principal **different** from `createdBy`; the same

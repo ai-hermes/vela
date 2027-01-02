@@ -185,6 +185,9 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 }
 
 func (r *ConfigReconciler) configSwitchTarget(ctx context.Context, b domain.Binding, assignment store.ActorConfigAssignment, desired []string) (store.VerifiedConfigMount, error) {
+	if r.Publisher == nil || r.Publisher.Pusher == nil {
+		return store.VerifiedConfigMount{}, errors.New("config bundle publisher unavailable")
+	}
 	aggregate, err := r.Store.GetAggregateBinding(ctx, b.TenantID, b.AgentID, b.AggregateID)
 	if err != nil {
 		return store.VerifiedConfigMount{}, err
@@ -289,7 +292,8 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return 0, err
 	}
-	if status == "ready" && size > 0 {
+	enforcesLicense := r.Publisher != nil && r.Publisher.EnforcesSkillLicense()
+	if status == "ready" && size > 0 && !enforcesLicense {
 		return size, nil
 	}
 	if status == "failed" || r.Publisher == nil {
@@ -303,13 +307,25 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	if err != nil {
 		return 0, err
 	}
-	if err := r.Publisher.ValidateSkills(config.Skills); err != nil {
+	var authorization registry.SkillAuthorization
+	if enforcesLicense {
+		authorization, err = r.Publisher.AuthorizeSkills(ctx, r.Skills, config.Skills)
+		if err != nil {
+			return 0, err
+		}
+		if status == "ready" && size > 0 {
+			return size, nil
+		}
+	} else if err := r.Publisher.ValidateSkills(config.Skills); err != nil {
 		return 0, err
+	}
+	if len(config.Skills) > 0 && r.Skills == nil {
+		return 0, errors.New("skill materializer unavailable")
 	}
 	materialized, err := r.Skills.Materialize(ctx, b.TenantID, b.AgentID, config.Skills)
 	if err != nil {
 		return 0, err
 	}
-	bundle, err := r.Publisher.Publish(ctx, b.TenantID, canonical, ref.Digest, materialized)
+	bundle, err := r.Publisher.Publish(ctx, b.TenantID, canonical, ref.Digest, materialized, authorization)
 	return bundle.UnpackedBytes, err
 }

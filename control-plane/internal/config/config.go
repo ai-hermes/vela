@@ -151,6 +151,12 @@ type Config struct {
 	ConfigBundleActivationTimeout                        time.Duration
 	ConfigTemplateRecheckInterval                        time.Duration
 	ConfigBundleApprovedSkills                           []string
+	// CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED enables the B.2
+	// skill redistribution policy. It defaults off until legacy ready-layer
+	// grandfathering (B3) is available. CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES
+	// lists exact parsed registry/repository names trusted for annotated skills.
+	ConfigBundleSkillLicenseEnforcementEnabled bool
+	ConfigBundleTrustedSkillRepositories       []string
 	// Presigned artifacts (v2 batch 5.3). Signing key is optional; when absent
 	// artifact endpoints fail closed with 503 while the API still starts.
 	ArtifactSigningKey                string
@@ -220,6 +226,7 @@ func Load() (Config, error) {
 	cfg.ConfigBundleCredentialsFile = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE")
 	cfg.ConfigBundleCredentials = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS")
 	cfg.ConfigBundleApprovedSkills = splitList(os.Getenv("CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS"))
+	cfg.ConfigBundleTrustedSkillRepositories = splitList(os.Getenv("CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES"))
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
 	cfg.CallbackAllowlist = splitList(os.Getenv("CONTROL_CALLBACK_ALLOWLIST"))
 	var err error
@@ -228,6 +235,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.ConfigBundleActivationTimeout, err = positiveDuration("CONTROL_CONFIG_BUNDLE_ACTIVATION_TIMEOUT", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ConfigBundleSkillLicenseEnforcementEnabled, err = boolEnv("CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED", false)
 	if err != nil {
 		return Config{}, err
 	}
