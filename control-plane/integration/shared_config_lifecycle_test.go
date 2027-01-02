@@ -29,7 +29,7 @@ func TestApplySharedConfigSwitch(t *testing.T) {
 	profile.SubstrateVersion = version
 	env.profiles["substrate"] = profile
 	latestImage := "registry.example/vela/config@" + "sha256:" + strings.Repeat("a", 64)
-	for _, mode := range []string{"busy", "busy-timeout", "snapshot-pending", "update-failed", "update-rejected", "update-unknown", "probe-mismatch"} {
+	for _, mode := range []string{"busy", "busy-timeout", "snapshot-pending", "snapshot-fallback", "update-failed", "update-rejected", "update-unknown", "probe-mismatch"} {
 		t.Run(mode, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -66,6 +66,14 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 			next := activate("next-" + mode)
 			newRequest, _, err := db.CreateRequest(ctx, b.TenantID, b.AgentID, "new", "default", "work")
 			check(err)
+			var expired domain.Request
+			if mode == "snapshot-pending" {
+				expired, _, err = db.CreateRequest(ctx, b.TenantID, b.AgentID, "expired", "default", "work")
+				check(err)
+				_, err = conn.Exec(ctx, `UPDATE vela.agent_requests SET created_at = clock_timestamp() - interval '11 minutes'
+WHERE id = $1`, expired.ID)
+				check(err)
+			}
 			key := store.AssignmentKey{BindingID: b.ID, ActorUID: b.ActorUID}
 			takeLease := func(owner string) store.AssignmentLease {
 				t.Helper()
@@ -76,7 +84,7 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 			target := store.SharedConfigSwitchTarget{PreviousAtespace: b.Atespace, PreviousTemplate: "old",
 				Mount: store.VerifiedConfigMount{Digests: []string{old.Digest, next.Digest}, TemplateName: "target",
 					BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 1, ImageReference: latestImage}}
-			lease, err := db.ClaimSharedConfigSwitch(ctx, b, takeLease("switch"), time.Minute, next.Digest, target)
+			lease, err := db.ClaimSharedConfigSwitch(ctx, b, takeLease("switch"), time.Minute, next.Digest, target, false)
 			check(err)
 			ate := &sharedLifecycleAte{current: ateapi.Actor{UID: b.ActorUID, State: "ACTOR_STATE_RUNNING",
 				TemplateAtespace: b.Atespace, TemplateName: "old"}, image: latestImage, mode: mode}
@@ -89,7 +97,11 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 			if err := apply(); !errors.Is(err, domain.ErrAggregateStateChanged) || ate.reads != 0 {
 				t.Fatalf("Actor contacted before claim drained: reads=%d err=%v", ate.reads, err)
 			}
-			if ok, err := db.ReleaseDispatchClaim(ctx, dispatch); err != nil || !ok {
+			if mode == "snapshot-pending" {
+				if ok, err := db.UpdateClaimedDispatch(ctx, dispatch, 51); err != nil || !ok {
+					t.Fatalf("admit old dispatch: %t, %v", ok, err)
+				}
+			} else if ok, err := db.ReleaseDispatchClaim(ctx, dispatch); err != nil || !ok {
 				t.Fatalf("release dispatch: %t, %v", ok, err)
 			}
 			start := env.actorStub.prepareCount()
@@ -98,8 +110,11 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 				env.actorStub.setPrepareStatus(http.StatusConflict)
 				defer env.actorStub.setPrepareStatus(http.StatusOK)
 			}
+			if mode == "snapshot-fallback" {
+				p.Prober = configGateProber{stubProber{env.actorStub}, "echo", version}
+			}
 			err = apply()
-			if (err == nil) != busy {
+			if (err == nil) != (busy || mode == "snapshot-pending") {
 				t.Fatalf("unexpected first result for %s: %v", mode, err)
 			}
 			a, err := db.EnsureActorConfigAssignment(ctx, key)
@@ -121,8 +136,9 @@ VALUES ($1, 'verify', $2, clock_timestamp())`, b.ID, version)
 				check(err)
 				return
 			}
-			wantPhase := map[string]string{"busy": "draining", "busy-timeout": "draining", "snapshot-pending": "prepared",
-				"update-unknown": "updating", "probe-mismatch": "updated"}[mode]
+			wantPhase := map[string]string{"busy": "draining", "busy-timeout": "draining", "snapshot-pending": "snapshot_wait",
+				"snapshot-fallback": "snapshot_wait",
+				"update-unknown":    "updating", "probe-mismatch": "updated"}[mode]
 			if a.SwitchPhase == nil || *a.SwitchPhase != wantPhase {
 				t.Fatalf("phase after first attempt: %+v, want %q", a, wantPhase)
 			}
@@ -207,7 +223,7 @@ WHERE id = $1 RETURNING created_at`, waiting.ID).Scan(&created))
 					check(err)
 					plan := takeLease("busy-retry")
 					check(db.SaveSharedConfigPlan(ctx, plan, domain.BindingConfigGate{}, next.Digest, target.Mount.Digests, store.AssignmentPending, ""))
-					lease, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, target)
+					lease, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, target, false)
 					check(err)
 					check(apply())
 					a, err = db.EnsureActorConfigAssignment(ctx, key)
@@ -220,9 +236,36 @@ WHERE id = $1 RETURNING created_at`, waiting.ID).Scan(&created))
 				}
 				env.actorStub.setPrepareStatus(http.StatusOK)
 			case "snapshot-pending":
-				if ate.updates != 0 {
-					t.Fatal("updated Actor before snapshot was durable")
+				if ate.updates != 0 || ate.resumes != 0 || ate.current.State != "ACTOR_STATE_SUSPENDED" {
+					t.Fatalf("new digest demand mutated Actor before snapshot was durable: %+v", ate)
 				}
+				failed, err := db.GetRequestByID(ctx, expired.ID)
+				check(err)
+				if failed.Status != "failed" || failed.DispatchAttempts != 0 || failed.LastError == nil ||
+					*failed.LastError != "config revision unavailable" {
+					t.Fatalf("expired snapshot wait did not settle under Q12: %+v", failed)
+				}
+				_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET lease_expires_at = clock_timestamp() WHERE binding_id = $1`, b.ID)
+				check(err)
+				lease = takeLease("snapshot-recheck")
+			case "snapshot-fallback":
+				if ate.updates != 0 || ate.resumes != 1 || ate.current.TemplateName != "old" {
+					t.Fatalf("did not resume old template while awaiting verification: %+v", ate)
+				}
+				p.Prober = probe
+				check(apply())
+				a, err = db.EnsureActorConfigAssignment(ctx, key)
+				check(err)
+				if a.SwitchPhase != nil || a.Status != store.AssignmentRetryWait || a.RetryAt == nil ||
+					!slices.Equal(a.MountedDigests, []string{old.Digest}) || ate.resumes != 1 {
+					t.Fatalf("snapshot fallback did not preserve old mount and schedule retry: %+v", a)
+				}
+				_, err = db.ClaimOptedInSharedDispatch(ctx, request, b, version, time.Minute)
+				check(err)
+				if _, err := db.ClaimOptedInSharedDispatch(ctx, newRequest, b, version, time.Minute); !errors.Is(err, store.ErrDispatchConfigNotMounted) {
+					t.Fatalf("new digest dispatch after fallback: %v", err)
+				}
+				return
 			case "update-unknown":
 				_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET lease_expires_at = clock_timestamp() WHERE binding_id = $1`, b.ID)
 				check(err)
@@ -257,6 +300,15 @@ type sharedLifecycleAte struct {
 	reads, suspends, updates, resumes int
 }
 
+func (p configGateProber) ProbeConfigWithoutWake(ctx context.Context, binding domain.Binding, adapter string) (domain.BindingConfigGate, error) {
+	probed, err := p.Probe(ctx, domain.Registration{ClusterID: binding.ClusterID, Atespace: binding.Atespace,
+		ActorName: binding.ActorName, CredentialRef: binding.CredentialRef, HarnessAdapter: adapter})
+	if err == nil && (binding.ActorUID != probed.ActorUID || binding.HarnessID != probed.HarnessID) {
+		err = actor.ErrPinnedIdentityMismatch
+	}
+	return probed.ConfigGate, err
+}
+
 func (a *sharedLifecycleAte) ImageVolumeSwapEnabled() bool { return true }
 
 func (a *sharedLifecycleAte) GetActor(context.Context, string, string) (ateapi.Actor, error) {
@@ -286,7 +338,7 @@ func (a *sharedLifecycleAte) SuspendActorForConfigSwitch(ctx context.Context, _,
 		a.suspends++
 		a.current.State = "ACTOR_STATE_SUSPENDED"
 	}
-	if a.mode == "snapshot-pending" {
+	if a.mode == "snapshot-pending" || a.mode == "snapshot-fallback" {
 		return nil, nil, context.DeadlineExceeded
 	}
 	return &pb.Actor{ActorTemplate: &pb.ObjectRef{Atespace: a.current.TemplateAtespace, Name: a.current.TemplateName}}, nil, nil

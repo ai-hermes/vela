@@ -82,13 +82,13 @@ WHERE binding_id = $1`, b.ID, old.Digest)
 			BaseTemplate: "base", BaseUID: "base-uid", BaseVersion: 1,
 			ImageReference: "registry.example/vela/config-bundles@" + composite}}
 	plan := takeLease("first-switch-owner")
-	_, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, old.Digest, target)
+	_, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, old.Digest, target, false)
 	wantErr(err, domain.ErrAggregateStateChanged)
 	incomplete := target
 	incomplete.Mount.Digests = []string{next.Digest}
-	_, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, incomplete)
+	_, err = db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, incomplete, false)
 	wantErr(err, domain.ErrAggregateStateChanged)
-	original, err := db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, target)
+	original, err := db.ClaimSharedConfigSwitch(ctx, b, plan, time.Minute, next.Digest, target, false)
 	check(err)
 	if original.Epoch != plan.Epoch+1 {
 		t.Fatalf("switch fence epoch = %d, want %d", original.Epoch, plan.Epoch+1)
@@ -108,7 +108,7 @@ WHERE binding_id = $1`, b.ID, old.Digest)
 	wantErr(err, store.ErrSharedConfigNotOptedIn)
 	echoLease := store.AssignmentLease{AssignmentKey: store.AssignmentKey{BindingID: echo.ID, ActorUID: echo.ActorUID},
 		Owner: original.Owner, Epoch: original.Epoch}
-	_, err = db.ClaimSharedConfigSwitch(ctx, echo, echoLease, time.Minute, next.Digest, target)
+	_, err = db.ClaimSharedConfigSwitch(ctx, echo, echoLease, time.Minute, next.Digest, target, false)
 	wantErr(err, domain.ErrAggregateStateChanged)
 
 	// Expiry alone cannot drain a claim that may have sent Submit.
@@ -172,9 +172,9 @@ WHERE binding_id = $1`, b.ID, old.Digest)
 	check(err)
 
 	retryPlan := takeLease("retry-owner")
-	_, err = db.ClaimSharedConfigSwitch(ctx, b, retryPlan, time.Minute, next.Digest, incomplete)
+	_, err = db.ClaimSharedConfigSwitch(ctx, b, retryPlan, time.Minute, next.Digest, incomplete, false)
 	wantErr(err, domain.ErrAggregateStateChanged)
-	recovery, err = db.ClaimSharedConfigSwitch(ctx, b, retryPlan, time.Minute, next.Digest, target)
+	recovery, err = db.ClaimSharedConfigSwitch(ctx, b, retryPlan, time.Minute, next.Digest, target, false)
 	check(err)
 	advance(recovery)
 	check(db.AdvanceSharedConfigSwitch(ctx, recovery, "updating", "updated"))

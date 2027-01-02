@@ -48,7 +48,8 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		_, err := s.CurrentSharedConfigSwitch(ctx, lease, true)
 		return err
 	}
-	ctx, cancel := context.WithTimeout(actor.WithLeaseCheck(ctx, check), p.operationTimeout())
+	leaseCtx := actor.WithLeaseCheck(ctx, check)
+	ctx, cancel := context.WithTimeout(leaseCtx, p.operationTimeout())
 	defer cancel()
 	phase, target := *a.SwitchPhase, a.SharedSwitchTarget
 	advance := func(to string) error {
@@ -58,7 +59,7 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		phase = to
 		return nil
 	}
-	read := func() (ateapi.Actor, error) {
+	read := func(ctx context.Context) (ateapi.Actor, error) {
 		if err := check(ctx); err != nil {
 			return ateapi.Actor{}, err
 		}
@@ -85,7 +86,7 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		}
 		return errors.Join(failure, s.RestoreSharedConfigSwitch(ctx, lease, phase, reason, !permanentConfigRPC(cause), probe))
 	}
-	current, err := read()
+	current, err := read(ctx)
 	if err != nil {
 		return fmt.Errorf("read Actor for shared config switch: %w", err)
 	}
@@ -101,6 +102,16 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 	default:
 		return fmt.Errorf("%w: unexpected Actor template in shared config switch phase %q", ateapi.ErrActorPrecondition, phase)
 	}
+	if phase == "snapshot_wait" {
+		if current.State == sharedActorRunning {
+			// A previous old-template resume may have succeeded before its
+			// response or readiness proof was recorded.
+			return p.finishSharedSnapshotFallback(ctx, s, lease, b, client, current)
+		}
+		if err := s.SettleExpiredSharedSnapshotWaits(ctx, lease); err != nil {
+			return err
+		}
+	}
 	if err := check(ctx); err != nil {
 		return err
 	}
@@ -113,6 +124,9 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		}
 	}
 	if err != nil {
+		if phase == "snapshot_wait" && current.State == sharedActorSuspended {
+			return p.continueSharedSnapshotWait(ctx, s, lease, b, client, current)
+		}
 		if phase == "updated" || current.State != sharedActorRunning {
 			return fmt.Errorf("read shared switch target template: %w", err)
 		}
@@ -141,13 +155,13 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 							return scheduleErr
 						}
 						phase = "draining"
-						observed, readErr := read()
+						observed, readErr := read(ctx)
 						if readErr != nil || observed.State != sharedActorRunning {
 							return errors.Join(err, readErr, errors.New("cannot confirm the pinned Actor is running after busy drain"))
 						}
 						return restore(observed, store.ConfigSwitchBusy, err)
 					}
-					observed, readErr := read()
+					observed, readErr := read(ctx)
 					if readErr != nil || observed.State != sharedActorRunning {
 						return errors.Join(err, readErr)
 					}
@@ -162,7 +176,24 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		}
 		suspended, _, err := lifecycle.SuspendActorForConfigSwitch(ctx, b.Atespace, b.ActorName, b.ActorUID, check)
 		if err != nil {
-			return fmt.Errorf("confirm durable suspension: %w", err)
+			// A snapshot wait may have used the operation budget. Confirm
+			// the old template under the same lease before attempting a wake.
+			fallbackCtx, stop := context.WithTimeout(leaseCtx, p.operationTimeout())
+			defer stop()
+			failure := fmt.Errorf("confirm durable suspension: %w", err)
+			observed, err := read(fallbackCtx)
+			if err != nil {
+				return errors.Join(failure, err)
+			}
+			if observed.State != sharedActorSuspended || !previous(observed) {
+				return failure
+			}
+			if phase != "snapshot_wait" {
+				if err := s.AdvanceSharedConfigSwitch(fallbackCtx, lease, phase, "snapshot_wait"); err != nil {
+					return errors.Join(failure, err)
+				}
+			}
+			return p.continueSharedSnapshotWait(fallbackCtx, s, lease, b, client, observed)
 		}
 		ref := suspended.GetActorTemplate()
 		if ref.GetAtespace() != target.PreviousAtespace || ref.GetName() != target.PreviousTemplate {
@@ -178,7 +209,7 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		}
 		current, err = lifecycle.UpdateActorConfigImage(ctx, b.Atespace, b.ActorName, b.ActorUID, target.Mount.TemplateName, check)
 		if err != nil {
-			observed, readErr := read()
+			observed, readErr := read(ctx)
 			if readErr != nil {
 				return errors.Join(fmt.Errorf("update Actor config image: %w", err), readErr)
 			}
@@ -199,6 +230,30 @@ func (p *Provisioner) ApplySharedConfigSwitch(ctx context.Context, s *store.Stor
 		return err
 	}
 	return s.FinishSharedConfigSwitch(ctx, lease, probe)
+}
+
+func (p *Provisioner) continueSharedSnapshotWait(ctx context.Context, s *store.Store, lease store.AssignmentLease,
+	b domain.Binding, client AteAPI, current ateapi.Actor) error {
+	if err := s.SettleExpiredSharedSnapshotWaits(ctx, lease); err != nil {
+		return err
+	}
+	wake, err := s.SharedConfigQueuedWakeDemand(ctx, lease.AssignmentKey, true)
+	if err != nil {
+		return fmt.Errorf("read shared snapshot fallback demand: %w", err)
+	}
+	if !wake {
+		return s.ScheduleSharedSnapshotRecheck(ctx, lease)
+	}
+	return p.finishSharedSnapshotFallback(ctx, s, lease, b, client, current)
+}
+
+func (p *Provisioner) finishSharedSnapshotFallback(ctx context.Context, s *store.Store, lease store.AssignmentLease,
+	b domain.Binding, client AteAPI, current ateapi.Actor) error {
+	probe, err := p.probeSharedSwitchActor(ctx, b, client, current)
+	if err != nil {
+		return fmt.Errorf("verify shared snapshot fallback: %w", err)
+	}
+	return s.RestoreSharedConfigSwitch(ctx, lease, "snapshot_wait", store.SharedConfigSnapshotUnavailable, true, probe)
 }
 
 func (p *Provisioner) prepareSharedSwitchActor(ctx context.Context, b domain.Binding) error {
@@ -240,21 +295,11 @@ func (p *Provisioner) probeSharedSwitchActor(ctx context.Context, b domain.Bindi
 	} else if !matches(current) {
 		return proof, fmt.Errorf("%w: Actor cannot be probed in state %q", ateapi.ErrActorPrecondition, current.State)
 	}
-	adapter, err := p.HarnessAdapter(ctx, b.TenantID, b.AgentID)
-	if err != nil {
-		return proof, err
-	}
-	if err := actor.CheckLease(ctx); err != nil {
-		return proof, err
-	}
-	probed, err := p.Prober.Probe(ctx, registrationFor(b, adapter))
+	gate, err := p.probeSharedConfigWithoutWake(ctx, b)
 	if err != nil {
 		return proof, fmt.Errorf("probe shared config switch Actor: %w", err)
 	}
-	if probed.ActorUID != b.ActorUID || probed.HarnessID != b.HarnessID {
-		return proof, actor.ErrPinnedIdentityMismatch
-	}
-	if !probed.ConfigGate.AllowsMaterialization(p.Profiles[b.ClusterID].SubstrateVersion) {
+	if !gate.AllowsMaterialization(p.Profiles[b.ClusterID].SubstrateVersion) {
 		return proof, errors.New("shared config switch Actor no longer reports config verification")
 	}
 	if err := actor.CheckLease(ctx); err != nil {
@@ -267,6 +312,6 @@ func (p *Provisioner) probeSharedSwitchActor(ctx context.Context, b domain.Bindi
 	if !matches(observed) {
 		return proof, actor.ErrPinnedIdentityMismatch
 	}
-	return store.SharedConfigSwitchProbe{ActorUID: probed.ActorUID, HarnessID: probed.HarnessID,
+	return store.SharedConfigSwitchProbe{ActorUID: b.ActorUID, HarnessID: b.HarnessID,
 		TemplateAtespace: observed.TemplateAtespace, TemplateName: observed.TemplateName}, nil
 }

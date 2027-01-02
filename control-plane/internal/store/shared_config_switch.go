@@ -31,7 +31,7 @@ type SharedConfigSwitchProbe struct {
 // under the same assignment row lock that serializes ordinary dispatch claims.
 // The target must still cover every live request or input pin at claim time.
 func (s *Store) ClaimSharedConfigSwitch(ctx context.Context, b domain.Binding, lease AssignmentLease,
-	ttl time.Duration, activeDigest string, target SharedConfigSwitchTarget) (AssignmentLease, error) {
+	ttl time.Duration, activeDigest string, target SharedConfigSwitchTarget, suspended bool) (AssignmentLease, error) {
 	mount := target.Mount
 	if b.AggregateID != "" || b.ID != lease.BindingID || b.ActorUID != lease.ActorUID || ttl.Microseconds() <= 0 ||
 		target.PreviousAtespace == "" || target.PreviousTemplate == "" || mount.TemplateName == "" ||
@@ -53,7 +53,7 @@ func (s *Store) ClaimSharedConfigSwitch(ctx context.Context, b domain.Binding, l
       AND b.aggregate_id IS NULL AND b.harness_id = $5 AND b.atespace = $10
     FOR UPDATE OF x
 )
-UPDATE vela.actor_config_assignments
+UPDATE vela.actor_config_assignments x
 SET status = 'applying', switch_phase = 'claimed', shared_switch_target = $8::jsonb,
     target_digest = $6, desired_digests = $7, attempts = LEAST(attempts, 63) + 1,
     busy_window_seconds = CASE WHEN target_digest = $6 THEN busy_window_seconds ELSE 0 END,
@@ -63,6 +63,9 @@ FROM locked
 WHERE `+assignmentLeaseGuard+` AND binding_id = locked.id
   AND status NOT IN ('applying', 'retired') AND switch_phase IS NULL
   AND NOT ($7::text[] <@ mounted_digests)
+  AND (NOT $12 OR EXISTS (SELECT `+sharedConfigWakeRequests+`
+    AND NOT (rev.digest = ANY(x.mounted_digests))
+    AND r.created_at > clock_timestamp() - $13::bigint * interval '1 microsecond'))
   AND NOT EXISTS (
       SELECT FROM (`+configAssignmentReferencesSQL+`) refs WHERE NOT (refs.digest = ANY($7::text[]))
   )
@@ -74,7 +77,8 @@ WHERE `+assignmentLeaseGuard+` AND binding_id = locked.id
         AND r.status = 'active' AND r.digest = $6
   )
 RETURNING fence_epoch`, lease.BindingID, lease.ActorUID, lease.Owner, lease.Epoch,
-		b.HarnessID, activeDigest, target.Mount.Digests, target, domain.ConfigImageVolumeVersion, b.Atespace, ttl.Microseconds()).Scan(&lease.Epoch)
+		b.HarnessID, activeDigest, target.Mount.Digests, target, domain.ConfigImageVolumeVersion, b.Atespace, ttl.Microseconds(),
+		suspended, domain.ConfigWaitLimit.Microseconds()).Scan(&lease.Epoch)
 	if err != nil {
 		return AssignmentLease{}, fmt.Errorf("claim shared config switch: %w", aggregateLeaseError(err))
 	}
@@ -132,14 +136,19 @@ func (s *Store) CurrentSharedConfigSwitch(ctx context.Context, lease AssignmentL
 // required for the next Actor RPC.
 func (s *Store) AdvanceSharedConfigSwitch(ctx context.Context, lease AssignmentLease, from, to string) error {
 	return sharedSwitchResult(s.updateActorConfigAssignment(ctx, lease, `UPDATE vela.actor_config_assignments
-SET switch_phase = $6, updated_at = clock_timestamp()
+SET switch_phase = $6,
+    last_error = CASE WHEN $6 = 'snapshot_wait' THEN $7 ELSE last_error END,
+    updated_at = clock_timestamp()
 WHERE `+sharedSwitchGuard+` AND switch_phase = $5 AND `+configSwitchDrained+`
   AND (($6 = 'preparing' AND $5 IN ('claimed', 'draining'))
     OR ($6 IN ('prepared', 'draining') AND $5 = 'preparing')
-    OR ($6 = 'suspended' AND $5 IN ('claimed', 'draining', 'preparing', 'prepared'))
+    OR ($6 IN ('suspended', 'snapshot_wait') AND $5 IN ('claimed', 'draining', 'preparing', 'prepared', 'snapshot_wait'))
+    OR ($6 = 'snapshot_wait' AND $5 = 'suspended')
     OR ($6 = 'updating' AND $5 = 'suspended')
-    OR ($6 = 'updated' AND $5 = 'updating'))`, from, to))
+    OR ($6 = 'updated' AND $5 = 'updating'))`, from, to, ConfigSwitchFailurePrefix+SharedConfigSnapshotUnavailable))
 }
+
+const SharedConfigSnapshotUnavailable = "durable snapshot unavailable"
 
 // FinishSharedConfigSwitch commits the verified mount and clears the fence in
 // one write. The probe must match the persisted target and pinned identity.
