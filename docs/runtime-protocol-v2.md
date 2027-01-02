@@ -819,6 +819,43 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
   可先于 runtime 升级。控制面无法判断是否使用工具幂等键，因此对所有缺少该能力（`false` 或缺省）的 dedicated Actor
   告警，每个 Actor client 实例最多一次。准入保持兼容，runtime 继续使用 env/none。
 
+### 7.6 按请求选择模型（#397 增量提案，待评审）
+
+本节为非规范性内容，§8 / §9 已按维护者批准的增量补充条目；实现与 TCK 通过前
+`modelSelection` 不声明为 `true`。[设计文档](model-selection.md)记录决策、数据流与
+失败模式。以下扩展以能力协商并显式声明为前提。
+
+- `features.modelSelection` 拟为可选布尔值，缺省或 `false` 表示不支持。只有实现按
+  submission 固定模型、恢复沿用、支持会话内逐轮切换且不静默回退，并在 TCK 验证
+  通过后才声明 `true`。
+- `POST /submissions` 拟增加可选顶层字段 `model`，值为具体 `ModelRef`：
+
+  ```json
+  "model": {"provider": "agentgateway", "id": "gpt-6-astra"}
+  ```
+
+  `provider` 与 `id` 均为字符串，去除首尾空白后非空，各自 UTF-8 编码不超过 128 字节；
+  对象只允许这两个字段，按原始字符串精确匹配、区分大小写。控制面只向声明
+  `features.modelSelection: true` 的 runtime 发送该字段；未声明的 runtime 不得收到它。
+- **准入校验与去重。** 先按 `requestId` 去重：命中时直接返回既有 submission，不校验、
+  比较或覆盖 `model`。新 admission 中形状非法返回 `400 {"error":"invalid model"}`；
+  模型不在 runtime 可用模型集合（gateway 列表或凭据）中返回
+  `400 {"error":"model not available"}`，不创建 submission。允许集合由控制面负责，
+  runtime 不重复解析配置版本。
+- **固定语义。** `model` 与 submission 一起持久化；恢复、重放和进程重启沿用该值，
+  只作用于该 submission 的所有模型调用（含工具循环、重试、pending 恢复与休眠/唤醒）。
+  同一会话内后续未携带 `model` 的 submission 使用 runtime 默认模型；声明能力的 runtime
+  必须支持同一会话内逐轮切换模型，取代当前“会话固定其模型”的行为。
+- **`/input` 与子调用。** `steer` 与带 `target` 的输入沿用被寻址 submission 的模型；
+  `/input kind:"message"` 创建独立 submission 时继承目标 submission 的 `model`
+  （含缺省），`/input` 不新增模型覆盖字段。`call_agent` 创建的子请求不继承父
+  submission 的模型，按子 Agent 自己的默认解析。
+- **查询。** 声明能力的 runtime 在 `GET /submissions/:id` 返回
+  `"model": ModelRef`，表示实际使用的有效模型；既有 `answer.provider` /
+  `answer.model` 必须与该值一致。未声明能力的 runtime 不返回该字段。
+- 未携带 `model` 的既有请求行为、`GET /submissions/:id` 其他既有字段以及 v1/v2 既有
+  语义保持不变。`modelSelection` 只在实现并通过 TCK 后声明为 `true`。
+
 ## 8. 能力矩阵 v2（建议取值与降级）
 
 | 能力 | pi-durable 建议 | OpenAI Agents 建议 | LangGraph（Python）实测 | 缺失时降级 |
@@ -833,6 +870,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 | `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | `"final"` | 不计量 / 不做配额 |
 | `artifacts` | `true`（D3a/D3b：`publish_artifact` + `GET` 本 submission 产出 + §7.2.3 content） | `true`（D3b：同一完整路径） | `true`（D3b：同一完整路径） | 不展示产物 |
 | `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | `"echo"` | 不记录配置版本 |
+| `modelSelection` | `false`（实现并通过 TCK 后声明 `true`） | `false`（实现并通过 TCK 后声明 `true`） | `false`（实现并通过 TCK 后声明 `true`） | 不发送 `model`；目录 `selectable:false`，显式选择返回 `400 model selection not supported` |
 | `submissionIdentity` | `true`（PostgreSQL） | `true`（文件 store） | `true`（文件 store）；内存 store 为 `false` | env/none；所有缺能力的 dedicated Actor 告警，准入兼容（§7.5） |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | `"none"`（`toolCallFullOutput:"none"`） | 不提供下载 |
 
@@ -868,8 +906,11 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
   执行身份校验。仅提供一个字段、任一字段类型不是字符串、`tenantId` 为空或仅含空白字符或 UTF-8 编码超过 128 字节、
   `agentId` 不是 UUID，均返回 `400`。runtime 接受 UUID 的大写和小写，并保留原字符串。重复 `requestId` 命中时
   跳过这些校验。旧 runtime 按 §2 忽略这两个字段。
+- `POST /submissions`：请求体增加可选 `model`（§7.6）。控制面只向声明 `features.modelSelection: true`
+  的 runtime 发送；新 admission 形状非法 `400 invalid model`，模型不在 runtime 可用模型集合
+  `400 model not available`；重复 `requestId` 先重放原结果，不校验或比较 `model`。
 - `GET /submissions/:id`：增加可选 `pendingInputs`（权威视图）、`state`（仅非终态，§4.1）、`usage`、
-  `artifacts`、`config`。
+  `artifacts`、`config`；声明 `modelSelection` 时另返回 `model`（§7.6）。
 
 **capabilities（新增 key / 扩展取值）**
 
@@ -883,6 +924,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 - `runUsage`：新增，`false` | `"final"` | `"live+final"`。
 - `artifacts`：新增，`false` | `true`（三个内置 adapter 在 D3a/D3b 后均声明 `true` 并实现 §7.2.1–7.2.3）。
 - `configRevision`：新增，`false` | `"echo"` | `"verify"`。
+- `modelSelection`：新增，`false` | `true`（§7.6；实现并通过 TCK 后才声明 `true`）。
 - `submissionIdentity`：新增，`false` | `true`（§7.5）。
 - `suspend`：key 不变，v2 下含义扩展——同时声明任一挂起类能力时必须支持挂起态休眠（§4.7）。
 - 其余既有 key（`toolCall*`、`thinking`、`images`、`usage`、`durableResume`）取值与语义不变。
