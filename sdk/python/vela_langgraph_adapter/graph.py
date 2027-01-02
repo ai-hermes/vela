@@ -290,6 +290,29 @@ def _approved_arguments(item: dict[str, Any], decision: dict[str, Any]) -> dict[
     return override if isinstance(override, dict) else item["arguments"]
 
 
+def _is_connection_loss(error: BaseException) -> bool:
+    name = type(error).__name__
+    if name in (
+        "APIConnectionError", "APITimeoutError", "ConnectionError", "TimeoutError",
+        "EOFError", "ReadTimeout", "ConnectTimeout", "RemoteProtocolError",
+        "ReadError", "WriteError", "TransportError", "ProtocolError",
+        "ServerDisconnectedError", "ClientConnectionError", "ClientOSError",
+        "ConnectError", "PoolTimeout",
+    ):
+        return True
+    text = str(error)
+    return any(
+        token in text
+        for token in (
+            "Connection refused", "connection refused", "connection reset", "reset by peer",
+            "socket", "timed out", "timeout", "ECONN", "ETIMEDOUT", "getaddrinfo",
+            "Network is unreachable", "connect failed", "Server disconnected",
+            "server disconnected", "disconnected without sending", "connection closed",
+            "Connection error", "peer closed", "remote end closed",
+        )
+    )
+
+
 def _canonical_json(value: Any) -> str:
     if isinstance(value, list):
         return "[" + ",".join(_canonical_json(item) for item in value) + "]"
@@ -335,7 +358,7 @@ def build_agent_graph(
         gate = adapter._budget_gate_for_run(run)
         if gate is None:
             return bound_llm.invoke(messages)
-        from .adapter import BudgetExhausted, BudgetRetry
+        from .adapter import BudgetError, BudgetExhausted, BudgetRetry
 
         while True:
             payload = llm._get_request_payload(messages, **bound_kwargs)
@@ -364,8 +387,10 @@ def build_agent_graph(
                 if blocked.status == "pricing_unavailable":
                     raise BudgetExhausted("pricing_unavailable") from None
                 raise BudgetExhausted("budget_exhausted") from None
-            except Exception:
-                raise BudgetRetry() from None
+            except Exception as error:
+                if _is_connection_loss(error) and adapter._budget_retry_allowed(run):
+                    raise BudgetRetry() from None
+                raise BudgetError() from None
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         adapter._ensure_running(run)

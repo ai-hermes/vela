@@ -862,7 +862,9 @@ def validate_budget_settlement(value: Any) -> dict[str, int]:
     return out
 
 
-def validate_input_payload(kind: str, payload: Any) -> Any:
+def validate_input_payload(
+    kind: str, payload: Any, *, allow_budget_settlement: bool = False,
+) -> Any:
     """Validate one §4.2/§6 ``payload`` by kind and return the normalized payload."""
 
     if kind == "custom":
@@ -898,7 +900,9 @@ def validate_input_payload(kind: str, payload: Any) -> Any:
             normalized["mode"] = "followUp"
         return normalized
     if kind == "result":
-        reject_unknown(("output", "usage", "artifacts", "budgetSettlement"))
+        reject_unknown(("output", "usage", "artifacts", *(
+            ("budgetSettlement",) if allow_budget_settlement else ()
+        )))
         if "output" not in payload:
             raise HttpError(400, "payload.output is required")
         normalized = dict(payload)
@@ -913,7 +917,9 @@ def validate_input_payload(kind: str, payload: Any) -> Any:
             normalized["budgetSettlement"] = validate_budget_settlement(payload["budgetSettlement"])
         return normalized
     if kind == "error":
-        reject_unknown(("code", "message", "budgetSettlement"))
+        reject_unknown(("code", "message", *(
+            ("budgetSettlement",) if allow_budget_settlement else ()
+        )))
         if not is_non_empty_string(payload.get("code")):
             raise HttpError(400, "payload.code must be a non-empty string")
         if not isinstance(payload.get("message"), str):
@@ -925,7 +931,7 @@ def validate_input_payload(kind: str, payload: Any) -> Any:
     raise HttpError(400, "Invalid input kind")
 
 
-def parse_input_request(parsed: Any) -> InputRequest:
+def parse_input_request(parsed: Any, *, allow_budget_settlement: bool = False) -> InputRequest:
     """Validate a §4.2 ``/input`` body (already parsed JSON) and normalize it."""
 
     if not is_plain_object(parsed):
@@ -957,7 +963,7 @@ def parse_input_request(parsed: Any) -> InputRequest:
 
     if "payload" not in parsed:
         raise HttpError(400, "payload is required")
-    payload = validate_input_payload(kind, parsed["payload"])
+    payload = validate_input_payload(kind, parsed["payload"], allow_budget_settlement=allow_budget_settlement)
     try:
         serialized = json_dumps_compact(payload)
     except (ValueError, TypeError):

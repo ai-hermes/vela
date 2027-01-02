@@ -277,11 +277,36 @@ class ProtocolValidationTests(unittest.TestCase):
                 "target": "p",
                 "payload": {"code": "x", "message": 1},
             },
+            {
+                "idempotencyKey": "k",
+                "kind": "result",
+                "target": "p",
+                "payload": {"output": "x", "budgetSettlement": {"chargedTokens": 1}},
+            },
+            {
+                "idempotencyKey": "k",
+                "kind": "error",
+                "target": "p",
+                "payload": {"code": "x", "message": "m", "budgetSettlement": {"chargedTokens": 1}},
+            },
         ]
         for body in invalid_cases:
             with self.assertRaises(HttpError, msg=repr(body)) as ctx:
                 parse_input_request(body)
             self.assertEqual(ctx.exception.status, 400, repr(body))
+
+        for kind, extra in (
+            ("result", {"output": "x"}),
+            ("error", {"code": "x", "message": "m"}),
+        ):
+            body = {
+                "idempotencyKey": "k",
+                "kind": kind,
+                "target": "p",
+                "payload": {**extra, "budgetSettlement": {"chargedTokens": 3}},
+            }
+            request = parse_input_request(body, allow_budget_settlement=True)
+            self.assertEqual(request.payload["budgetSettlement"], {"chargedTokens": 3})
 
     def test_input_payload_size_limit_413(self) -> None:
         # A custom payload above 256 KiB but below the 320 KiB raw body limit.

@@ -748,7 +748,10 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                     parsed = json_loads_strict(raw)
                 except (ValueError, TypeError):
                     raise HttpError(400, "Invalid JSON") from None
-                input_request = parse_input_request(parsed)
+                input_request = parse_input_request(
+                    parsed,
+                    allow_budget_settlement=os.environ.get("VELA_TEST_RUN_BUDGET") == "1",
+                )
                 # Python SDK envelope-only policy: untargeted message injection
                 # requires the advertised inputInjection capability. (The TypeScript
                 # envelope does not pre-check this; TS adapters handle message support

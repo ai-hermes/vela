@@ -137,8 +137,15 @@ class BudgetExhausted(Exception):
         self.reason = reason
 
 
+class BudgetError(Exception):
+    """A provider error was settled at full reservation; the run ends as an error."""
+
+
+MAX_BUDGET_RETRY_ATTEMPTS = 2
+
+
 class BudgetRetry(Exception):
-    """A provider attempt with unknown usage ended; recover on the next open/retry."""
+    """A real connection loss; recover on the next open/retry (bounded)."""
 
 
 def _now_iso() -> str:
@@ -739,6 +746,14 @@ class LangGraphAdapter(HarnessAdapter):
                     return deepcopy(entry)
             return None
 
+    def _budget_retry_allowed(self, run: _Run) -> bool:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(run.submission_id)
+            attempts = 0
+            if isinstance(checkpoint, dict):
+                attempts = int(checkpoint.get("budgetRetryAttempts", 0) or 0)
+            return attempts < MAX_BUDGET_RETRY_ATTEMPTS
+
     def _budget_reserve_child(self, run: _Run, pending_id: str) -> dict[str, Any] | str | None:
         gate = self._budget_gate_for_run(run)
         if gate is None:
@@ -1204,6 +1219,7 @@ class LangGraphAdapter(HarnessAdapter):
                 entry["decision"] = decision
                 if isinstance(message, str):
                     checkpoint["budgetResumeMessage"] = message
+                checkpoint["budgetResume"] = True
                 unresolved = self._unresolved_entries(checkpoint)
                 checkpoint["phase"] = (
                     CheckpointPhase.WAITING if unresolved else CheckpointPhase.READY_TO_RESUME
@@ -1733,10 +1749,10 @@ class LangGraphAdapter(HarnessAdapter):
                 config, durability="sync",
             )
         pending = [entry for entry in checkpoint.get("pending", []) if isinstance(entry, dict)]
-        budget_resume = any(
-            entry.get("kind") == "budget" and isinstance(entry.get("decision"), dict)
-            for entry in pending
-        )
+        budget_resume = checkpoint.get("budgetResume") is True
+        if budget_resume:
+            checkpoint["budgetResume"] = False
+            self._save_checkpoint_locked(submission_id, checkpoint)
         pending_for_step = False
         for item in plan:
             fingerprint = item["fingerprint"]
@@ -1899,9 +1915,43 @@ class LangGraphAdapter(HarnessAdapter):
                 checkpoint = self._load_checkpoint_locked(run.submission_id) or self._new_checkpoint(
                     run.submission_id, run.prompt,
                 )
+                attempts = int(checkpoint.get("budgetRetryAttempts", 0) or 0) + 1
+                checkpoint["budgetRetryAttempts"] = attempts
+                if attempts > MAX_BUDGET_RETRY_ATTEMPTS:
+                    checkpoint["budgetRetry"] = False
+                    record = self._load_submission_locked(run.submission_id)
+                    if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                        record["status"] = "unanswered"
+                        record["answer"] = None
+                        record["reason"] = "error"
+                        self._save_submission_locked(run.submission_id, record)
+                    checkpoint["phase"] = CheckpointPhase.CLOSED
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                    run.executing = False
+                    run.ended = True
+                    self._bump_run_locked(run)
+                    self._condition.notify_all()
+                    return
                 checkpoint["budgetRetry"] = True
                 checkpoint["phase"] = CheckpointPhase.RUNNING
                 self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except BudgetError:
+            with self._lock:
+                record = self._load_submission_locked(run.submission_id)
+                if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                    record["status"] = "unanswered"
+                    record["answer"] = None
+                    record["reason"] = "error"
+                    self._save_submission_locked(run.submission_id, record)
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                if checkpoint is not None:
+                    checkpoint["phase"] = CheckpointPhase.CLOSED
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.text = ""
                 run.executing = False
                 run.ended = True
                 self._bump_run_locked(run)
