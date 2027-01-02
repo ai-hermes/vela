@@ -73,7 +73,7 @@ var FileNames = []string{
 	"058_config_switch_takeovers.sql",
 	"059_request_rollback_notices.sql",
 	"060_rollback_targeted_waits.sql",
-	"061_config_busy_windows.sql",
+	"063_config_busy_windows.sql",
 }
 
 const Version = 61

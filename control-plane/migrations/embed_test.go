@@ -53,7 +53,7 @@ func TestMigrationFileListMatchesEmbeddedSQL(t *testing.T) {
 		FileNames[57] != "058_config_switch_takeovers.sql" ||
 		FileNames[58] != "059_request_rollback_notices.sql" ||
 		FileNames[59] != "060_rollback_targeted_waits.sql" ||
-		FileNames[60] != "061_config_busy_windows.sql" {
+		FileNames[60] != "063_config_busy_windows.sql" {
 		t.Fatalf("unexpected migration version/list tail: %d %q", Version, FileNames[42:])
 	}
 }
