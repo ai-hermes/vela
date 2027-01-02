@@ -168,7 +168,28 @@ WHERE binding_id = $1 AND actor_uid = $2`, binding.ID, binding.ActorUID)
 	must(err)
 	echo, _, err := db.CreateRequest(ctx, binding.TenantID, echoAgent, "echo", "default", "hello")
 	must(err)
-	publish(echo)
+	echoBinding, err := db.GetAgentBinding(ctx, binding.TenantID, echoAgent)
+	must(err)
+	echoRev := createPinTestRevision(t, ctx, db, echoAgent, "echo-pin")
+	_, err = db.ActivateConfigRevision(ctx, binding.TenantID, echoAgent, echoRev.RevisionID, "test", nil)
+	must(err)
+	_, err = conn.Exec(ctx, `INSERT INTO vela.binding_config_gates (binding_id, mode, substrate_version, measured_at)
+VALUES ($1, 'verify', $2, clock_timestamp())`, echoBinding.ID, version)
+	must(err)
+	pinnedEcho, _, err := db.CreateRequest(ctx, binding.TenantID, echoAgent, "pinned-echo", "default", "hello")
+	must(err)
+	assertConfigPin(t, ctx, db, pinnedEcho.ID, echoRev)
+	if _, err := db.ClaimOptedInSharedDispatch(ctx, pinnedEcho, echoBinding, version, time.Minute); !errors.Is(err, store.ErrSharedConfigNotOptedIn) {
+		t.Fatalf("shared binding without an assignment opted into dispatch fencing: %v", err)
+	}
+	echoClaim, err := db.ClaimDispatch(ctx, pinnedEcho, echoBinding, version, time.Minute)
+	must(err)
+	if echoClaim.Epoch != -1 || echoClaim.Config == nil || echoClaim.Config.Digest != echoRev.Digest {
+		t.Fatalf("echo claim = %+v, want shared epoch and original pin", echoClaim)
+	}
+	if ok, err := db.ReleaseDispatchClaim(ctx, echoClaim); err != nil || !ok {
+		t.Fatalf("release echo claim = %t, %v", ok, err)
+	}
 	expectSubmit := func(requestID string, digest string) {
 		t.Helper()
 		select {
@@ -181,7 +202,15 @@ WHERE binding_id = $1 AND actor_uid = $2`, binding.ID, binding.ActorUID)
 			t.Fatalf("request %s did not dispatch", requestID)
 		}
 	}
+	publish(echo)
 	expectSubmit(echo.RequestID, "")
+	publish(pinnedEcho)
+	expectSubmit(pinnedEcho.RequestID, echoRev.Digest)
+	eventually(t, 5*time.Second, func() bool {
+		row, err := db.GetRequestByID(ctx, pinnedEcho.ID)
+		must(err)
+		return row.Status == "admitted" && row.DispatchAttempts == 0 && row.DispatchNextAttemptAt == nil
+	})
 	finish(true)
 	expectSubmit(old.RequestID, rev.Digest)
 	eventually(t, 5*time.Second, func() bool {

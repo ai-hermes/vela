@@ -56,6 +56,7 @@ func (s *Store) claimDispatch(ctx context.Context, request domain.Request, bindi
 		return claim, fmt.Errorf("begin dispatch claim: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	checkMountedConfig := true
 	if binding.AggregateID == "" {
 		var fenced bool
 		err := tx.QueryRow(ctx, `SELECT x.switch_phase IS NOT NULL FROM vela.actor_bindings b
@@ -66,6 +67,7 @@ WHERE b.id = $1 AND b.aggregate_id IS NULL FOR SHARE OF x`, binding.ID).Scan(&fe
 			if requireSharedOptIn {
 				return DispatchClaim{}, ErrSharedConfigNotOptedIn
 			}
+			checkMountedConfig = false
 		case err != nil:
 			return DispatchClaim{}, fmt.Errorf("lock shared assignment for dispatch: %w", err)
 		case fenced:
@@ -89,9 +91,12 @@ FOR NO KEY UPDATE`, request.TenantID, request.AgentID, binding.AggregateID, bind
 			return DispatchClaim{}, domain.ErrAggregateStateChanged
 		}
 	}
-	gate, err := readBindingConfigGate(ctx, tx, binding.ID)
-	if err != nil {
-		return DispatchClaim{}, fmt.Errorf("read dispatch config gate: %w", err)
+	var gate domain.BindingConfigGate
+	if checkMountedConfig {
+		gate, err = readBindingConfigGate(ctx, tx, binding.ID)
+		if err != nil {
+			return DispatchClaim{}, fmt.Errorf("read dispatch config gate: %w", err)
+		}
 	}
 	claim.Config, err = readRequestConfigPin(ctx, tx, request.ID)
 	if err != nil {
