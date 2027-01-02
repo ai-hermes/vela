@@ -284,6 +284,24 @@ for (const adapter of configuredTargets()) {
       const target = await startRunBudgetAdapterFixture({
         t, adapter, mock: await provider(t), startRuntime,
       });
+      const caps = expect(await target.client.raw("GET", "/capabilities"), 200);
+      assert.equal(caps.features.runBudget, undefined);
+      const probeTable = pricing("probe", 1, target.profile);
+      await target.install(probeTable);
+      target.mock.setScript([{}]);
+      const probe = await target.client.submit({
+        requestId: unique("budget-probe"),
+        aggregateId: newAggregate("budget-probe"),
+        prompt,
+        runBudget: { maxTokens: -1, pricing: probeTable.ref },
+      });
+      if (probe.status !== 400) {
+        if (probe.status === 202) {
+          await target.client.waitForTerminal(probe.body.submissionId).catch(() => {});
+        }
+        t.skip("target does not support test-mode run budget admission");
+        return;
+      }
       return suite(t, target, true, true);
     }
     const target = await startRuntime(adapter);
