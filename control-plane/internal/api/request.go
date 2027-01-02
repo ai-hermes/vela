@@ -43,7 +43,8 @@ type requestResponse struct {
 	CreatedAt         time.Time              `json:"createdAt"`
 	UpdatedAt         time.Time              `json:"updatedAt"`
 
-	Cancellation *domain.RequestCancellation `json:"cancellation,omitempty"`
+	Cancellation    *domain.RequestCancellation `json:"cancellation,omitempty"`
+	RollbackNotices []domain.RollbackNotice     `json:"rollbackNotices,omitempty"`
 }
 
 type requestProducedArtifactsStore interface {
@@ -143,6 +144,9 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 		Artifacts: request.Artifacts, CallbackURL: request.CallbackURL,
 		CreatedAt: request.CreatedAt, UpdatedAt: request.UpdatedAt,
 	}
+	if includePendingInputs && len(request.RollbackNotices) > 0 {
+		response.RollbackNotices = append([]domain.RollbackNotice(nil), request.RollbackNotices...)
+	}
 	if includePendingInputs && len(request.PendingInputs) > 0 {
 		response.PendingInputs = make([]pendingInputResponse, 0, len(request.PendingInputs))
 		for _, item := range request.PendingInputs {
@@ -194,6 +198,9 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 			}
 		case "unknown_submission":
 			failure.Kind = "unknown_submission"
+			if parsed.Reason == domain.RollbackReasonSnapshot {
+				failure.Reason = parsed.Reason
+			}
 		default:
 			if parsed.Reason != "" {
 				failure.Reason = parsed.Reason

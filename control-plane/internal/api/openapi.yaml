@@ -736,10 +736,12 @@ paths:
       description: |
         `Accept: text/event-stream`. Shares the tenant rate-limit bucket used
         for the initial request; once established the stream is not further
-        rate limited. Emits `event: request` (Request JSON snapshots, terminal
-        frame authoritative) and `event: progress` (full Progress snapshots),
-        plus `: keepalive` comments. Supports `Last-Event-ID`. Stream ends on
-        `completed`/`failed` or when credentials/session are revoked.
+        rate limited. Emits `event: request` (Request JSON snapshots, including
+        non-empty `rollbackNotices`, terminal frame authoritative) and
+        `event: progress` (full Progress snapshots), plus `: keepalive`
+        comments. Supports `Last-Event-ID`. Stream ends on `completed`/`failed`
+        or when credentials/session are revoked; notices appended after the
+        terminal frame are available from `GET /v1/requests/{id}`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -3589,6 +3591,16 @@ components:
             `{"toolCalls":"complete","artifacts":"none"}`. Present on request
             detail and SSE request frames after settlement. Harvest failure
             never changes the terminal status.
+        rollbackNotices:
+          type: array
+          description: |
+            Control-plane rollback notices from a guarded Revert. Present
+            only on `GET /v1/requests/{id}` and SSE `event: request` frames
+            when non-empty; omitted from list items and callbacks. Appending a
+            notice advances `updatedAt` and remains readable from detail after
+            the request is terminal.
+          items:
+            $ref: '#/components/schemas/RollbackNotice'
         createdAt:
           type: string
           format: date-time
@@ -3649,6 +3661,37 @@ components:
           enum: [unanswered, unknown_submission, actor_failed]
         reason:
           type: string
+          description: |
+            Optional failure reason. `unknown_submission` carries
+            `snapshot_rollback` when a snapshot Revert confirmed the loss.
+    RollbackNotice:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      description: |
+        One tenant-visible rollback notice with only applicable identity
+        fields; audit-only binding, request and Revert epoch values are
+        never exposed.
+      properties:
+        receiptId:
+          type: string
+          format: uuid
+          description: Original input receipt id when a receipt is affected.
+        waitId:
+          type: string
+          format: uuid
+          description: Original wait id when a targeted wait is affected.
+        createdSubmissionId:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Original created submission id when a child submission is affected.
+        reason:
+          type: string
+          enum: [workspace_rollback, snapshot_rollback]
+          description: |
+            `workspace_rollback` reports workspace rollback;
+            `snapshot_rollback` identifies state lost with the restored snapshot.
     Progress:
       type: object
       description: "Full snapshot sent as `event: progress` data."

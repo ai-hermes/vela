@@ -631,6 +631,10 @@ func (a API) get(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
 		return
 	}
+	if err := a.attachRollbackNotices(c.Request.Context(), &request); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+		return
+	}
 	response := presentRequestOptions(request, true, true)
 	if a.Artifacts != nil {
 		imported, err := a.Artifacts.ListRequestArtifacts(c.Request.Context(), request.TenantID, request.ID)
@@ -672,6 +676,10 @@ func (a API) events(c *gin.Context) {
 		return
 	}
 	if err := a.attachWaitView(c.Request.Context(), &request); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+		return
+	}
+	if err := a.attachRollbackNotices(c.Request.Context(), &request); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
 		return
 	}
@@ -750,6 +758,13 @@ func (a API) events(c *gin.Context) {
 			// retry on the next tick with the previous version preserved.
 			if a.Logger != nil {
 				a.Logger.Warn("refresh SSE wait view", "request_id", id, "error", err)
+			}
+			return false
+		}
+		if err := a.attachRollbackNotices(c.Request.Context(), &next); err != nil {
+			// Retry on the next tick with the previous version preserved.
+			if a.Logger != nil {
+				a.Logger.Warn("refresh SSE rollback notices", "request_id", id, "error", err)
 			}
 			return false
 		}
