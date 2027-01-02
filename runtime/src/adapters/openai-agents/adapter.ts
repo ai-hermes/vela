@@ -3157,6 +3157,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
         const digest = inputDigest(target, request.kind, request.payload);
         if (options.beforeInputCommit) await options.beforeInputCommit(submissionId);
+        let appliedBudget: { pendingId: string; message?: string } | undefined;
         for (let attempt = 0; attempt < 64; attempt += 1) {
           const current = await readCheckpointCompat(store, record);
           if (
@@ -3186,17 +3187,60 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           }
           let budgetResumeMessage: string | undefined;
           if (pending.kind === "budget") {
-            const gate = await gateForRecord(record);
-            if (!gate) throw new BadRequestError("budget pending is not open");
-            const payload = isPlainObject(request.payload) ? request.payload : {};
-            const budgetDecision = request.kind === "approve"
-              ? { kind: "approve" as const, arguments: isPlainObject(payload.arguments) ? payload.arguments as RunBudgetLimits : {} }
-              : request.kind === "reject"
-                ? { kind: "reject" as const }
-                : { kind: "error" as const, code: typeof payload.code === "string" ? payload.code : "" };
-            const resolution = await gate.resolvePending(pending.id, budgetDecision);
-            if (!resolution) throw new BadRequestError("invalid budget decision");
-            budgetResumeMessage = resolution.message;
+            if (appliedBudget?.pendingId === pending.id) {
+              budgetResumeMessage = appliedBudget.message;
+            } else {
+              const gate = await gateForRecord(record);
+              if (!gate) throw new BadRequestError("budget pending is not open");
+              const payload = isPlainObject(request.payload) ? request.payload : {};
+              const budgetDecision = request.kind === "approve"
+                ? { kind: "approve" as const, arguments: isPlainObject(payload.arguments) ? payload.arguments as RunBudgetLimits : {} }
+                : request.kind === "reject"
+                  ? { kind: "reject" as const }
+                  : { kind: "error" as const, code: typeof payload.code === "string" ? payload.code : "" };
+              let resolution = await gate.resolvePending(pending.id, budgetDecision);
+              if (!resolution) {
+                const view = gate.view;
+                const match = /^budget-(\d+)$/.exec(pending.id);
+                const pendingGeneration = match === null ? undefined : Number(match[1]);
+                let persisted: "approve" | "negative" | undefined;
+                if (pendingGeneration !== undefined && view.pending?.id !== pending.id) {
+                  if (view.generation > pendingGeneration) persisted = "approve";
+                  else if (view.generation === pendingGeneration && view.pending === undefined) persisted = "negative";
+                }
+                if (persisted === undefined) throw new BadRequestError("invalid budget decision");
+                const requested = request.kind === "approve" ? "approve" : "negative";
+                if (requested !== persisted) {
+                  throw new AdapterHttpError(409, "input conflicts with persisted budget decision");
+                }
+                if (request.kind === "approve") {
+                  const current = isPlainObject(pending.arguments.current) ? pending.arguments.current : {};
+                  const requestedArgs = isPlainObject(payload.arguments) ? payload.arguments : {};
+                  const expected: RunBudgetLimits = {};
+                  for (const key of ["maxTokens", "maxCostNanoUsd"] as const) {
+                    const value = Object.hasOwn(requestedArgs, key) ? requestedArgs[key] : current[key];
+                    if (typeof value === "number") expected[key] = value;
+                  }
+                  if (
+                    view.limits.maxTokens !== expected.maxTokens
+                    || view.limits.maxCostNanoUsd !== expected.maxCostNanoUsd
+                  ) {
+                    throw new AdapterHttpError(409, "input conflicts with persisted budget decision");
+                  }
+                  resolution = { pendingId: pending.id };
+                } else {
+                  const code = typeof payload.code === "string" ? payload.code : "";
+                  resolution = {
+                    pendingId: pending.id,
+                    message: request.kind === "reject"
+                      ? "Budget approval was rejected."
+                      : code === "expired" ? "Budget approval expired." : "Budget approval failed.",
+                  };
+                }
+              }
+              appliedBudget = { pendingId: pending.id, message: resolution.message };
+              budgetResumeMessage = resolution.message;
+            }
           }
           if (pending.kind === "subagent_call" && pending.budgetReservation !== undefined) {
             const gate = await gateForRecord(record);
