@@ -25,9 +25,12 @@ type lifecycleFake struct {
 	workerErr    error
 	revert       *pb.RevertActorRequest_Options
 	reverted     *pb.Actor
+	actorReads   int
+	workerReads  int
 }
 
 func (f *lifecycleFake) GetActor(context.Context, *pb.GetActorRequest, ...grpc.CallOption) (*pb.Actor, error) {
+	f.actorReads++
 	if len(f.reads) > 0 {
 		actor := f.reads[0]
 		f.reads = f.reads[1:]
@@ -56,6 +59,7 @@ func (f *lifecycleFake) UpdateActor(_ context.Context, req *pb.UpdateActorReques
 	return result, nil
 }
 func (f *lifecycleFake) GetWorker(context.Context, *pb.GetWorkerRequest, ...grpc.CallOption) (*pb.Worker, error) {
+	f.workerReads++
 	return &pb.Worker{}, f.workerErr
 }
 func (f *lifecycleFake) RevertActor(_ context.Context, req *pb.RevertActorRequest, _ ...grpc.CallOption) (*pb.RevertActorResponse, error) {
@@ -224,5 +228,31 @@ func TestRevertActorGuard(t *testing.T) {
 	fake.reverted.Status.Snapshots[0].Uuid = "unexpected-snapshot"
 	if _, id, err := client.RevertActor(ctx, "space", "actor", guard); !errors.Is(err, ErrActorPrecondition) || fake.revert == nil || id != "" {
 		t.Fatalf("unexpected restored snapshot accepted: %q, %v", id, err)
+	}
+}
+
+func TestRevertStopsAtEachLostLeaseCheck(t *testing.T) {
+	for i, stage := range []string{"read Actor", "read worker", "revert"} {
+		t.Run(stage, func(t *testing.T) {
+			current := switchActor()
+			current.Status.State = pb.ActorState_ACTOR_STATE_CRASHED
+			fake := &lifecycleFake{actor: current, workerErr: status.Error(codes.NotFound, "worker gone")}
+			client := &Client{rpc: fake}
+			leaseLost := errors.New("lease lost")
+			checks := 0
+			guard := RevertGuard{Supported: true, UID: "uid", OriginalWorker: "old-worker", CheckLease: func(context.Context) error {
+				checks++
+				if checks == i+1 {
+					return leaseLost
+				}
+				return nil
+			}}
+			if _, _, err := client.RevertActor(context.Background(), "space", "actor", guard); !errors.Is(err, leaseLost) {
+				t.Fatalf("RevertActor error = %v, want lost lease", err)
+			}
+			if fake.actorReads != min(i, 1) || fake.workerReads != max(i-1, 0) || fake.revert != nil {
+				t.Fatalf("RPCs after lease loss: actor reads=%d, worker reads=%d, revert=%v", fake.actorReads, fake.workerReads, fake.revert)
+			}
+		})
 	}
 }

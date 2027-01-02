@@ -24,6 +24,9 @@ func (c *Client) RevertActor(ctx context.Context, space, name string, guard Reve
 		return Actor{}, "", fmt.Errorf("%w: guarded Revert needs platform support, original worker and recovery lease", ErrActorPrecondition)
 	}
 	ref := &pb.ObjectRef{Atespace: space, Name: name}
+	if err := guard.CheckLease(ctx); err != nil {
+		return Actor{}, "", fmt.Errorf("revalidate recovery lease before reading Actor: %w", err)
+	}
 	current, err := c.readGuardedActor(ctx, ref, guard.UID)
 	if err != nil {
 		return Actor{}, "", err
@@ -34,6 +37,9 @@ func (c *Client) RevertActor(ctx context.Context, space, name string, guard Reve
 	snapshot := latestSnapshot(current, true)
 	if !usableSnapshot(snapshot) {
 		return Actor{}, "", fmt.Errorf("%w: no completed durable snapshot to revert to", ErrActorPrecondition)
+	}
+	if err := guard.CheckLease(ctx); err != nil {
+		return Actor{}, "", fmt.Errorf("revalidate recovery lease before reading original worker: %w", err)
 	}
 	_, err = c.rpc.GetWorker(ctx, &pb.GetWorkerRequest{Worker: &pb.ObjectRef{Name: guard.OriginalWorker}})
 	if err == nil {
