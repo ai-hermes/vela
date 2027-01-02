@@ -209,3 +209,88 @@ test("budget rejection written before checkpoint CAS resumes with the synthetic 
   assert.equal(terminal.error, "budget_exhausted");
   assert.equal(mock.calls.length, 0);
 });
+
+test("approve persisted before checkpoint CAS rejects a reject or error retry with 409", async (t) => {
+  const { adapter, mock, pricing, root } = await setup(t, () => ({ text: "unexpected" }));
+  const { submissionId } = await adapter.submit("budget-crash-approve-conflict", "run", "default", undefined, {}, {
+    maxTokens: 1,
+    ceiling: { maxTokens: 100000 },
+    minOutputTokens: 1,
+    onExhausted: "pending",
+    pricing,
+  });
+  const waiting = await waitPending(adapter, submissionId, "budget");
+  const pendingId = await simulateBudgetWriteBeforeCrash(root, submissionId, {
+    kind: "approve",
+    arguments: { maxTokens: 100000 },
+  });
+  await assert.rejects(
+    adapter.input(submissionId, {
+      idempotencyKey: "retry-reject-after-approve", kind: "reject", target: pendingId, payload: {},
+    }),
+    { status: 409 },
+  );
+  await assert.rejects(
+    adapter.input(submissionId, {
+      idempotencyKey: "retry-error-after-approve", kind: "error", target: pendingId,
+      payload: { code: "expired", message: "expired" },
+    }),
+    { status: 409 },
+  );
+  const still = await adapter.status(submissionId);
+  assert.equal(still.status, "interrupted");
+  assert.equal(still.pendingInputs?.[0]?.id, waiting.pendingInputs?.[0]?.id);
+  assert.equal(mock.calls.length, 0);
+});
+
+test("reject persisted before checkpoint CAS rejects an approve retry with 409", async (t) => {
+  const { adapter, mock, pricing, root } = await setup(t, () => ({ text: "unexpected" }));
+  const { submissionId } = await adapter.submit("budget-crash-reject-conflict", "run", "default", undefined, {}, {
+    maxTokens: 1,
+    ceiling: { maxTokens: 100000 },
+    minOutputTokens: 1,
+    onExhausted: "pending",
+    pricing,
+  });
+  await waitPending(adapter, submissionId, "budget");
+  const pendingId = await simulateBudgetWriteBeforeCrash(root, submissionId, { kind: "reject" });
+  await assert.rejects(
+    adapter.input(submissionId, {
+      idempotencyKey: "retry-approve-after-reject",
+      kind: "approve",
+      target: pendingId,
+      payload: { arguments: { maxTokens: 100000 } },
+    }),
+    { status: 409 },
+  );
+  const still = await adapter.status(submissionId);
+  assert.equal(still.status, "interrupted");
+  assert.equal(mock.calls.length, 0);
+});
+
+test("approve persisted before checkpoint CAS rejects an approve retry with different arguments", async (t) => {
+  const { adapter, mock, pricing, root } = await setup(t, () => ({ text: "unexpected" }));
+  const { submissionId } = await adapter.submit("budget-crash-approve-args", "run", "default", undefined, {}, {
+    maxTokens: 1,
+    ceiling: { maxTokens: 100000 },
+    minOutputTokens: 1,
+    onExhausted: "pending",
+    pricing,
+  });
+  await waitPending(adapter, submissionId, "budget");
+  const pendingId = await simulateBudgetWriteBeforeCrash(root, submissionId, {
+    kind: "approve",
+    arguments: { maxTokens: 50000 },
+  });
+  await assert.rejects(
+    adapter.input(submissionId, {
+      idempotencyKey: "retry-approve-different-args",
+      kind: "approve",
+      target: pendingId,
+      payload: { arguments: { maxTokens: 60000 } },
+    }),
+    { status: 409 },
+  );
+  assert.equal((await adapter.status(submissionId)).status, "interrupted");
+  assert.equal(mock.calls.length, 0);
+});
