@@ -98,10 +98,9 @@ test(
     const caps = await runtime.client.raw("GET", "/capabilities");
     assert.equal(caps.status, 200, caps.text);
     const { features } = assertCapabilities(caps.body, runtime.harness);
-    if (features.configRevision !== "verify") {
-      t.skip(`runtime does not advertise configRevision: verify (got ${features.configRevision})`);
-      return;
-    }
+    // This local test forces VELA_LANGGRAPH_CONFIG_REVISION=verify: if the runtime
+    // falls back to echo the regression must fail loudly, never skip.
+    assert.equal(features.configRevision, "verify", "verify env must advertise configRevision: verify");
 
     const original = await mount.write("rev_restart", { prompt: "跨进程恢复" });
     const request = submission("configrestart", original.ref);
@@ -168,10 +167,9 @@ test(
     const caps = await runtime.client.raw("GET", "/capabilities");
     assert.equal(caps.status, 200, caps.text);
     const { features } = assertCapabilities(caps.body, runtime.harness);
-    if (features.configRevision !== "verify") {
-      t.skip(`runtime does not advertise configRevision: verify (got ${features.configRevision})`);
-      return;
-    }
+    // This local test forces VELA_LANGGRAPH_CONFIG_REVISION=verify: if the runtime
+    // falls back to echo the regression must fail loudly, never skip.
+    assert.equal(features.configRevision, "verify", "verify env must advertise configRevision: verify");
 
     const original = await mount.write("rev_restart", { prompt: "跨进程恢复" });
     const request = submission("configrestart", original.ref);
