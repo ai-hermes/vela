@@ -21,6 +21,17 @@ import { createMockModelServer } from "./mock-model.mjs";
 
 export const ADAPTERS = ["pi-durable", "openai-agents"];
 export const SPAWNABLE_ADAPTERS = ["pi-durable", "openai-agents", "langgraph"];
+export const CONFIG_REVISION_ENV = Object.freeze({
+  "pi-durable": "VELA_PI_CONFIG_REVISION",
+  "openai-agents": "VELA_OPENAI_CONFIG_REVISION",
+  langgraph: "VELA_LANGGRAPH_CONFIG_REVISION",
+});
+const TRUTHY = new Set(["1", "true", "yes", "on"]);
+
+/** Explicit opt-in full verify TCK run (`TCK_CONFIG_REVISION_VERIFY=1`). */
+function fullVerifyRequested() {
+  return TRUTHY.has((process.env.TCK_CONFIG_REVISION_VERIFY ?? "").trim().toLowerCase());
+}
 export const DEFAULT_DATABASE_URL = "postgresql://vela:local-vela-only@127.0.0.1:55439/vela";
 export const TCK_TENANT_ID = "tck";
 
@@ -128,6 +139,9 @@ function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl,
     env.VELA_STATE_DIR = stateDir;
     if (adapter === "openai-agents") env.VELA_LLM_API = "chat_completions";
   }
+  // Only the selected adapter's config revision variable is mapped; ambient VELA_* stays stripped.
+  const configRevisionEnv = CONFIG_REVISION_ENV[adapter];
+  if (configRevisionEnv && fullVerifyRequested()) env[configRevisionEnv] = "verify";
   for (const [key, value] of Object.entries(overrides ?? {})) {
     if (value === undefined) delete env[key];
     else env[key] = String(value);

@@ -95,7 +95,22 @@ the external-target mode. LangGraph needs the pinned optional deps
 `langchain-core==1.9.6`, `langchain-openai==1.8.11`).
 
 Each spawned runtime receives `VELA_TENANT_ID=tck` and a `VELA_AGENT_ID` unique
-to the test process and stable across its restarts. The tool-idempotency test
+to the test process and stable across its restarts.
+
+**Full `verify` run — `TCK_CONFIG_REVISION_VERIFY=1`.** Set it to opt the whole
+spawned suite into `configRevision:"verify"` (P8): each built-in adapter is
+mapped to its own variable (`pi-durable` → `VELA_PI_CONFIG_REVISION`,
+`openai-agents` → `VELA_OPENAI_CONFIG_REVISION`, `langgraph` →
+`VELA_LANGGRAPH_CONFIG_REVISION`), so the switch works for any subset chosen by
+`TCK_ADAPTERS` / `TCK_INCLUDE_LANGGRAPH`. The mapped variable is part of the
+spawned child env and therefore survives `restart()` (sub-process restarts keep
+verifying). Ambient `VELA_*` / AgentGateway vars stay stripped — only the selected
+adapter's variable is set. Semantics that are preserved: the default run (switch
+unset) stays `echo`; a per-target `env` override that explicitly requests `echo`
+wins over the switch; external targets (`TCK_TARGET_URL`) are never modified
+because they are not spawned. Per-test opt-ins (`TCK_TOOL_POLICY_VERIFY`,
+`TCK_TOOL_CALL_POLICY_VERIFY`, `TCK_RUN_BUDGET_VERIFY`, the config-verify and
+config-unreadable files) are unchanged and compose with the switch. The tool-idempotency test
 checks that each bundled adapter emits a single startup warning if identity
 is missing. It also verifies the key on a real Pi MCP request over loopback
 HTTPS. That fixture uses `openssl` to generate a temporary certificate.
@@ -155,6 +170,14 @@ node --test --test-concurrency=1 tck/test/*.test.mjs
 Override the database with `TCK_DATABASE_URL` (and optionally a fixed `TCK_SCHEMA`; by default each
 run uses an isolated `tck_<random>` schema). `pi-durable` uses PostgreSQL while `openai-agents`
 uses its temp state directory; both adapters are exercised sequentially inside each test file.
+
+Full `configRevision:"verify"` run (all three built-in adapters, opt-in):
+
+```sh
+TCK_CONFIG_REVISION_VERIFY=1 \
+TCK_INCLUDE_LANGGRAPH=1 TCK_PYTHON=python3 \
+node --test --test-concurrency=1 tck/test/*.test.mjs
+```
 
 For the Python LangGraph adapter (no PostgreSQL / runtime build needed):
 
