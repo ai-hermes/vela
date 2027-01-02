@@ -1143,10 +1143,8 @@ B3 在 `vela.ready_skill_license_basis` 中保存 ready 层的许可依据，`ba
 丢失层后的重建都不能复用历史例外。回填不得用 `created_at` 推断许可。
 
 ### 8.1 在用 ready 层盘点（启用前执行）
-
-1. 保持 `CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED=false`，先确认数据库已应用
-   migration 060，并列出 active/in-flight 引用的 ready 层（与后台保留 pin 规则一致）：
-
+1. 保持 `CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED=false`，确认已应用 migration
+   061，列出 active/in-flight 引用的 ready 层（与后台保留 pin 规则一致）：
 ```sql
 WITH in_use AS (
     SELECT r.tenant_id, r.agent_id, r.revision_id, r.digest AS config_digest
@@ -1170,27 +1168,22 @@ JOIN vela.config_bundles b
 WHERE b.status = 'ready'
 ORDER BY 1, 2, 3;
 ```
-
 2. 盘点 active/draft/pending_approval revision 与 skill 引用，与
    `CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS` 中的 #275 无注解精确审批条目比对，形成待重新标注/
    重新发布清单：
-
 ```sql
 SELECT tenant_id, agent_id, revision_id, status, digest, config->'skills' AS skills
 FROM vela.agent_config_revisions
 WHERE status IN ('active', 'draft', 'pending_approval')
 ORDER BY tenant_id, agent_id, revision_id;
 ```
-
-3. 逐条核对审批证据：完整 OCI 引用与选中 leaf digest、适用租户范围、授权依据和责任人。
-   证据不足的行不导入，保留现有运行路径并先完成重新标注。
+3. 逐条核对审批证据（完整 OCI 引用与选中 leaf digest、租户范围、授权依据、责任人）；证据不足的
+   行不导入，先完成重新标注。
 
 ### 8.2 受控回填与启用步骤
-
-1. 将 8.1 盘点结果与审批证据逐行复核后，在单事务中以显式值导入历史依据（`ON CONFLICT DO
-   NOTHING` 保持幂等）。只导入 `config_bundles.status='ready'` 且 `manifest_digest` 与盘点一致的
-   行，禁止用 `created_at` 推断：
-
+1. 将 8.1 结果与审批证据逐行复核后，在单事务中以显式值导入历史依据（`ON CONFLICT DO NOTHING`
+   幂等）。只导入 `config_bundles.status='ready'` 且 `manifest_digest` 与盘点一致的行，禁止用
+   `created_at` 推断：
 ```sql
 BEGIN;
 INSERT INTO vela.ready_skill_license_basis
@@ -1200,9 +1193,7 @@ VALUES
      '<content_key>', 'sha256:<64hex>', 'historical_approval');
 COMMIT;
 ```
-
 2. 验证回填：
-
 ```sql
 SELECT basis_source, count(*) FROM vela.ready_skill_license_basis GROUP BY 1;
 SELECT basis.tenant_id, basis.agent_id, basis.revision_id
@@ -1212,15 +1203,33 @@ LEFT JOIN vela.config_bundles b
  AND b.content_key = basis.content_key AND b.manifest_digest = basis.manifest_digest
 WHERE b.status IS DISTINCT FROM 'ready';
 ```
-
-确认第二条查询为空；重新执行 8.1 盘点并对 `ready_skill_license_basis` 做 LEFT JOIN，确认每条在用
-ready 引用都有且仅有一条依据记录。
-
+确认第二条查询为空；重新执行 8.1 并对 `ready_skill_license_basis` 做 LEFT JOIN，确认每条在用
+ready 引用有且仅有一条依据记录。
 3. 全部副本升级到带 B3 的版本且回填验证通过后，再在所有发布者上启用
    `CONTROL_CONFIG_BUNDLE_SKILL_LICENSE_ENFORCEMENT_ENABLED=true`（滚动升级期间先完成全部副本
-   切换）。此后成功授权的发布/激活会写入 `policy_decision` 记录。
+   切换）。此后成功授权的发布/激活写入 `policy_decision` 记录。
 4. 发布方为旧包追加 OCI 注解（`org.opencontainers.image.licenses` 与
    `io.vela.skill.redistributable:"true"`），校验 `LICENSE`/`NOTICE` 与归属信息，以新 OCI digest
-   创建新 revision（config digest 随之变化），按正常审批和激活切换；迁移完成后删除对应的
+   创建新 revision（config digest 随之变化），按正常审批和激活切换；迁移完成后删除对应
    `historical_approval` 条目。短期无法更新的包保留经核对的精确审批条目，换仓库或 digest 重新
    审批，旧 digest 按既有保留规则退出挂载。
+
+### 8.3 撤销信任来源（行为变更 vs #381）
+启用后，已授权发布/激活写入的 `policy_decision`/`historical_approval` 依据会让存量 ready 层
+继续被后台服务；仅从 `CONTROL_CONFIG_BUNDLE_TRUSTED_SKILL_REPOSITORIES` 或
+`CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS` 移除条目不会停止已挂载的层（#381 每次 reconcile 都重查，
+B3 不再）。撤销一个 `registry/repository` 时，必须在移除配置的同时删除匹配的许可依据记录：
+```sql
+BEGIN;
+DELETE FROM vela.ready_skill_license_basis b
+USING vela.agent_config_revisions r
+WHERE r.tenant_id = b.tenant_id AND r.agent_id = b.agent_id
+  AND r.revision_id = b.revision_id
+  AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(r.config->'skills') s
+    WHERE split_part(s->>'image', '@', 1) = '<removed registry/repository>'
+  );
+COMMIT;
+```
+删除后该引用的 ready 层不再走快路，下次发布/激活按当前策略重新校验（`config_bundle_skill_license_test.go`
+的 ready 快路删除步骤即本节的撤销操作）。
