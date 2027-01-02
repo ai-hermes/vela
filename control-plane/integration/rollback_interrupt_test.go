@@ -19,6 +19,7 @@ import (
 // write, response loss, and expired-lease takeover.
 type faultRevertAte struct {
 	*fakeDedicatedAte
+	stub        *phase2ActorStub
 	mu          sync.Mutex
 	resumeHook  func(call int) error
 	revertHook  func(atespace, name string, guard ateapi.RevertGuard) (ateapi.Actor, string, error)
@@ -27,16 +28,31 @@ type faultRevertAte struct {
 	guards      []ateapi.RevertGuard
 }
 
+func newFaultRevertAte(env *phase2Env) *faultRevertAte {
+	return &faultRevertAte{fakeDedicatedAte: env.ate, stub: env.actorStub}
+}
+
 func (a *faultRevertAte) RevertActor(ctx context.Context, atespace, name string, guard ateapi.RevertGuard) (ateapi.Actor, string, error) {
 	a.mu.Lock()
 	a.revertCalls++
 	hook := a.revertHook
 	a.guards = append(a.guards, guard)
 	a.mu.Unlock()
+	var (
+		actor    ateapi.Actor
+		snapshot string
+		err      error
+	)
 	if hook != nil {
-		return hook(atespace, name, guard)
+		actor, snapshot, err = hook(atespace, name, guard)
+	} else {
+		actor, snapshot, err = a.platformRevert(ctx, atespace, name, guard)
 	}
-	return a.platformRevert(ctx, atespace, name, guard)
+	if uid, state, ok := a.fakeDedicatedAte.actorState(name); ok && state == "ACTOR_STATE_SUSPENDED" &&
+		uid == guard.UID && a.stub != nil {
+		a.stub.setActorSuspended(true)
+	}
+	return actor, snapshot, err
 }
 
 // platformRevert mirrors the guarded platform revert: revalidate the recovery
@@ -65,7 +81,11 @@ func (a *faultRevertAte) ResumeActor(ctx context.Context, atespace, name string)
 			return ateapi.Actor{}, false, err
 		}
 	}
-	return a.fakeDedicatedAte.ResumeActor(ctx, atespace, name)
+	actor, resumed, err := a.fakeDedicatedAte.ResumeActor(ctx, atespace, name)
+	if err == nil && a.stub != nil {
+		a.stub.setActorSuspended(false)
+	}
+	return actor, resumed, err
 }
 
 func rejectRevert(atespace, name string, guard ateapi.RevertGuard) (ateapi.Actor, string, error) {
@@ -141,6 +161,9 @@ func assertTakeoverCheckedOldReferences(t *testing.T, env *phase2Env, agent doma
 	if submits := submitCallCount(env); submits != 0 {
 		t.Fatalf("takeover sent %d POST /submissions before rollback verification", submits)
 	}
+	if posts := env.actorStub.postBeforeQueryCount(); posts != 0 {
+		t.Fatalf("takeover sent %d POST /submissions before any rollback GET", posts)
+	}
 }
 
 // TestRevertInterruptionBeforeEpochPersistMissesOldReferences covers the window
@@ -177,7 +200,7 @@ func TestRevertInterruptionBeforeEpochPersistMissesOldReferences(t *testing.T) {
 
 			opCtx, cancelOp := context.WithCancel(ctx)
 			defer cancelOp()
-			ate := &faultRevertAte{fakeDedicatedAte: env.ate}
+			ate := newFaultRevertAte(env)
 			ate.resumeHook = func(call int) error {
 				if call == 1 {
 					return errors.New("resume crashed")

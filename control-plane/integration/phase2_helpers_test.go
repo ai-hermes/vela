@@ -208,6 +208,8 @@ type phase2ActorStub struct {
 	queryCalls    int
 	queryStatus   int
 	submitCalls   int
+	postBeforeGet int
+	suspended     bool
 	toolCalls     int
 	toolPages     map[int64]actor.ToolCallPage
 	events        []string
@@ -287,6 +289,20 @@ func (s *phase2ActorStub) setQueryStatus(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.queryStatus = status
+}
+
+// setActorSuspended models a suspended Actor whose runtime cannot be read or
+// written until ResumeActor brings it back.
+func (s *phase2ActorStub) setActorSuspended(suspended bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.suspended = suspended
+}
+
+func (s *phase2ActorStub) postBeforeQueryCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.postBeforeGet
 }
 
 func (s *phase2ActorStub) prepareCount() int {
@@ -405,6 +421,9 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Lock()
 		s.submitCalls++
+		if s.queryCalls == 0 {
+			s.postBeforeGet++
+		}
 		for id, sub := range s.submissions {
 			if sub.requestID == input.RequestID && sub.tenantID == input.TenantID && sub.agentID == input.AgentID {
 				s.mu.Unlock()
@@ -437,6 +456,12 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		id := parseSubmissionID(idText)
 		s.mu.Lock()
 		s.queryCalls++
+		if s.suspended {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"actor is suspended"}`)
+			return
+		}
 		if s.queryStatus != 0 {
 			status := s.queryStatus
 			s.mu.Unlock()

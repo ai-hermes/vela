@@ -80,7 +80,10 @@ SET state = 'active',
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'suspended' AND active_binding_id = sqlc.arg(active_binding_id)::uuid AND lease_owner = sqlc.arg(lease_owner)::text
-  AND config_fence_epoch = sqlc.arg(config_fence_epoch)::bigint AND lease_expires_at > clock_timestamp();
+  AND config_fence_epoch = sqlc.arg(config_fence_epoch)::bigint AND lease_expires_at > clock_timestamp()
+  AND NOT EXISTS (SELECT FROM vela.binding_rollback_states st
+    WHERE st.binding_id = sqlc.arg(active_binding_id)::uuid
+      AND (st.revert_pending OR st.revert_epoch > st.reconciled_epoch));
 
 -- name: FailAggregateResume :execrows
 UPDATE vela.aggregate_bindings

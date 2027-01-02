@@ -57,13 +57,26 @@ func (p *Provisioner) guardedRevert(ctx context.Context, ateClient AteAPI, profi
 	// so an interrupted Revert (process halt, lost response, expired lease) is
 	// completed by the next takeover instead of reopening dispatch with
 	// unverified references.
-	if err := s.SetRevertPending(ctx, lease, binding.ID, true); err != nil {
+	previousPending, err := s.MarkRevertPending(ctx, lease, binding.ID)
+	if err != nil {
 		return "", false, err
 	}
 	_, snapshotID, err := client.RevertActor(ctx, binding.Atespace, binding.ActorName, ateapi.RevertGuard{
 		Supported: true, UID: binding.ActorUID, OriginalWorker: worker, CheckLease: check,
 	})
+	if errors.Is(err, ateapi.ErrRevertResultUnknown) {
+		// The RPC may have applied remotely but the response could not be
+		// verified. Keep the marker and fence for a takeover to reconcile.
+		return "", false, fmt.Errorf("guarded revert: %w", err)
+	}
 	if errors.Is(err, ateapi.ErrActorPrecondition) {
+		if previousPending {
+			// A previous Revert attempt already has an unknown outcome; a
+			// rejected retry must not erase the pending marker or fence.
+			p.logger().Warn("guarded revert retry rejected while previous result is unknown; keeping pending marker",
+				"binding_id", binding.ID, "error", err)
+			return "", false, fmt.Errorf("guarded revert retry rejected with unknown previous result: %w", err)
+		}
 		p.logger().Warn("guarded revert rejected; using normal failure recovery", "binding_id", binding.ID, "error", err)
 		if clearErr := s.SetRevertPending(ctx, lease, binding.ID, false); clearErr != nil {
 			return "", false, clearErr

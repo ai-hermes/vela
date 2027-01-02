@@ -80,6 +80,37 @@ FROM vela.binding_rollback_states WHERE binding_id = $1`, bindingID).Scan(&worke
 	return record, nil
 }
 
+// MarkRevertPending records that a guarded Revert RPC is about to be issued and
+// returns whether a previous unknown result was already marked. Callers must not
+// clear an earlier unknown result merely because a retry guard rejected.
+func (s *Store) MarkRevertPending(ctx context.Context, lease ConfigSwitchLease, bindingID uuid.UUID) (bool, error) {
+	if bindingID == uuid.Nil || bindingID != lease.BindingID {
+		return false, errors.New("revert pending marker requires the leased binding")
+	}
+	var previous bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := lockRollbackLease(ctx, tx, lease); err != nil {
+			return err
+		}
+		err := tx.QueryRow(ctx, `SELECT revert_pending FROM vela.binding_rollback_states
+WHERE binding_id = $1 FOR UPDATE`, bindingID).Scan(&previous)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("load revert pending marker: %w", err)
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO vela.binding_rollback_states (binding_id, revert_pending)
+VALUES ($1, true) ON CONFLICT (binding_id) DO UPDATE
+SET revert_pending = true, updated_at = clock_timestamp()`, bindingID)
+		if err != nil {
+			return fmt.Errorf("set revert pending marker: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("mark revert pending marker: %w", err)
+	}
+	return previous, nil
+}
+
 // SetRevertPending records that a guarded Revert RPC is about to be issued
 // under the recovery lease. The marker survives an interrupted Revert or epoch
 // write so a later takeover completes the rollback instead of reopening
@@ -301,7 +332,10 @@ func (s *Store) FinishSuspendedRecovery(ctx context.Context, lease ConfigSwitchL
     switch_kind = NULL, switch_phase = NULL, lease_owner = NULL, lease_expires_at = NULL,
     recovery_dispatch_request_id = NULL, last_error = NULL, suspended_at = NULL,
     last_activity_at = clock_timestamp(), updated_at = clock_timestamp()
-WHERE `+switchDrainOwner+` AND a.switch_kind = 'recover'`,
+WHERE `+switchDrainOwner+` AND a.switch_kind = 'recover'
+  AND NOT EXISTS (SELECT FROM vela.binding_rollback_states st
+    WHERE st.binding_id = a.active_binding_id
+      AND (st.revert_pending OR st.revert_epoch > st.reconciled_epoch))`,
 		lease.BindingID, lease.Owner, lease.Epoch)
 	if err == nil && rows.RowsAffected() != 1 {
 		return domain.ErrAggregateStateChanged
