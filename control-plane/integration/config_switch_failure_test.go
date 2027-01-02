@@ -22,6 +22,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
+	"github.com/google/uuid"
 )
 
 func TestApplyConfigSwitchFailureExits(t *testing.T) {
@@ -104,18 +105,65 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 			image := repo + "sha256:" + strings.Repeat("a", 64)
 			template, meta, err := provision.ResolveConfigTemplate(ctx, fake, b.Atespace, base, "runtime", image, true)
 			must(err)
-			lease, err := env.db.ClaimConfigSwitch(ctx, b, plan, epoch, time.Minute, store.VerifiedConfigMount{
+			target := store.VerifiedConfigMount{
 				TemplateName: template, BaseTemplate: base, BaseUID: meta.GetUid(), BaseVersion: meta.GetVersion(),
-			})
+			}
+			lease, err := env.db.ClaimConfigSwitch(ctx, b, plan, epoch, time.Minute, target)
 			must(err)
 			p := env.provisioner
 			p.Ate = fake
 			b.ConfigGate = gate
 			probe := &configExitProbe{binding: b}
 			p.Prober = probe
+			var remaining uuid.UUID
 			switch tc.name {
 			case "busy":
 				env.actorStub.setPrepareStatus(http.StatusConflict)
+				createPinned := func(name string) uuid.UUID {
+					r, _, err := env.db.CreateRequestWithBinding(ctx, b.TenantID, b.AgentID, b.ID, name, b.AggregateID, "hello")
+					must(err)
+					env.exec(t, `INSERT INTO vela.request_config_pins (request_id, config_revision_id)
+VALUES ($1, $2) ON CONFLICT DO NOTHING`, r.ID, rev.ID)
+					return r.ID
+				}
+				expired, unknown := createPinned("expired"), createPinned("unknown")
+				remaining = createPinned("waiting")
+				env.exec(t, `UPDATE vela.agent_requests SET created_at=clock_timestamp()-interval '11 minutes',
+dedicated_dispatch_started = id = $2 WHERE id IN ($1, $2)`, expired, unknown)
+				must(p.ApplyConfigSwitch(ctx, env.db, b, lease))
+				a, err := env.db.EnsureActorConfigAssignment(ctx, key)
+				must(err)
+				if got := env.aggregateRecord(t, b.AgentID, b.AggregateID); got.State != "config_switching" ||
+					a.BusyWindowSeconds != 1 || a.LastError == nil || *a.LastError != "config switch: actor_busy" {
+					t.Fatalf("first busy did not persist window and hold fence: aggregate=%+v assignment=%+v", got, a)
+				}
+				failed, err := env.db.GetRequestByID(ctx, expired)
+				must(err)
+				unconfirmed, err := env.db.GetRequestByID(ctx, unknown)
+				must(err)
+				if failed.Status != "failed" || !strings.Contains(string(failed.Result), "config_revision_unavailable") || unconfirmed.Status != "queued" {
+					t.Fatalf("wrong Q12 settlement: expired=%+v unconfirmed=%+v", failed, unconfirmed)
+				}
+				var deadline, after time.Time
+				must(env.execQueryRow(t, `UPDATE vela.aggregate_bindings SET config_busy_until=clock_timestamp()+interval '10 seconds',
+lease_expires_at=clock_timestamp() WHERE active_binding_id=$1 RETURNING config_busy_until`, b.ID).Scan(&deadline))
+				next, takeovers, err := env.db.TakeOverConfigSwitch(ctx, b, "recheck", time.Minute)
+				must(err)
+				if takeovers != 0 || next.Epoch != lease.Epoch {
+					t.Fatalf("planned busy recheck invalidated the fence: lease=%+v takeovers=%d", next, takeovers)
+				}
+				if _, err := env.db.ConfigSwitchPhase(ctx, lease, false); !errors.Is(err, domain.ErrAggregateStateChanged) {
+					t.Fatalf("old owner retained permission to act: %v", err)
+				}
+				must(p.ApplyConfigSwitch(ctx, env.db, b, next))
+				must(env.execQueryRow(t, "SELECT config_busy_until FROM vela.aggregate_bindings WHERE active_binding_id=$1", b.ID).Scan(&after))
+				if !deadline.Equal(after) {
+					t.Fatalf("handoff moved deadline from %v to %v", deadline, after)
+				}
+				env.exec(t, `UPDATE vela.aggregate_bindings SET config_busy_until=clock_timestamp(), lease_expires_at=clock_timestamp()
+WHERE active_binding_id=$1`, b.ID)
+				lease, _, err = env.db.TakeOverConfigSwitch(ctx, b, "expiry", time.Minute)
+				must(err)
 			case "template unavailable", "template unauthenticated", "template missing":
 				fake.templateError = tc.cause
 				if tc.state == "suspended" {
@@ -196,6 +244,27 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 			}
 			if a.RetryAt != nil && !a.RetryAt.After(a.UpdatedAt) {
 				t.Fatalf("retry was not backed off: %+v", a)
+			}
+			if tc.name == "busy" {
+				env.exec(t, "UPDATE vela.actor_config_assignments SET retry_at=clock_timestamp() WHERE binding_id=$1", b.ID)
+				a, err := env.db.ClaimActorConfigAssignment(ctx, key, "retry", time.Minute)
+				must(err)
+				retry := store.AssignmentLease{AssignmentKey: key, Owner: "retry", Epoch: a.FenceEpoch}
+				epoch, err := env.db.ConfigPlanEpoch(ctx, b)
+				must(err)
+				must(env.db.SaveConfigPlan(ctx, retry, rev.Digest, []string{rev.Digest}, store.AssignmentPending, "", version, epoch))
+				next, err := env.db.ClaimConfigSwitch(ctx, b, retry, epoch, time.Minute, target)
+				must(err)
+				var created, deadline time.Time
+				must(env.execQueryRow(t, `UPDATE vela.agent_requests SET created_at=clock_timestamp()-interval '598.2 seconds'
+WHERE id=$1 RETURNING created_at`, remaining).Scan(&created))
+				must(p.ApplyConfigSwitch(ctx, env.db, b, next))
+				a, err = env.db.EnsureActorConfigAssignment(ctx, key)
+				must(err)
+				must(env.execQueryRow(t, "SELECT config_busy_until FROM vela.aggregate_bindings WHERE active_binding_id=$1", b.ID).Scan(&deadline))
+				if a.BusyWindowSeconds != 2 || !deadline.Equal(created.Add(domain.ConfigWaitLimit)) {
+					t.Fatalf("second busy window did not double and honor Q12: seconds=%d deadline=%v", a.BusyWindowSeconds, deadline)
+				}
 			}
 			if strings.HasPrefix(tc.name, "retry update on") {
 				wantResumes := 0

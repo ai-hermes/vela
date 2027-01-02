@@ -114,9 +114,21 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 		case "updating":
 			return fail("interrupted volume update", nil, true)
 		case "claimed", "preparing", "draining":
+			if phase == "draining" {
+				if err := s.SettleExpiredConfigBusyWaits(ctx, lease, b.ActorUID); err != nil {
+					return err
+				}
+			}
 			if err := p.PrepareConfigSwitch(ctx, lease); err != nil {
 				if errors.Is(err, actor.ErrActorBusy) {
-					return fail("actor_busy", err, true)
+					expired, scheduleErr := s.ScheduleConfigBusyRecheck(ctx, lease, b.ActorUID)
+					if scheduleErr != nil || !expired {
+						return scheduleErr
+					}
+					return fail(store.ConfigSwitchBusy, err, true)
+				}
+				if errors.Is(err, domain.ErrAggregateConfigSwitching) {
+					return s.ScheduleConfigDrainRecheck(ctx, lease)
 				}
 				return fail("prepare-sleep failed", err, !permanentConfigRPC(err))
 			}
@@ -198,6 +210,9 @@ func (p *Provisioner) exitConfigSwitch(ctx context.Context, s *store.Store, b do
 	}
 	current, err := client.GetActor(exitCtx, b.Atespace, b.ActorName)
 	sameActor := err == nil && current.UID == b.ActorUID
+	if reason == store.ConfigSwitchBusy && (!sameActor || current.State != "ACTOR_STATE_RUNNING") {
+		return errors.Join(cause, err, errors.New("cannot confirm the pinned Actor is running after busy drain"))
+	}
 	actorGone := errors.Is(err, ateapi.ErrNotFound) || (err == nil && current.UID != "" && !sameActor)
 	recoveringUpdate := retry && phase == "updating"
 	if retry && actorGone && !recoveringUpdate {

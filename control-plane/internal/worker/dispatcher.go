@@ -19,12 +19,11 @@ import (
 )
 
 const (
-	defaultMaxAttempts    = 5
-	defaultRetryBase      = 2 * time.Second
-	defaultRetryMax       = time.Minute
-	defaultConfigWait     = 10 * time.Minute
-	retryNotice           = "dispatch deferred; retrying the pinned Actor"
-	configWaitFailedError = "config revision unavailable"
+	defaultMaxAttempts = 5
+	defaultRetryBase   = 2 * time.Second
+	defaultRetryMax    = time.Minute
+	defaultConfigWait  = domain.ConfigWaitLimit
+	retryNotice        = "dispatch deferred; retrying the pinned Actor"
 )
 
 var errBudgetAdmissionUnavailable = errors.New("budgeted dispatch awaiting pricing snapshot support")
@@ -605,11 +604,7 @@ func (d *Dispatcher) configWaitExpired(request domain.Request) bool {
 
 func (d *Dispatcher) failConfigRevisionUnavailable(ctx context.Context, message stream.Message,
 	request domain.Request, logger *slog.Logger) bool {
-	err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
-		ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
-		Result:    json.RawMessage(`{"status":"actor_failed","reason":"config_revision_unavailable"}`),
-		LastError: configWaitFailedError,
-	})
+	err := d.Store.SettleRequest(ctx, domain.UnavailableConfigSettlement(request.ID))
 	if errors.Is(err, store.ErrDispatchOutcomeUnknown) {
 		logger.Info("config wait deadline reached with unknown dispatch outcome; leaving to replay",
 			"request_id", request.ID)
