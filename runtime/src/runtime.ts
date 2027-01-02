@@ -1156,6 +1156,9 @@ export class AgentRuntime {
         if (checked.error !== undefined) throw new HttpError(400, checked.error);
         const { identity } = checked;
         const liveBefore = await tx.doc(LiveDoc, conversation.id);
+        // tx.doc is a live handle: conversation.admit() records the new run on it below, so the
+        // idle state must be snapshotted before admission.
+        const idleBefore = liveBefore.run === undefined;
         const inboxBefore = await tx.doc(InboxDoc, conversation.id);
         const agentBefore = await tx.doc(AgentDoc, conversation.id);
         const defaultDoc = await tx.doc(
@@ -1180,7 +1183,7 @@ export class AgentRuntime {
           await tx.doc(SubmissionPricingDoc, String(id), pricingSnapshot);
         }
         await tx.doc(SubmissionModelDoc, String(id), { model: effectiveModel });
-        if (liveBefore.run === undefined) {
+        if (idleBefore) {
           let nextModel = effectiveModel;
           const queued = firstQueuedUserItem(inboxBefore.items);
           if (queued !== undefined) {
@@ -1602,6 +1605,8 @@ export class AgentRuntime {
     try {
       await h.commit(async (tx) => {
         const live = await tx.doc(LiveDoc, conversationId as ConversationId);
+        // Snapshot before admit(): tx.doc is a live handle updated by the new run.
+        const idleBefore = live.run === undefined;
         if (live.run && mode === "reject") throw new ConversationBusy(conversationId as ConversationId);
         const steer = live.run !== undefined && mode === "steer";
         const inboxBefore = await tx.doc(InboxDoc, conversationId as ConversationId);
@@ -1644,7 +1649,7 @@ export class AgentRuntime {
           ...(inherited?.toolCallPolicy === undefined ? {} : { toolCallPolicy: inherited.toolCallPolicy }),
         });
         await tx.doc(SubmissionModelDoc, String(admitted), { model: inheritedModel });
-        if (!steer && live.run === undefined) {
+        if (!steer && idleBefore) {
           let nextModel = inheritedModel;
           const queued = firstQueuedUserItem(inboxBefore.items);
           if (queued !== undefined) {
