@@ -634,15 +634,48 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
         self.assertNotIn("tenantId", record)
         self.assertEqual(record["usage"][0]["model"], "reference-model")
 
-    def test_model_is_hidden_without_model_selection_capability(self) -> None:
+    def test_model_is_rejected_without_model_selection_capability(self) -> None:
+        # The default in-memory ReferenceAdapter does not declare modelSelection.
         selected = {"provider": "reference", "id": "chosen-model"}
-        admitted = self.submit("model-hidden", model=selected)
+        rejected = self.submit("model-rejected", model=selected)
+        self.assertEqual(rejected.status, 400, rejected.text)
+        self.assertEqual(rejected.json(), {"error": "model not available"})
+        invalid = self.submit("model-invalid", model={"provider": ""})
+        self.assertEqual(invalid.status, 400, invalid.text)
+        self.assertEqual(invalid.json(), {"error": "invalid model"})
+
+        # Rejected admissions create no submission and reserve no requestId.
+        self.assertEqual(self.request("GET", "/submissions/1").status, 404)
+        admitted = self.submit("model-rejected")
         self.assertEqual(admitted.status, 202, admitted.text)
+        self.assertTrue(admitted.json()["created"])
         record = self.wait_terminal(admitted.json()["submissionId"])
         self.assertNotIn("model", record)
-        self.assertEqual(record["usage"][0]["model"], "chosen-model")
-        replay = self.submit("model-hidden", model=None)
-        self.assertEqual((replay.status, replay.json()["created"]), (202, False))
+        self.assertEqual(record["usage"][0]["model"], "reference-model")
+
+        # An existing requestId replays before any model validation.
+        replay = self.submit("model-rejected", model={"provider": ""})
+        self.assertEqual(replay.status, 202, replay.text)
+        self.assertFalse(replay.json()["created"])
+        self.assertEqual(
+            replay.json()["submissionId"], admitted.json()["submissionId"],
+        )
+        plain_replay = self.submit("model-rejected")
+        self.assertEqual((plain_replay.status, plain_replay.json()["created"]), (202, False))
+
+    def test_generic_adapter_without_deferred_model_validation_rejects_model(self) -> None:
+        # A generic adapter that does not opt into §7.6 handling is rejected by the envelope.
+        self.adapter.defer_model_validation = False
+        selected = {"provider": "reference", "id": "chosen-model"}
+        rejected = self.submit("generic-model", model=selected)
+        self.assertEqual(rejected.status, 400, rejected.text)
+        self.assertEqual(rejected.json(), {"error": "model not available"})
+        invalid = self.submit("generic-invalid", model={"provider": ""})
+        self.assertEqual(invalid.status, 400, invalid.text)
+        self.assertEqual(invalid.json(), {"error": "invalid model"})
+        self.assertEqual(self.request("GET", "/submissions/1").status, 404)
+        admitted = self.submit("generic-plain")
+        self.assertEqual((admitted.status, admitted.json()["created"]), (202, True))
 
     def test_unknown_status_404_and_nonterminal_state(self) -> None:
         unknown = self.request("GET", "/submissions/999999999")

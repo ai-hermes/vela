@@ -43,6 +43,7 @@ from vela_runtime_sdk.protocol import (
     Capabilities,
     InputRequest,
     InputResult,
+    MODEL_SELECTION_ERROR_UNAVAILABLE,
     ModelRef,
     PendingInput,
     ProgressSnapshot,
@@ -196,6 +197,7 @@ class LangGraphAdapter(HarnessAdapter):
 
     defer_config_validation = True
     defer_tool_call_policy_validation = True
+    defer_model_validation = True
 
     def __init__(
         self,
@@ -531,12 +533,14 @@ class LangGraphAdapter(HarnessAdapter):
                     )
 
             requested_model = request.validated_model()
+            if requested_model is not None and not self._durable_resume:
+                raise HttpError(400, MODEL_SELECTION_ERROR_UNAVAILABLE)
             available_models = {self._config.llm_model, *self._config.llm_available_models}
             if requested_model is not None and (
                 requested_model.provider != self._config.llm_provider
                 or requested_model.id not in available_models
             ):
-                raise HttpError(400, "model not available")
+                raise HttpError(400, MODEL_SELECTION_ERROR_UNAVAILABLE)
             model = requested_model or ModelRef(
                 provider=self._config.llm_provider,
                 id=self._config.llm_model,
@@ -941,7 +945,10 @@ class LangGraphAdapter(HarnessAdapter):
                 if self._artifact_publisher is not None
                 else [],
                 budgetCharge=self._budget_charge_locked(record),
-                model=self._submission_model(record).to_dict(),
+                model=(
+                    self._submission_model(record).to_dict()
+                    if self._durable_resume else None
+                ),
             )
 
     def artifact_content(

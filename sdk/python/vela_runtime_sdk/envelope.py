@@ -45,6 +45,7 @@ from .protocol import (
     INPUT_BODY_MAX_BYTES,
     MAX_TOOL_PAGE_LIMIT,
     MIN_TOOL_PAGE_LIMIT,
+    MODEL_SELECTION_ERROR_UNAVAILABLE,
     SUBMIT_BODY_MAX_BYTES,
     ToolCallPage,
     decode_tool_cursor,
@@ -651,6 +652,12 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 parsed, defer_config_validation=getattr(adapter, "defer_config_validation", False),
                 defer_tool_call_policy_validation=getattr(adapter, "defer_tool_call_policy_validation", False),
             )
+            if request.model is not Ellipsis and not getattr(adapter, "defer_model_validation", False):
+                # §7.6: shape first, then capability. Adapters that handle §7.6 after
+                # requestId deduplication opt into defer_model_validation.
+                request.model = request.validated_model()
+                if adapter.capabilities().features.get("modelSelection") is not True:
+                    raise HttpError(400, MODEL_SELECTION_ERROR_UNAVAILABLE)
             admission = adapter.submit(request)
             _send_json(handler, 202, admission.to_dict())
             return
