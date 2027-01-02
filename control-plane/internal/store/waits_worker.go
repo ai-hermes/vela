@@ -381,6 +381,11 @@ func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.Raw
 // fence and setting a short lease in cancel_next_attempt_at. Failure attempts
 // are only incremented by RecordCancelFailure.
 func (s *Store) ClaimCancelCandidates(ctx context.Context, lease time.Duration, limit int) ([]domain.CancelClaim, error) {
+	return s.ClaimCancelForAdmission(ctx, lease, limit, uuid.Nil)
+}
+
+// ClaimCancelForAdmission uses the ordinary cancel lease, optionally restricted to a just-admitted request.
+func (s *Store) ClaimCancelForAdmission(ctx context.Context, lease time.Duration, limit int, id uuid.UUID) ([]domain.CancelClaim, error) {
 	micros, err := leaseMicros(lease)
 	if err != nil {
 		return nil, err
@@ -388,7 +393,7 @@ func (s *Store) ClaimCancelCandidates(ctx context.Context, lease time.Duration, 
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.queries.ClaimCancelCandidates(ctx, micros, int32(limit))
+	rows, err := s.queries.ClaimCancelCandidates(ctx, micros, int32(limit), uuid.NullUUID{UUID: id, Valid: id != uuid.Nil})
 	if err != nil {
 		return nil, fmt.Errorf("claim cancel candidates: %w", err)
 	}

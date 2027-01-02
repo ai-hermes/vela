@@ -130,7 +130,7 @@ func TestQueuedRecoveryEligibility(t *testing.T) {
 }
 
 func TestRecoverQueuedDispatch(t *testing.T) {
-	for _, scenario := range []string{"XTRIM", "DEL", "DEL-before-group", "overlap", "overlap-failure"} {
+	for _, scenario := range []string{"XTRIM", "DEL", "DEL-before-group", "overlap", "overlap-failure", "claimed-overlap"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, db, conn := setupNotifyTest(t)
 			const streamKey, group, requestID = "test:recovery:requests", "test-recovery", "stable-recovery-id"
@@ -152,7 +152,16 @@ func TestRecoverQueuedDispatch(t *testing.T) {
 				submissions: make(map[string]int64),
 			}
 			dispatchStore := &observedRetryStore{Store: db, writes: make(chan error, 2)}
-			overlap := scenario == "overlap" || scenario == "overlap-failure"
+			claimedOverlap := scenario == "claimed-overlap"
+			overlap := scenario == "overlap" || scenario == "overlap-failure" || claimedOverlap
+			var dispatch worker.DispatchStore = dispatchStore
+			idle := time.Hour
+			if claimedOverlap {
+				idle = 100 * time.Millisecond
+			} else if overlap {
+				// Exercise concurrent retry writes from workers predating shared claims.
+				dispatch = struct{ worker.DispatchStore }{dispatchStore}
+			}
 			if !overlap {
 				close(runtime.release)
 			}
@@ -160,8 +169,8 @@ func TestRecoverQueuedDispatch(t *testing.T) {
 			startDispatchers := func() {
 				for _, r := range []*stream.Redis{first, second} {
 					runRecoveryTestWorker(t, ctx, (&worker.Dispatcher{
-						Store: dispatchStore, Stream: r, Resolver: fixedResolver{runtime},
-						MinIdle: time.Hour, Logger: logger,
+						Store: dispatch, Stream: r, Resolver: fixedResolver{runtime},
+						MinIdle: idle, Logger: logger,
 					}).Run)
 				}
 			}
@@ -182,7 +191,7 @@ func TestRecoverQueuedDispatch(t *testing.T) {
 				t.Fatalf("publish original request: count=%d err=%v", count, err)
 			}
 			switch scenario {
-			case "overlap", "overlap-failure":
+			case "overlap", "overlap-failure", "claimed-overlap":
 				startDispatchers()
 				waitForSubmit()
 				fallthrough
@@ -231,7 +240,15 @@ func TestRecoverQueuedDispatch(t *testing.T) {
 				}
 				startDispatchers()
 			}
-			waitForSubmit()
+			if claimedOverlap {
+				eventually(t, 5*time.Second, func() bool {
+					pending, err := raw.XPending(ctx, streamKey, group).Result()
+					length, e := raw.XLen(ctx, streamKey).Result()
+					return err == nil && e == nil && length == 1 && pending.Count > 0
+				})
+			} else {
+				waitForSubmit()
+			}
 			if overlap {
 				close(runtime.release)
 			}

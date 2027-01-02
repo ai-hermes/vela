@@ -1354,6 +1354,15 @@ func (s *oneMessageDispatchStream) Ack(_ context.Context, id string) error {
 }
 
 func TestDispatchCancelRaceCancelsOrphanRuntimeRun(t *testing.T) {
+	for _, legacy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			testDispatchCancelRace(t, legacy, "wait_delivery_failed")
+		})
+	}
+	t.Run("emergency_stop", func(t *testing.T) { testDispatchCancelRace(t, false, "emergency_stop") })
+}
+
+func testDispatchCancelRace(t *testing.T, legacy bool, cancelReason string) {
 	ctx, db, conn := setupNotifyTest(t)
 	agentID, err := db.DefaultAgent(ctx, "integration")
 	if err != nil {
@@ -1375,6 +1384,12 @@ func TestDispatchCancelRaceCancelsOrphanRuntimeRun(t *testing.T) {
 		Store: db, Stream: streamStub, Resolver: fixedResolver{runtime},
 		MinIdle: time.Second, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	}
+	if legacy {
+		// Preserve the compensation test for a store without claim support.
+		dispatcher.Store = struct{ worker.DispatchStore }{db}
+	} else {
+		dispatcher.Canceler = &worker.Canceler{Store: db, Resolver: dispatcher.Resolver, Logger: dispatcher.Logger}
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -1384,15 +1399,28 @@ func TestDispatchCancelRaceCancelsOrphanRuntimeRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("dispatcher never submitted")
 	}
-	// Simulate the queued canceler settling the request while Submit is in
-	// flight (before MarkAdmitted).
+	if !legacy {
+		var claimed bool
+		err := conn.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM vela.dispatch_claims c JOIN vela.actor_bindings b ON b.id=c.binding_id
+ WHERE c.request_id=$1 AND c.fence_epoch=-1 AND b.aggregate_id IS NULL
+ AND NOT EXISTS (SELECT FROM vela.actor_config_assignments x WHERE x.binding_id=b.id))`, request.ID).Scan(&claimed)
+		if err != nil || !claimed {
+			t.Fatalf("non-opt-in shared Submit missing claim: %v", err)
+		}
+	}
+	// Try local settlement while Submit is still in flight.
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
-		SET cancel_requested_at=clock_timestamp(), cancel_reason='wait_delivery_failed'
-		WHERE id=$1`, request.ID); err != nil {
+		SET cancel_requested_at=clock_timestamp(), cancel_reason=$2
+		WHERE id=$1`, request.ID, cancelReason); err != nil {
 		t.Fatal(err)
 	}
 	settled, err := db.SettleQueuedCancellations(ctx, 10)
-	if err != nil || len(settled) != 1 {
+	want := 0
+	if legacy || cancelReason == "emergency_stop" {
+		want = 1
+	}
+	if err != nil || len(settled) != want {
 		t.Fatalf("queued cancellation settled=%+v err=%v", settled, err)
 	}
 	close(runtime.submitRelease)
@@ -1413,12 +1441,18 @@ func TestDispatchCancelRaceCancelsOrphanRuntimeRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	submits, cancels, reasons := runtime.snapshot()
-	if submits != 1 || len(cancels) != 1 || cancels[0] != 901 || reasons[0] != "wait_delivery_failed" {
+	if submits != 1 || len(cancels) != 1 || cancels[0] != 901 || reasons[0] != cancelReason {
 		t.Fatalf("runtime race result submits=%d cancels=%v reasons=%v", submits, cancels, reasons)
 	}
 	current, err := db.GetRequestByID(ctx, request.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !legacy && cancelReason != "emergency_stop" {
+		if current.Status != "admitted" || current.ActorSubmissionID == nil || *current.ActorSubmissionID != 901 || current.CancelAcceptedAt == nil {
+			t.Fatalf("claimed race = %+v", current)
+		}
+		return
 	}
 	if current.Status != "failed" || current.ActorSubmissionID != nil {
 		t.Fatalf("raced request = %+v", current)

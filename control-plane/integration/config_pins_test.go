@@ -145,6 +145,16 @@ func TestConfigPinDispatchAndRetry(t *testing.T) {
 		stop()
 		workers.Wait()
 	}()
+	// A lost response now retries through expired-claim replay.
+	eventually(t, 8*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(submissions["old"]) == 1
+	})
+	if _, err := conn.Exec(ctx, "UPDATE vela.dispatch_claims SET expires_at=clock_timestamp() WHERE request_id=$1", old.Request.ID); err != nil {
+		t.Fatal(err)
+	}
+	runRecoveryTestWorker(t, runCtx, (&worker.Reconciler{Store: db, Resolver: resolver, Logger: logger, Interval: time.Hour}).Run)
 	eventually(t, 8*time.Second, func() bool {
 		for _, id := range []uuid.UUID{old.Request.ID, fresh.Request.ID, unpinned.Request.ID, legacyRequest.Request.ID} {
 			current, err := db.GetRequestByID(ctx, id)

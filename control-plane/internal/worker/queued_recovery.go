@@ -7,6 +7,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/google/uuid"
 )
 
 const (
@@ -74,4 +75,26 @@ func (r *QueuedRecovery) scan(ctx context.Context, after domain.DispatchRecovery
 		r.Logger.Info("re-enqueued lost queued requests", "count", count)
 	}
 	return next, err
+}
+
+// A replay may be the first delivery. Race the periodic canceler for the
+// same lease immediately after admission, including intent written during RPC.
+func (c *Canceler) cancelAfterAdmission(ctx context.Context, id uuid.UUID) {
+	if c == nil {
+		return
+	}
+	s, ok := c.Store.(interface {
+		ClaimCancelForAdmission(context.Context, time.Duration, int, uuid.UUID) ([]domain.CancelClaim, error)
+	})
+	if !ok {
+		return
+	}
+	claims, err := s.ClaimCancelForAdmission(ctx, c.lease(), 1, id)
+	if err != nil {
+		c.logger().Warn("claim cancel after admission", "request_id", id, "error", err)
+		return
+	}
+	if len(claims) > 0 {
+		c.processCancelClaim(ctx, claims[0])
+	}
 }
