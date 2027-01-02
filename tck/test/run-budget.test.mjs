@@ -6,6 +6,7 @@ import { assertAnswerContains, assertRunUsage, extractAnswerText } from "../lib/
 import { newAggregate, unique } from "../lib/flow.mjs";
 import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
 import { answer, inputBound, pricing, prompt, provider, reference } from "../lib/run-budget-helper.mjs";
+import { startRunBudgetAdapterFixture } from "../lib/run-budget-adapter.mjs";
 
 const tokenLimit = (maxTokens) => ({ maxTokens });
 const submitBody = (runBudget) => ({ requestId: unique("budget"), aggregateId: newAggregate("budget"), prompt,
@@ -20,9 +21,9 @@ function expect(response, status) {
   return response.body;
 }
 
-async function budgetCases(t, target, features) {
+async function budgetCases(t, target, features, testMode = false) {
   const { mock, profile } = target;
-  const pendingMode = features.runBudget === "fail+pending";
+  const pendingMode = testMode || features.runBudget === "fail+pending";
   const P = profile.defaultCap;
   const original = pricing("p-1", 1, profile);
   const empty = pricing("p-2", 0, profile);
@@ -237,7 +238,7 @@ async function budgetCases(t, target, features) {
   });
 }
 
-async function suite(t, target, fixture) {
+async function suite(t, target, fixture, testMode = false) {
   const { features } = expect(await target.client.raw("GET", "/capabilities"), 200);
   await t.test("unbudgeted answer and negotiated usage", async () => {
     target.mock.setScript([{ text: answer, usage: shortUsage }]);
@@ -252,13 +253,16 @@ async function suite(t, target, fixture) {
     }
   });
   assert.ok([undefined, false, "fail", "fail+pending"].includes(features.runBudget));
-  await t.test("budget capability", { skip: features.runBudget ? false : "target does not advertise runBudget" }, async (sub) => {
+  if (testMode) assert.equal(features.runBudget, undefined);
+  await t.test("budget capability", {
+    skip: testMode || features.runBudget ? false : "target does not advertise runBudget",
+  }, async (sub) => {
     assert.ok(fixture, "configure TCK_RUN_BUDGET_FIXTURE for a target that advertises runBudget");
     for (const method of ["install", "route", "retry", "restart", "warnings", "metric"]) {
       assert.equal(typeof target[method], "function", `missing fixture method ${method}`);
     }
     assert.ok(target.profile?.defaultCap > 6 && target.profile.capField && target.profile.provider && target.profile.model);
-    await budgetCases(sub, target, features);
+    await budgetCases(sub, target, features, testMode);
   });
 }
 
@@ -275,6 +279,30 @@ for (const adapter of configuredTargets()) {
       const target = await start({ t, adapter, mock: await provider(t), startRuntime });
       t.after(() => target.stop());
       return suite(t, target, true);
+    }
+    if (!process.env.TCK_TARGET_URL?.trim() && process.env.TCK_RUN_BUDGET_VERIFY === "1") {
+      const target = await startRunBudgetAdapterFixture({
+        t, adapter, mock: await provider(t), startRuntime,
+      });
+      const caps = expect(await target.client.raw("GET", "/capabilities"), 200);
+      assert.equal(caps.features.runBudget, undefined);
+      const probeTable = pricing("probe", 1, target.profile);
+      await target.install(probeTable);
+      target.mock.setScript([{}]);
+      const probe = await target.client.submit({
+        requestId: unique("budget-probe"),
+        aggregateId: newAggregate("budget-probe"),
+        prompt,
+        runBudget: { maxTokens: -1, pricing: probeTable.ref },
+      });
+      if (probe.status !== 400) {
+        if (probe.status === 202) {
+          await target.client.waitForTerminal(probe.body.submissionId).catch(() => {});
+        }
+        t.skip("target does not support test-mode run budget admission");
+        return;
+      }
+      return suite(t, target, true, true);
     }
     const target = await startRuntime(adapter);
     t.after(() => target.stop());

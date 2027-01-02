@@ -255,7 +255,7 @@ export interface CancelResponse {
 }
 
 /** §4.1 vocabulary; unknown kinds from a newer producer must be handled as `custom`. */
-export type PendingInputKind = "approval" | "tool_approval" | "tool_recovery" | "clarification" | "subagent_call" | "event" | "custom";
+export type PendingInputKind = "approval" | "tool_approval" | "tool_recovery" | "clarification" | "subagent_call" | "event" | "custom" | "budget";
 
 /** §4.1 one durable, unresolved request for external input. */
 export interface PendingInput {
@@ -272,6 +272,8 @@ export interface PendingInput {
   createdAt: number;
   /** Epoch ms hint; the control plane uses the earlier of this and its own TTL (§4.2). */
   expiresAt: number | null;
+  /** §7.4 optional subtree reservation metadata on a pending input. */
+  budgetReservation?: ProtocolObject;
 }
 
 /** §4.2 `/input` kinds. */
@@ -294,10 +296,16 @@ export interface MessageInputPayload {
   mode?: InputMessageMode;
 }
 
+export interface BudgetSettlement {
+  chargedTokens?: number;
+  chargedCostNanoUsd?: number;
+}
+
 export interface ResultInputPayload {
   output: ProtocolJson;
   usage?: RunUsage[];
   artifacts?: ArtifactRef[];
+  budgetSettlement?: BudgetSettlement;
 }
 
 /** Well-known `error` codes (§4.2, §4.5, §4.6); the set is open. */

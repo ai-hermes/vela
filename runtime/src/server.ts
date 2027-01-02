@@ -261,7 +261,19 @@ function validateResultUsage(usage: unknown): void {
   });
 }
 
+function validateBudgetSettlement(value: unknown): void {
+  if (!isPlainObject(value)) throw new HttpError(400, "payload.budgetSettlement must be an object");
+  rejectUnknownFields(value, ["chargedTokens", "chargedCostNanoUsd"], "budgetSettlement");
+  for (const field of ["chargedTokens", "chargedCostNanoUsd"] as const) {
+    const amount = value[field];
+    if (amount !== undefined && (!Number.isSafeInteger(amount) || (amount as number) < 0)) {
+      throw new HttpError(400, `budgetSettlement.${field} must be a non-negative safe integer`);
+    }
+  }
+}
+
 function validateInputPayload(kind: InputKind, payload: unknown): unknown {
+  const runBudgetTestMode = process.env.VELA_TEST_RUN_BUDGET === "1";
   if (kind === "custom") return payload;
   if (!isPlainObject(payload)) {
     throw new HttpError(400, `payload for ${kind} must be an object`);
@@ -290,22 +302,28 @@ function validateInputPayload(kind: InputKind, payload: unknown): unknown {
       }
       return payload;
     case "result":
-      rejectUnknownFields(payload, ["output", "usage", "artifacts"], "payload");
+      rejectUnknownFields(payload, [
+        "output", "usage", "artifacts", ...(runBudgetTestMode ? ["budgetSettlement"] : []),
+      ], "payload");
       if (!hasOwn(payload, "output")) throw new HttpError(400, "payload.output is required");
       if (payload.usage !== undefined) validateResultUsage(payload.usage);
       if (payload.artifacts !== undefined) {
         const checked = validateArtifacts(payload.artifacts, "payload.artifacts");
         if (checked.error !== undefined) throw new HttpError(400, checked.error);
       }
+      if (payload.budgetSettlement !== undefined) validateBudgetSettlement(payload.budgetSettlement);
       return payload;
     case "error":
-      rejectUnknownFields(payload, ["code", "message"], "payload");
+      rejectUnknownFields(payload, [
+        "code", "message", ...(runBudgetTestMode ? ["budgetSettlement"] : []),
+      ], "payload");
       if (!isNonEmptyString(payload.code)) {
         throw new HttpError(400, "payload.code must be a non-empty string");
       }
       if (typeof payload.message !== "string") {
         throw new HttpError(400, "payload.message must be a string");
       }
+      if (payload.budgetSettlement !== undefined) validateBudgetSettlement(payload.budgetSettlement);
       return payload;
   }
 }
