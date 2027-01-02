@@ -178,6 +178,8 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   toolPolicy?: ToolPolicySnapshot;
   toolCallPolicy?: ToolCallPolicy;
   pricingSnapshot?: PricingRef & { bytesBase64: string };
+  runBudget?: import("../../run-budget.js").RunBudgetConfig & PricingRef;
+  budgetSnapshot?: string;
   model: string;
   api: OpenAIAdapterApi;
   createdAt: number;
@@ -187,12 +189,13 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
 export type SubmissionStatus = Omit<
   SubmissionRecord,
-  keyof SubmissionIdentity | "configBytesBase64" | "configApplicationVersion" | "pricingSnapshot" | "toolPolicy" | "toolCallPolicy"
+  keyof SubmissionIdentity | "configBytesBase64" | "configApplicationVersion" | "pricingSnapshot" | "toolPolicy" | "toolCallPolicy" | "runBudget" | "budgetSnapshot"
 > & {
   pendingInputs?: PendingInput[];
   artifacts?: import("../../protocol.js").ArtifactRef[];
   /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
   state?: SubmissionRunState;
+  budgetCharge?: Record<string, number | boolean>;
 };
 
 /** One live tool slot in a progress snapshot. Mirrors the pi adapter's `ProgressTool`. */
@@ -220,6 +223,7 @@ export interface ProgressSnapshot {
   text: string;
   tools: ProgressTool[];
   pendingInputs?: PendingInput[];
+  reason?: string;
   updatedAt: string;
 }
 

@@ -22,6 +22,7 @@ export interface MockToolCall {
 export interface ModelTurn {
   text?: string;
   badRequest?: string;
+  disconnect?: boolean;
   toolCalls?: MockToolCall[];
   usage?: {
     prompt_tokens: number;
@@ -95,6 +96,10 @@ export function createMockModelServer(responder: MockResponder): Promise<MockMod
     }
     const turn = await responder(call);
     if (turn.delayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, turn.delayMs));
+    if (turn.disconnect) {
+      res.destroy();
+      return;
+    }
     if (turn.badRequest) {
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: turn.badRequest } }));
