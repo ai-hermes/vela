@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/jackc/pgx/v5"
 )
 
 // SharedConfigSwitchTarget records the templates needed to resolve an interrupted
@@ -75,6 +76,42 @@ RETURNING fence_epoch`, lease.BindingID, lease.ActorUID, lease.Owner, lease.Epoc
 
 const sharedSwitchGuard = assignmentLeaseGuard + ` AND status = 'applying'
   AND switch_phase IS NOT NULL AND shared_switch_target IS NOT NULL`
+
+// ClaimDrainedSharedConfigSwitches picks up fenced switches whose dispatch
+// claims have all resolved, including claims that expired after a possible Submit.
+func (s *Store) ClaimDrainedSharedConfigSwitches(ctx context.Context, owner string, ttl time.Duration, limit int) ([]AssignmentLease, error) {
+	if owner == "" || ttl.Microseconds() <= 0 || limit <= 0 {
+		return nil, fmt.Errorf("shared switch batch claim requires an owner, positive lease duration and batch size")
+	}
+	rows, err := s.pool.Query(ctx, `WITH candidates AS MATERIALIZED (
+    SELECT x.binding_id, x.actor_uid
+    FROM vela.actor_config_assignments x
+    JOIN vela.actor_bindings b ON b.id = x.binding_id AND b.actor_uid = x.actor_uid
+    WHERE b.aggregate_id IS NULL AND x.status = 'applying'
+      AND x.switch_phase IS NOT NULL AND x.shared_switch_target IS NOT NULL
+      AND (x.lease_expires_at IS NULL OR x.lease_expires_at <= clock_timestamp())
+      AND (x.retry_at IS NULL OR x.retry_at <= clock_timestamp())
+      AND NOT EXISTS (SELECT FROM vela.dispatch_claims d WHERE d.binding_id = x.binding_id)
+      AND NOT EXISTS (SELECT FROM vela.config_drain_claims d
+                      WHERE d.binding_id = x.binding_id AND d.expires_at > clock_timestamp())
+    ORDER BY x.lease_expires_at NULLS FIRST, x.binding_id
+    FOR UPDATE OF x SKIP LOCKED LIMIT $3
+)
+UPDATE vela.actor_config_assignments x
+SET lease_owner = $1, lease_expires_at = clock_timestamp() + $2::bigint * interval '1 microsecond',
+    fence_epoch = x.fence_epoch + 1, updated_at = clock_timestamp()
+FROM candidates c
+WHERE x.binding_id = c.binding_id AND x.actor_uid = c.actor_uid
+RETURNING x.binding_id, x.actor_uid, x.lease_owner, x.fence_epoch`, owner, ttl.Microseconds(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim drained shared config switches: %w", err)
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (AssignmentLease, error) {
+		var lease AssignmentLease
+		err := row.Scan(&lease.BindingID, &lease.ActorUID, &lease.Owner, &lease.Epoch)
+		return lease, err
+	})
+}
 
 // CurrentSharedConfigSwitch revalidates an assignment lease. Existing claims,
 // including expired claims with unresolved Submit outcomes, hold the drain open.
