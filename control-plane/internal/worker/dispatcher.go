@@ -360,7 +360,16 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.gateBudgetedDispatch(ctx, message, current, runtime, budgetMode, logger)
 		return
 	}
-	model := submissionModel(ctx, runtime, current)
+	model, modelErr := resolveSubmissionModel(ctx, runtime, current)
+	if modelErr != nil {
+		if errors.Is(modelErr, errModelSelectionUnsupported) {
+			d.failModelDispatch(ctx, message, current, claim, claimed, claims,
+				"model_selection_unsupported", "model selection not supported", logger)
+			return
+		}
+		d.recordError(ctx, message, current, "ready", modelErr)
+		return
+	}
 	begin := func() bool {
 		if !claimed {
 			return d.beginDispatch(ctx, current, binding, message.ID, logger)
@@ -390,7 +399,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		TenantID: binding.TenantID, AgentID: binding.AgentID, Config: config, Model: model,
 	}
 	submission, err := runtime.Submit(ctx, input)
-	if err != nil && !errors.Is(err, actor.ErrConfigMismatch) && canWake {
+	if err != nil && !errors.Is(err, actor.ErrConfigMismatch) &&
+		!errors.Is(err, actor.ErrModelNotAvailable) && !errors.Is(err, actor.ErrInvalidModel) && canWake {
 		if !begin() {
 			return
 		}
@@ -406,11 +416,18 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 	}
 	if err != nil {
-		if errors.Is(err, actor.ErrConfigMismatch) {
+		switch {
+		case errors.Is(err, actor.ErrConfigMismatch):
 			d.handleConfigMismatch(ctx, message, current, binding, claim, claimed, claims, logger)
-		} else if claimed {
+		case errors.Is(err, actor.ErrModelNotAvailable):
+			d.failModelDispatch(ctx, message, current, claim, claimed, claims,
+				"model_not_available", "model not available", logger)
+		case errors.Is(err, actor.ErrInvalidModel):
+			d.failModelDispatch(ctx, message, current, claim, claimed, claims,
+				"invalid_model", "invalid model", logger)
+		case claimed:
 			logger.Warn("Submit outcome is unknown", "error", err)
-		} else {
+		default:
 			d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", err))
 		}
 		return
@@ -509,6 +526,44 @@ func (d *Dispatcher) handleConfigMismatch(ctx context.Context, message stream.Me
 		logger.Warn("dispatch deferred after actor config mismatch", "next_attempt_at", next)
 		metrics.IncDispatchDeferred("admission")
 	}
+}
+
+// failModelDispatch settles a request after a definitive model rejection where
+// no submission was created, releasing its claim first so the unadmitted
+// settlement is allowed. Unknown outcomes are never settled here.
+func (d *Dispatcher) failModelDispatch(ctx context.Context, message stream.Message, request domain.Request,
+	claim store.DispatchClaim, claimed bool, claims dispatchClaimStore,
+	reason, lastError string, logger *slog.Logger) {
+	if claimed {
+		released, err := claims.ReleaseRejectedDispatch(ctx, claim)
+		if err != nil || !released {
+			logger.Warn("release rejected model dispatch claim", "error", err, "released", released)
+			return
+		}
+	}
+	result, err := json.Marshal(struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}{Status: "actor_failed", Reason: reason})
+	if err != nil {
+		logger.Error("encode rejected model result", "error", err)
+		return
+	}
+	if err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", OnlyQueued: true, OnlyUnadmitted: true,
+		Result: result, LastError: lastError,
+	}); errors.Is(err, store.ErrDispatchOutcomeUnknown) {
+		logger.Info("model dispatch rejection has an unknown outcome; leaving to replay",
+			"request_id", request.ID)
+		return
+	} else if err != nil {
+		logger.Error("settle rejected model request", "error", err)
+		return
+	}
+	metrics.IncDispatchFailure("admission")
+	logger.Warn("request failed because the pinned Actor rejected its model",
+		"request_id", request.ID, "reason", reason)
+	d.ack(ctx, message.ID, logger, "ack rejected model request")
 }
 
 func (d *Dispatcher) markConfigAssignmentStale(ctx context.Context, binding domain.Binding, logger *slog.Logger) {
