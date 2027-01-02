@@ -88,6 +88,7 @@ func testConfigSwitch(t *testing.T, origin string) {
 	}
 	assertState("config_switching", store.AssignmentApplying, nil)
 
+	wantTakeovers := 0
 	takeover := func(wantPhase string) {
 		t.Helper()
 		old := lease
@@ -98,8 +99,13 @@ func testConfigSwitch(t *testing.T, origin string) {
 		if len(expiredIDs) != 1 || expiredIDs[0] != binding.ID {
 			t.Fatalf("expired switches = %v", expiredIDs)
 		}
-		lease, err = state.TakeOverConfigSwitch(ctx, binding, "recovery-"+wantPhase, time.Minute)
+		var takeovers int
+		lease, takeovers, err = state.TakeOverConfigSwitch(ctx, binding, "recovery-"+wantPhase, time.Minute)
 		check(err)
+		wantTakeovers++
+		if takeovers != wantTakeovers {
+			t.Fatalf("takeovers = %d, want %d", takeovers, wantTakeovers)
+		}
 		phase, err := state.ConfigSwitchPhase(ctx, lease, true)
 		check(err)
 		if phase != wantPhase || lease.Epoch != old.Epoch+1 {
@@ -138,6 +144,14 @@ func testConfigSwitch(t *testing.T, origin string) {
 		t.Fatalf("record the swap with a superseded fence epoch: %v", err)
 	}
 	check(state.SetConfigSwitchVolumePhase(ctx, lease, "updating"))
+	for _, template := range []string{"", proof.TemplateName} {
+		err := state.ExitConfigSwitch(ctx, lease, store.ConfigSwitchExit{Phase: "updating", ActorUID: uid, State: "active",
+			Reason: "retry update", PreviousTemplate: template, Retry: true, PreserveMount: true})
+		if !errors.Is(err, domain.ErrAggregateStateChanged) {
+			t.Fatalf("retry exit with unproven previous template %q: %v", template, err)
+		}
+		assertState("config_switching", store.AssignmentApplying, nil)
+	}
 	check(state.SetConfigSwitchVolumePhase(ctx, lease, "updated"))
 	takeover("updated")
 	for _, tc := range []struct {

@@ -3,8 +3,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -36,6 +38,14 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 		{"UID drift", "active", "", store.AssignmentStale, nil},
 		{"swap disabled", "active", "", store.AssignmentStale, ateapi.ErrImageVolumeSwapDisabled},
 		{"rejected update", "suspended", "", store.AssignmentStale, ateapi.ErrConfigUpdateRejected},
+		{"retry update on suspended old template", "active", "", store.AssignmentRetryWait, ateapi.ErrUnavailable},
+		{"retry update on running old template", "active", "", store.AssignmentRetryWait, ateapi.ErrUnauthenticated},
+		{"retry update with unconfirmed template", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"retry update with replaced Actor", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"retry update with missing Actor", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"retry update with transitioning Actor", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"retry update with failed resume", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
+		{"retry update with failed probe", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
 		{"lost update response", "config_switching", "updating", store.AssignmentApplying, ateapi.ErrUnavailable},
 		{"resume timeout", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnavailable},
 		{"probe timeout", "config_switching", "updated", store.AssignmentApplying, ateapi.ErrUnavailable},
@@ -121,9 +131,32 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 			default:
 				must(env.db.SetConfigDrainPhase(ctx, lease, "preparing"))
 				must(env.db.SetConfigDrainPhase(ctx, lease, "prepared"))
-				switch tc.name {
-				case "rejected update", "lost update response":
+				if strings.HasPrefix(tc.name, "retry update") {
 					fake.updateError = tc.cause
+					fake.afterUpdate = func() {
+						switch tc.name {
+						case "retry update on running old template":
+							fake.actor.State = "ACTOR_STATE_RUNNING"
+						case "retry update with unconfirmed template":
+							fake.actor.TemplateName = "another-template"
+						case "retry update with replaced Actor":
+							fake.actor.UID = "replacement"
+						case "retry update with missing Actor":
+							fake.actorError = ateapi.ErrNotFound
+						case "retry update with transitioning Actor":
+							fake.actor.State = "ACTOR_STATE_RESUMING"
+						case "retry update with failed resume":
+							fake.resumeError = ateapi.ErrUnavailable
+						case "retry update with failed probe":
+							probe.err = ateapi.ErrUnauthenticated
+						}
+					}
+				}
+				switch tc.name {
+				case "rejected update":
+					fake.updateError = tc.cause
+				case "lost update response":
+					fake.updateError, fake.updateDespiteError = tc.cause, true
 				case "resume timeout":
 					fake.resumeError = tc.cause
 				case "probe timeout":
@@ -163,11 +196,49 @@ func TestApplyConfigSwitchFailureExits(t *testing.T) {
 			if a.RetryAt != nil && !a.RetryAt.After(a.UpdatedAt) {
 				t.Fatalf("retry was not backed off: %+v", a)
 			}
+			if strings.HasPrefix(tc.name, "retry update on") {
+				wantResumes := 0
+				if tc.name == "retry update on suspended old template" {
+					wantResumes = 1
+				}
+				if fake.resumes != wantResumes || probe.calls != 1 || fake.updates != 1 ||
+					a.DerivedTemplate == nil || *a.DerivedTemplate != oldTemplate || a.CompositeDigest == nil || *a.CompositeDigest != oldComposite {
+					t.Fatalf("recovery resumes=%d probes=%d updates=%d assignment=%+v", fake.resumes, probe.calls, fake.updates, a)
+				}
+			}
 			if tc.phase != "" {
 				phase, err := env.db.ConfigSwitchPhase(ctx, lease, false)
 				must(err)
 				if phase != tc.phase {
 					t.Fatalf("retained phase = %q, want %q", phase, tc.phase)
+				}
+			}
+			if tc.name == "retry update with failed probe" {
+				var logs bytes.Buffer
+				r := worker.ConfigReconciler{Store: env.db, Switch: p, Logger: slog.New(slog.NewTextHandler(&logs, nil)), CheckTemplate: p.ConfigTemplateCompatible}
+				recover := func() {
+					t.Helper()
+					env.exec(t, "UPDATE vela.aggregate_bindings SET lease_expires_at=clock_timestamp() WHERE active_binding_id=$1", b.ID)
+					must(r.Reconcile(ctx))
+				}
+				const alert = "config switch takeover threshold reached"
+				for range 4 {
+					recover()
+				}
+				if strings.Contains(logs.String(), alert) {
+					t.Fatalf("takeover alert fired before threshold: %s", &logs)
+				}
+				recover()
+				if !strings.Contains(logs.String(), alert) || env.aggregateRecord(t, b.AgentID, b.AggregateID).State != "config_switching" {
+					t.Fatalf("unresolved switch did not alert with fence held: %s", &logs)
+				}
+				probe.err = nil
+				recover()
+				a, err = env.db.EnsureActorConfigAssignment(ctx, key)
+				must(err)
+				if fake.updates != 1 || fake.resumes != 1 || a.Status != store.AssignmentRetryWait ||
+					env.aggregateRecord(t, b.AgentID, b.AggregateID).State != "active" {
+					t.Fatalf("takeover updates=%d resumes=%d assignment=%+v", fake.updates, fake.resumes, a)
 				}
 			}
 			if tc.name == "lost update response" {
@@ -199,8 +270,9 @@ type configExitATE struct {
 	actor                                               ateapi.Actor
 	template                                            *pb.ActorTemplate
 	actorError, templateError, updateError, resumeError error
-	updates                                             int
-	disabled                                            bool
+	afterUpdate                                         func()
+	updates, resumes                                    int
+	disabled, updateDespiteError                        bool
 }
 
 func (f *configExitATE) ImageVolumeSwapEnabled() bool { return !f.disabled }
@@ -232,13 +304,17 @@ func (f *configExitATE) SuspendActorForConfigSwitch(context.Context, string, str
 
 func (f *configExitATE) UpdateActorConfigImage(_ context.Context, _, _, _, name string, _ func(context.Context) error) (ateapi.Actor, error) {
 	f.updates++
-	if !errors.Is(f.updateError, ateapi.ErrConfigUpdateRejected) {
+	if f.updateError == nil || f.updateDespiteError {
 		f.actor.TemplateName = name
+	}
+	if f.afterUpdate != nil {
+		f.afterUpdate()
 	}
 	return f.actor, f.updateError
 }
 
 func (f *configExitATE) ResumeActor(context.Context, string, string) (ateapi.Actor, bool, error) {
+	f.resumes++
 	if f.resumeError == nil {
 		f.actor.State = "ACTOR_STATE_RUNNING"
 	}
@@ -248,8 +324,10 @@ func (f *configExitATE) ResumeActor(context.Context, string, string) (ateapi.Act
 type configExitProbe struct {
 	binding domain.Binding
 	err     error
+	calls   int
 }
 
 func (p *configExitProbe) Probe(context.Context, domain.Registration) (domain.Binding, error) {
+	p.calls++
 	return p.binding, p.err
 }

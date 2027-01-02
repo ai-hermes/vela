@@ -28,7 +28,7 @@ func (s *Store) ClaimConfigSwitch(ctx context.Context, b domain.Binding, plan As
 		err := tx.QueryRow(ctx, `UPDATE vela.aggregate_bindings a
 SET state = 'config_switching', switch_kind = 'config',
     switch_phase = CASE WHEN a.state = 'suspended' THEN 'suspended' ELSE 'claimed' END,
-    config_fence_epoch = a.config_fence_epoch + 1, config_prepared_epoch = NULL,
+    config_fence_epoch = a.config_fence_epoch + 1, config_prepared_epoch = NULL, config_switch_takeovers = 0,
     lease_owner = $2, lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
     updated_at = clock_timestamp()
 WHERE a.active_binding_id = $1 AND a.config_fence_epoch = $4
@@ -74,13 +74,15 @@ ORDER BY lease_expires_at, active_binding_id LIMIT $1`, limit)
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
-func (s *Store) TakeOverConfigSwitch(ctx context.Context, b domain.Binding, owner string, ttl time.Duration) (ConfigSwitchLease, error) {
+func (s *Store) TakeOverConfigSwitch(ctx context.Context, b domain.Binding, owner string, ttl time.Duration) (ConfigSwitchLease, int, error) {
 	lease := ConfigSwitchLease{BindingID: b.ID, Owner: owner}
+	var takeovers int
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var found bool
-		if err := tx.QueryRow(ctx, `SELECT true FROM vela.aggregate_bindings WHERE active_binding_id = $1
+		if err := tx.QueryRow(ctx, `UPDATE vela.aggregate_bindings
+SET config_switch_takeovers = config_switch_takeovers + 1
+WHERE active_binding_id = $1 AND tenant_id = $2 AND agent_id = $3 AND aggregate_id = $4
   AND state = 'config_switching' AND switch_kind = 'config' AND lease_expires_at <= clock_timestamp()
-FOR NO KEY UPDATE`, b.ID).Scan(&found); err != nil {
+RETURNING config_switch_takeovers`, b.ID, b.TenantID, b.AgentID, b.AggregateID).Scan(&takeovers); err != nil {
 			return err
 		}
 		claim, err := db.New(tx).ClaimAggregateConfigSwitching(ctx, db.ClaimAggregateConfigSwitchingParams{
@@ -90,7 +92,7 @@ FOR NO KEY UPDATE`, b.ID).Scan(&found); err != nil {
 		lease.Epoch = claim.ConfigFenceEpoch
 		return err
 	})
-	return lease, err
+	return lease, takeovers, err
 }
 
 func (s *Store) ConfigSwitchPhase(ctx context.Context, lease ConfigSwitchLease, drained bool) (string, error) {
@@ -128,7 +130,8 @@ type ConfigSwitchExit struct {
 // ExitConfigSwitch changes the assignment and releases its aggregate fence together.
 func (s *Store) ExitConfigSwitch(ctx context.Context, lease ConfigSwitchLease, exit ConfigSwitchExit) error {
 	if (exit.State != "active" && exit.State != "suspended") || exit.Reason == "" ||
-		(exit.Retry && (exit.Phase == "updating" || exit.Phase == "updated" || !exit.PreserveMount)) {
+		(exit.Retry && (exit.Phase == "updated" || !exit.PreserveMount ||
+			(exit.Phase == "updating" && exit.PreviousTemplate == ""))) {
 		return domain.ErrAggregateStateChanged
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -136,7 +139,9 @@ func (s *Store) ExitConfigSwitch(ctx context.Context, lease ConfigSwitchLease, e
 SET state = $5, switch_kind = NULL, switch_phase = NULL, config_prepared_epoch = NULL,
     suspended_at = CASE WHEN $5 = 'suspended' THEN COALESCE(suspended_at, clock_timestamp()) END,
     suspend_claimed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
-WHERE `+configSwitchOwner+` AND a.switch_phase = $4`, lease.BindingID, lease.Owner, lease.Epoch, exit.Phase, exit.State)
+WHERE `+configSwitchOwner+` AND a.switch_phase = $4
+  AND (NOT ($4 = 'updating' AND $6::boolean) OR (`+configSwitchDrained+`))`,
+			lease.BindingID, lease.Owner, lease.Epoch, exit.Phase, exit.State, exit.Retry)
 		if err != nil {
 			return err
 		}
@@ -149,8 +154,9 @@ SET status = CASE WHEN $3 THEN 'retry_wait' ELSE 'stale' END, switch_phase = NUL
     last_error = $4, derived_template = NULLIF($5, ''),
     mounted_digests = CASE WHEN $6 THEN mounted_digests ELSE '{}' END,
     composite_digest = CASE WHEN $6 THEN composite_digest END, updated_at = clock_timestamp()
-WHERE binding_id = $1 AND actor_uid = $2 AND status = 'applying' AND switch_phase = 'claimed'`,
-			lease.BindingID, exit.ActorUID, exit.Retry, ConfigSwitchFailurePrefix+exit.Reason, exit.PreviousTemplate, exit.PreserveMount)
+WHERE binding_id = $1 AND actor_uid = $2 AND status = 'applying' AND switch_phase = 'claimed'
+  AND (NOT ($3 AND $7 = 'updating') OR derived_template <> $5)`,
+			lease.BindingID, exit.ActorUID, exit.Retry, ConfigSwitchFailurePrefix+exit.Reason, exit.PreviousTemplate, exit.PreserveMount, exit.Phase)
 		if err == nil && rows.RowsAffected() != 1 {
 			return domain.ErrAggregateStateChanged
 		}

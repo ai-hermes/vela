@@ -38,8 +38,8 @@ func (p *Provisioner) ConfigSwitchTarget(ctx context.Context, b domain.Binding, 
 	return store.VerifiedConfigMount{TemplateName: name, BaseTemplate: base.GetName(), BaseUID: base.GetUid(), BaseVersion: base.GetVersion()}, nil
 }
 
-// ApplyConfigSwitch resumes from the durable phase and the Actor's actual
-// template. A lost UpdateActor response must never cause a second update.
+// ApplyConfigSwitch resumes from the durable phase and skips the update RPC
+// when the Actor already uses the target template.
 func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lease store.ConfigSwitchLease) error {
 	client, err := p.ateFor(p.Profiles[b.ClusterID])
 	if err != nil {
@@ -62,7 +62,7 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 		return err
 	}
 	fail := func(reason string, cause error, retry bool) error {
-		return exitConfigSwitch(ctx, s, b, lease, a, client, reason, cause, retry)
+		return p.exitConfigSwitch(ctx, s, b, lease, a, client, reason, cause, retry)
 	}
 	if !ok || !lifecycle.ImageVolumeSwapEnabled() {
 		return fail("volume swap disabled", ateapi.ErrImageVolumeSwapDisabled, false)
@@ -108,6 +108,8 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 	}
 	if !updated {
 		switch phase {
+		case "updating":
+			return fail("interrupted volume update", nil, true)
 		case "claimed", "preparing", "draining":
 			if err := p.PrepareConfigSwitch(ctx, lease); err != nil {
 				if errors.Is(err, actor.ErrActorBusy) {
@@ -115,7 +117,7 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 				}
 				return fail("prepare-sleep failed", err, !permanentConfigRPC(err))
 			}
-		case "prepared", "suspended", "updating":
+		case "prepared", "suspended":
 		default:
 			return fmt.Errorf("unexpected config switch phase %q", phase)
 		}
@@ -130,7 +132,7 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 			if permanentConfigRPC(err) {
 				return fail("volume update rejected", err, false)
 			}
-			return err
+			return fail("volume update failed", err, true)
 		}
 	}
 	if err := s.SetConfigSwitchVolumePhase(ctx, lease, "updated"); err != nil {
@@ -180,23 +182,24 @@ func permanentConfigRPC(err error) bool {
 		errors.Is(err, actor.ErrPinnedIdentityMismatch)
 }
 
-func exitConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lease store.ConfigSwitchLease,
+func (p *Provisioner) exitConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lease store.ConfigSwitchLease,
 	a store.ActorConfigAssignment, client AteAPI, reason string, cause error, retry bool) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+	exitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
-	phase, err := s.ConfigSwitchPhase(cleanup, lease, false)
+	phase, err := s.ConfigSwitchPhase(exitCtx, lease, false)
 	if err != nil {
 		return errors.Join(fmt.Errorf("config switch: %s", reason), cause, err)
 	}
-	current, err := client.GetActor(cleanup, b.Atespace, b.ActorName)
+	current, err := client.GetActor(exitCtx, b.Atespace, b.ActorName)
 	sameActor := err == nil && current.UID == b.ActorUID
 	actorGone := errors.Is(err, ateapi.ErrNotFound) || (err == nil && current.UID != "" && !sameActor)
-	if retry && actorGone {
+	recoveringUpdate := retry && phase == "updating"
+	if retry && actorGone && !recoveringUpdate {
 		reason, retry = "Actor UID changed or Actor disappeared", false
 	}
 	failure := errors.Join(fmt.Errorf("config switch: %s", reason), cause)
 	state := "active"
-	if !actorGone {
+	if !actorGone || recoveringUpdate {
 		if err != nil {
 			return errors.Join(failure, fmt.Errorf("confirm Actor state before releasing fence: %w", err))
 		}
@@ -225,13 +228,60 @@ func exitConfigSwitch(ctx context.Context, s *store.Store, b domain.Binding, lea
 		return failure
 	}
 	snapshotPending := state == "suspended" && (phase == "prepared" || phase == "suspended")
-	if retry && ((state != "active" && !snapshotPending) || phase == "updating") {
+	if recoveringUpdate {
+		if !oldMounted || targetMounted {
+			return failure
+		}
+		if ctx.Err() == nil {
+			exitCtx = ctx
+		}
+		check := func(ctx context.Context) error { _, err := s.ConfigSwitchPhase(ctx, lease, true); return err }
+		exitCtx = actor.WithLeaseCheck(exitCtx, check)
+		if err := p.restoreConfigSwitchActor(exitCtx, b, client, current, previous); err != nil {
+			return errors.Join(failure, fmt.Errorf("restore previous config template: %w", err))
+		}
+		state = "active"
+	} else if retry && state != "active" && !snapshotPending {
 		return failure
 	}
 	if !oldMounted {
 		previous = ""
 	}
-	return errors.Join(failure, s.ExitConfigSwitch(cleanup, lease, store.ConfigSwitchExit{
+	return errors.Join(failure, s.ExitConfigSwitch(exitCtx, lease, store.ConfigSwitchExit{
 		Phase: phase, ActorUID: b.ActorUID, State: state, Reason: reason, PreviousTemplate: previous, Retry: retry, PreserveMount: oldMounted || retry,
 	}))
+}
+
+func (p *Provisioner) restoreConfigSwitchActor(ctx context.Context, b domain.Binding, client AteAPI, current ateapi.Actor, template string) error {
+	adapter, err := p.HarnessAdapter(ctx, b.TenantID, b.AgentID)
+	if err != nil {
+		return err
+	}
+	if current.State == "ACTOR_STATE_SUSPENDED" {
+		if err := actor.CheckLease(ctx); err != nil {
+			return err
+		}
+		resumed, _, err := client.ResumeActor(ctx, b.Atespace, b.ActorName)
+		if err != nil {
+			return err
+		}
+		if resumed.State != "ACTOR_STATE_RUNNING" || resumed.UID != b.ActorUID ||
+			resumed.TemplateAtespace != b.Atespace || resumed.TemplateName != template {
+			return fmt.Errorf("resumed Actor state, identity or template changed")
+		}
+	}
+	if err := actor.CheckLease(ctx); err != nil {
+		return err
+	}
+	probed, err := p.Prober.Probe(ctx, registrationFor(b, adapter))
+	if err != nil {
+		return err
+	}
+	if probed.ActorUID != b.ActorUID || probed.HarnessID != b.HarnessID {
+		return actor.ErrPinnedIdentityMismatch
+	}
+	if !probed.ConfigGate.AllowsMaterialization(p.Profiles[b.ClusterID].SubstrateVersion) {
+		return fmt.Errorf("resumed Actor no longer reports config verification")
+	}
+	return nil
 }
