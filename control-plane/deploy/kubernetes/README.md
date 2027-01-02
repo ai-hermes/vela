@@ -412,6 +412,20 @@ outbox access. With `CONTROL_AUDIT_EVENTS_ENABLED=true`, verify
   and the `runtime-1` Agent from the authenticated Actor probe. It does not
   carry or import any API key.
 
+Legacy `credentialEnv` use is fail-closed (`docs/credential-obo-governance.md`
+§5.1, P7c): a profile using it loads only when the profile/ref pair appears on
+the operator-approved list read from `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE`
+and its `expiresAt` has not passed. The manifest ships that list in the
+separate `control-plane-credential-env-exemptions` ConfigMap (applied by
+`deploy-all.sh` from `control-plane.yaml`, not part of the manually managed
+`control-plane-routing`), mounted at `/etc/control-plane-exemptions` on the
+api/dispatcher/reconciler Deployments and the migration Job. It approves only
+`substrate`/`vela` until `2028-01-01T00:00:00Z`: renew the dated entry or
+migrate those refs to `credentialFiles` before then, otherwise startup fails
+closed. Existing deployments upgrading to this version must apply the new
+ConfigMap and the updated Deployments/Job (the exemptions env var and mount)
+together with the image.
+
 `deploy-all.sh` intentionally filters `control-plane-routing` out of the
 manifest apply and never overwrites it. Create it manually before the first
 deploy (or update it out of band), e.g.:
@@ -538,7 +552,8 @@ terminal requests are available in detail. Receipt replay keeps the original
    namespace-scoped cert), Secrets `control-plane-secrets` (`pg-password`,
    `migrate-database-url`, `database-url`, `actor-token`, `admin-token`), and ConfigMap
    `control-plane-routing` (`profiles.json` + `bootstrap.json`, created
-   manually). Provision the PostgreSQL roles once PostgreSQL is ready.
+   manually; the `control-plane-credential-env-exemptions` ConfigMap is
+   applied from `control-plane.yaml`). Provision the PostgreSQL roles once PostgreSQL is ready.
    Keep the four control-plane deployments at 0 replicas until the
    migration Job from `migrate.yaml` (currently
    `control-plane-migrate-v12`, schema v41) succeeds. It registers the bootstrap

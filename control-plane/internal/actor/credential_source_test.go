@@ -137,7 +137,7 @@ func TestResolverCredentialSourcesValidationAndCompatibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
-				map[string]Profile{"test": tc.profile}, time.Second, newTestPKI(t).routerTLS)
+				map[string]Profile{"test": tc.profile}, time.Second, newTestPKI(t).routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("NewResolver error = %v, want %q", err, tc.want)
 			}
@@ -155,7 +155,7 @@ func TestResolverCredentialSourcesValidationAndCompatibility(t *testing.T) {
 		RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"},
 		CredentialFiles: map[string]string{"file-ref": valid},
 		CredentialEnv:   map[string]string{"env-ref": "TEST_ACTOR_TOKEN"},
-	}}, time.Second, newTestPKI(t).routerTLS)
+	}}, time.Second, newTestPKI(t).routerTLS, WithCredentialEnvExemptions(approvedTestLegacyExemptions(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

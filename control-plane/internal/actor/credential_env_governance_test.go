@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +16,60 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+// approvedTestLegacyExemptions approves the legacy credentialEnv refs used by
+// the shared "test" profile in unit tests with a far-future expiry.
+func approvedTestLegacyExemptions(t *testing.T) CredentialEnvExemptions {
+	t.Helper()
+	exemptions, err := NewCredentialEnvExemptions([]CredentialEnvExemption{
+		{Profile: "test", Keys: []string{"vela", "env-ref"}, ExpiresAt: "2099-01-01T00:00:00Z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exemptions
+}
+
+func TestLoadCredentialEnvExemptions(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	valid := write("valid.json", `[{"profile":"legacy-a","keys":["vela","api-key"],"expiresAt":"2027-06-30T00:00:00Z"}]`)
+	exemptions, err := LoadCredentialEnvExemptions(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := exemptions.Status("legacy-a", map[string]string{"vela": "ENV_NAME"}, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)); got != CredentialEnvApprovedActive {
+		t.Fatalf("approved ref status = %q, want approved_active", got)
+	}
+	if _, err := LoadCredentialEnvExemptions(write("empty.json", `[]`)); err != nil {
+		t.Fatalf("empty approved list rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"unknown field", `[{"profile":"legacy-a","keys":["vela"],"expiresAt":"2027-01-01T00:00:00Z","extra":1}]`},
+		{"malformed json", `{"profile":"legacy-a"}`},
+		{"invalid entry", `[{"profile":"","keys":["vela"],"expiresAt":"2027-01-01T00:00:00Z"}]`},
+		{"trailing garbage", `[] []`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadCredentialEnvExemptions(write(tc.name+".json", tc.content)); err == nil {
+				t.Fatal("invalid exemptions file accepted")
+			}
+		})
+	}
+	if _, err := LoadCredentialEnvExemptions(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatal("missing exemptions file accepted")
+	}
+}
 
 func TestCredentialEnvInventory(t *testing.T) {
 	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)

@@ -68,6 +68,13 @@ func main() {
 			os.Exit(1)
 		}
 		var exemptions actor.CredentialEnvExemptions
+		if cfg.CredentialEnvExemptionsFile != "" {
+			exemptions, err = actor.LoadCredentialEnvExemptions(cfg.CredentialEnvExemptionsFile)
+			if err != nil {
+				logger.Error("load credentialEnv exemptions", "error", err)
+				os.Exit(1)
+			}
+		}
 		inventory := exemptions.Inventory(profiles, time.Now())
 		inventory.Log(ctx, logger)
 		credentialEnvMetrics.Observe(inventory)
@@ -76,7 +83,9 @@ func main() {
 			logger.Error("load router TLS material", "error", err)
 			os.Exit(1)
 		}
-		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout, routerTLS, actor.WithResponseMaxBytes(cfg.ActorResponseMaxBytes))
+		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout, routerTLS,
+			actor.WithResponseMaxBytes(cfg.ActorResponseMaxBytes),
+			actor.WithCredentialEnvExemptions(exemptions))
 		if err != nil {
 			logger.Error("create resolver", "error", err)
 			os.Exit(1)

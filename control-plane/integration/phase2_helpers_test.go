@@ -598,7 +598,13 @@ func newPhase2EnvWithAudit(t *testing.T, maxAggregates int, auditEnabled bool) *
 			EgressRules:   phase2EgressRules("pg-direct-tls.vela-runtime.svc.cluster.local"),
 		},
 	}
-	resolver, err := actor.NewResolver(db, profiles, 2*time.Second, pki.routerTLS)
+	exemptions, err := actor.NewCredentialEnvExemptions([]actor.CredentialEnvExemption{
+		{Profile: "substrate", Keys: []string{"vela"}, ExpiresAt: "2099-01-01T00:00:00Z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := actor.NewResolver(db, profiles, 2*time.Second, pki.routerTLS, actor.WithCredentialEnvExemptions(exemptions))
 	if err != nil {
 		t.Fatal(err)
 	}

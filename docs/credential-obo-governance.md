@@ -103,6 +103,12 @@ Actor → per-Actor EgressPolicy / Substrate 网关 → 集群内 OBO HTTP 代�
 `VELA_API_TOKEN` 是当前 Runtime 入站验证配置。内置 Runtime 和第三方部署可能依赖 env 装载。D6 须裁定是否分开交付 Resolver 去 env 与 Runtime 去 env，以及兼容装载的契约边界；在明确前保留现有入站鉴权。PostgreSQL、LLM 等现有依赖若仍持有长期凭据，按用途登记并逐项迁移，不能据 OBO 验收宣称整个 Actor 的进程环境已经无密钥。
 [Runtime v1 鉴权](runtime-protocol.md) · [内置 Runtime 装载](../runtime/src/server.ts)
 
+**P7c（#188）批准清单实现**：启动时从 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE`（JSON 数组，元素为 `{"profile","keys","expiresAt"}`，严格解码拒绝未知字段）读取运维维护的存量名单；未配置该文件时默认拒绝一切 `credentialEnv` 使用（fail-closed）。profile 的每个 `credentialEnv` 引用都必须出现在名单对应 profile 的 `keys` 中且 `expiresAt`（RFC3339）未过，否则 control-plane 启动失败；为存量新增引用或重新启用已到期引用同样拒绝。告警与指标沿用本节 `credential_env_in_use`、`vela_credential_env_profiles`、`vela_credential_env_in_use_total`，拒绝与告警均不包含引用名、环境变量名或值。
+
+**升级与运维操作（P7c）**：任何仍使用 `credentialEnv` 的部署在升级前必须配置 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE`，否则 api/dispatcher/reconciler（及带 bootstrap 的 migrate）启动失败。仓库随附配置仅批准现有 `substrate`/`vela` 一对，`expiresAt` 为 `2028-01-01T00:00:00Z`（本规范未设数字上限，仓库清单取 12 个月窗口）：本地 quickstart 使用 `control-plane/deploy/credential-env-exemptions.local.json`（见 `control-plane/README.md` 导出步骤）；Kubernetes 使用 `control-plane-credential-env-exemptions` ConfigMap，挂载到 `/etc/control-plane-exemptions` 并通过 `CONTROL_CREDENTIAL_ENV_EXEMPTIONS_FILE=/etc/control-plane-exemptions/credential-env-exemptions.json` 指向它（api/dispatcher/reconciler Deployment 与 migrate Job 均已接线）。存量部署升级时需应用新 ConfigMap 与更新后的 Deployment/Job；到期前运维必须续期新的带日期条目或迁移到 `credentialFiles`，否则到期后启动失败。
+
+**CredentialFiles 格式规则与运维注意（P7b，#392）**：`credentialFiles` 把 credential reference 映射到控制面进程可读的只读文件路径（相对控制面工作目录解释，通常由挂载提供），仅启动装载 profile 时读取一次。文件必须是常规文件且大小 ≤64KiB；内容去除首尾空白后即为入站 bearer token，长度 ≥16 字符，且不得包含 CR/LF/NUL。任一条件不满足（含引用或路径为空、路径含 NUL）都按"该引用未配置"处理，profile 装载失败，错误不泄露路径或值。回滚与轮换注意：合入 #392 之前的旧版本控制面对 profile 严格解码，遇到未知字段 `credentialFiles` 会拒绝整个 profile，回滚前必须先移除或迁移该配置；凭据文件只在启动时读取，Secret 轮换后必须重启 control-plane 才生效。
+
 ### 5.2 受支持组件清单与 Lab 验收
 
 - 受支持组件复用样例的 OIDC 验签、受限出站及 OAuth 换票能力，在代理内部使用换票结果。发布清单包括版本化镜像、集群内 Service、Deployment、最小权限 ServiceAccount/RBAC、网络策略、非密钥 ConfigMap、按引用提供的 Secret/TLS/CA、监控和运维手册。样例已有 Deployment、Service 和配置模板可供复用。运维手册覆盖配置发布、凭据轮换、灰度、撤销及回滚。
