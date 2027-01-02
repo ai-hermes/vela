@@ -6,6 +6,9 @@ CREATE TABLE vela.binding_rollback_states (
     revert_epoch bigint NOT NULL DEFAULT 0 CHECK (revert_epoch >= 0),
     reconciled_epoch bigint NOT NULL DEFAULT 0 CHECK (reconciled_epoch >= 0 AND reconciled_epoch <= revert_epoch),
     suspend_worker text NULL,
+    suspend_worker_uid text NULL,
+    suspend_lease_owner text NULL,
+    suspend_lease_epoch bigint NULL,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 

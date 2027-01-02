@@ -28,8 +28,9 @@ import (
 )
 
 type fakeActorState struct {
-	UID   string
-	State string
+	UID    string
+	State  string
+	Worker string
 }
 
 type fakePolicyState struct {
@@ -164,7 +165,25 @@ func (f *fakeDedicatedAte) forceActorState(name, state string) {
 	if entry.UID == "" {
 		entry.UID = "uid-" + name
 	}
+	if entry.Worker == "" {
+		entry.Worker = "worker-" + name
+	}
 	entry.State = state
+	f.actors[name] = entry
+}
+
+func (f *fakeDedicatedAte) setActorWorker(name, worker string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureMapsLocked()
+	entry := f.actors[name]
+	if entry.UID == "" {
+		entry.UID = "uid-" + name
+	}
+	if entry.State == "" {
+		entry.State = "ACTOR_STATE_RUNNING"
+	}
+	entry.Worker = worker
 	f.actors[name] = entry
 }
 
@@ -190,7 +209,7 @@ func (f *fakeDedicatedAte) GetActor(_ context.Context, atespace, name string) (a
 	if state == "" {
 		state = "ACTOR_STATE_RUNNING"
 	}
-	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: state}, nil
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: state, WorkerName: entry.Worker}, nil
 }
 
 func (f *fakeDedicatedAte) DeleteActor(_ context.Context, atespace, name string) error {
@@ -251,7 +270,7 @@ func (f *fakeDedicatedAte) CreateActor(ctx context.Context, atespace, name, temp
 			uid = f.nextCreateUID
 			f.nextCreateUID = ""
 		}
-		entry = fakeActorState{UID: uid, State: "ACTOR_STATE_SUSPENDED"}
+		entry = fakeActorState{UID: uid, State: "ACTOR_STATE_SUSPENDED", Worker: "worker-" + name}
 		f.actors[name] = entry
 	}
 	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_SUSPENDED"}, nil
@@ -308,11 +327,14 @@ func (f *fakeDedicatedAte) ResumeActor(_ context.Context, atespace, name string)
 	f.ensureMapsLocked()
 	entry, ok := f.actors[name]
 	if !ok {
-		entry = fakeActorState{UID: "uid-" + name}
+		entry = fakeActorState{UID: "uid-" + name, Worker: "worker-" + name}
+	}
+	if entry.Worker == "" {
+		entry.Worker = "worker-" + name
 	}
 	entry.State = "ACTOR_STATE_RUNNING"
 	f.actors[name] = entry
-	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_RUNNING"}, true, nil
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_RUNNING", WorkerName: entry.Worker}, true, nil
 }
 
 func (f *fakeDedicatedAte) SuspendActor(_ context.Context, atespace, name string) (ateapi.Actor, error) {
@@ -325,11 +347,14 @@ func (f *fakeDedicatedAte) SuspendActor(_ context.Context, atespace, name string
 	f.ensureMapsLocked()
 	entry, ok := f.actors[name]
 	if !ok {
-		entry = fakeActorState{UID: "uid-" + name}
+		entry = fakeActorState{UID: "uid-" + name, Worker: "worker-" + name}
+	}
+	if entry.Worker == "" {
+		entry.Worker = "worker-" + name
 	}
 	entry.State = "ACTOR_STATE_SUSPENDED"
 	f.actors[name] = entry
-	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_SUSPENDED"}, nil
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_SUSPENDED", WorkerName: entry.Worker}, nil
 }
 
 type dedicatedProber struct{}
