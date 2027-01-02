@@ -34,7 +34,7 @@ acts as the control plane over HTTP/SSE (submit, poll, stream, tools, cleanup).
 
 ## Case groups
 
-Currently implemented (v2 §10.3 items 1–9):
+Currently implemented (v2 §10.3 items 1–9 plus the v2 §7.6 `modelSelection` group):
 
 | File | Group | Coverage |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ Currently implemented (v2 §10.3 items 1–9):
 | `test/handoff.test.mjs` | 7 — Handoff / agent identity | spawned targets run with `VELA_HANDOFF_DEMO=1` (decision M explicit switch); capability-gated on `features.handoff` / `features.agentIdentity`; when `handoff` is advertised (`openai-agents` declares `"live+history"` only with the switch): script the mock model through offered non-built-in handoff tools (no `transfer_to_*` name dependency; root tool → handoff 1 → handoff 2 → target tool → answer), identify records by `kind:"handoff"`, verify `agent`/`handoffFrom`/handoff `parentCallId` chain, target non-nested tools carry the producing `agent` with `parentCallId:null`, live progress `tools[]` carries `kind`/`parentCallId`/`agent`, pagination passthrough, `instructionsSummary` ≤512 and not the full system instructions, and persistence across a process restart; when only `agentIdentity` is advertised: verify agent on tool records/progress; when absent/false (`pi-durable`, `langgraph`): verify honest absence and skip explicitly |
 | `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; default-off runtime asserts no pending capabilities (including `handoff`, `agentIdentity`) are declared; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
 | `test/fields.test.mjs` | 8 — Reserved fields (`usage`/`config`/`artifacts`) | capability-gated `runUsage` shape on terminal GET (per-model required fields, optional unknown counters omitted, reported counters may be 0); `config` echo and duplicate-`requestId` idempotency (no override/409), with an explicit skip for the `verify` branch when only `"echo"` is advertised; §7.2 `artifacts` validation (`/input kind:"result"` >64 items / >2 KiB item / unknown artifact or payload field / missing uri → 400), valid result refs accepted and reach the model (model free text is not parsed as refs), `call_agent` fixed schema + permissive argument validation (extra item fields dropped without failure, invalid bounds fail without parking); D3a `publish_artifact` cases gated on `features.artifacts`: an undeclared producer omits GET `artifacts` and answers §4.2 with 404, while a declared producer publishes a workspace file, exposes `{uri:"vela-runtime-artifact:…", name, mediaType, size, digest}` on GET, serves the same bytes/digest on §4.2 with `nosniff`, rejects out-of-workspace paths/symlink escapes/directories/oversize files, keeps duplicate names independent, survives source mutation and a process restart without duplicate records; runs with `VELA_DURABLE_PENDING=1` so `/input` and `call_agent` are available |
+| `test/model-selection.test.mjs` | v2 §7.6 — Per-request model selection | skipped when `features.modelSelection` is absent/false, or fails when `TCK_MODEL_SELECTION_REQUIRED=1`; invalid shape `400 invalid model`; unavailable model `400 model not available`; duplicate `requestId` replays the original submission without validating or comparing `model`; GET echoes the effective model and any answer provider/model matches it; per-submission switching within one conversation (including an omitted model returning to the deployment default); `/input kind:"message"` created submissions inherit the target model; restart recovery keeps using the persisted model. Runs with `VELA_DURABLE_PENDING=1` and `VELA_APPROVAL_TOOLS=bash` so `/input` and pending approvals are available |
 
 Group 7 scripts multi-agent handoffs through the mock model's scripted tool calls: the
 turn function inspects `call.body.tools` (`offeredToolNames` in `lib/flow.mjs`) and picks offered
@@ -60,6 +61,20 @@ targets with `VELA_DURABLE_PENDING=1` and small `VELA_ARTIFACT_MAX_BYTES` /
 `VELA_ARTIFACT_MAX_TOTAL_BYTES` limits so the D3a over-limit cases stay fast. Default-off pending
 capability honesty remains covered by groups 1/2/9; `features.artifacts` is independent of durable
 pending and is covered by group 8 for all three built-in adapters after D3b.
+
+The model-selection group configures spawned targets with `VELA_LLM_PROVIDER=openai-compatible`,
+`VELA_LLM_MODEL=mock-model` and the mock OpenAI-compatible endpoint. It adds one selectable model
+on the same provider through both runtime conventions: `VELA_TEST_LLM_EXTRA_MODEL_ID` (TS
+runtimes: pi-durable) and `VELA_LLM_AVAILABLE_MODELS` (Python SDK / LangGraph; comma-separated,
+in addition to the default `VELA_LLM_MODEL`). The default model refs are
+`openai-compatible:mock-model` (deployment default), `openai-compatible:mock-model-a` (the
+extra selectable model) and `tck-unconfigured:missing-model` (unavailable: an unconfigured
+provider). Override them with `TCK_MODEL_SELECTION_MODEL`, `TCK_MODEL_SELECTION_DEFAULT` and
+`TCK_MODEL_SELECTION_UNAVAILABLE` (`provider:id` form); the harness passes the selectable model
+id to the runtimes through the two env vars above. External targets must configure those
+models as available and set the TCK variables (restart is skipped in external mode). Set
+`TCK_MODEL_SELECTION_REQUIRED=1` in CI/integration to fail instead of skip when the capability
+is not advertised.
 
 The bundled adapter cases cover clarification target validation (unknown-target `404`,
 non-clarification-target `400`). For a positive round trip, group 6 also launches
