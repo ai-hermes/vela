@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import {
@@ -13,8 +12,7 @@ import type { RunBudgetConfig } from "../../run-budget.js";
 import { SubmissionPricingDoc } from "./submission-pricing.js";
 
 export type BudgetCallContext = { conversationId: number; context: Context };
-export const budgetCallContext = new AsyncLocalStorage<BudgetCallContext>();
-let lastBudgetCall: BudgetCallContext | undefined;
+const budgetContextByPayload = new WeakMap<object, BudgetCallContext>();
 
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -101,13 +99,13 @@ export function createPiRunBudgetExtension(
         },
       }),
       hook(GenerationTask, {
-        async beforeRequest(_request, api, context) {
-          const value = {
-            conversationId: api.conversationId as unknown as number,
-            context,
-          };
-          lastBudgetCall = value;
-          budgetCallContext.enterWith(value);
+        async beforeProviderRequest({ payload }, api, context) {
+          if (payload !== null && typeof payload === "object") {
+            budgetContextByPayload.set(payload, {
+              conversationId: api.conversationId as unknown as number,
+              context,
+            });
+          }
           return undefined;
         },
         async afterResponse(message, api, context) {
@@ -146,15 +144,17 @@ export function wrapModelsWithRunBudget(
     const wrappedOptions = {
       ...requestOptions,
       onPayload: async (params: unknown, sentModel: Model<Api>) => {
-        const call = lastBudgetCall ?? budgetCallContext.getStore();
+        const original = await originalOnPayload(params, sentModel);
+        const key = original ?? params;
+        const call = key !== null && typeof key === "object"
+          ? budgetContextByPayload.get(key) : undefined;
         const h = harness();
-        if (!call || !h) return originalOnPayload(params, sentModel);
+        if (!call || !h) return original;
         const found = await budgetForHarness(h, call.conversationId, call.context);
-        if (!found) return originalOnPayload(params, sentModel);
+        if (!found) return original;
         const gate = await gateFor(found.harness, found.owner, found.doc, call.context);
         const before = await inspectPiRunBudget(found.harness, found.owner, call.context);
         if (before?.active?.id !== undefined) await gate.recoverTurn(before.active.id);
-        const original = await originalOnPayload(params, sentModel);
         let payload = (original ?? params) as Record<string, unknown>;
         for (;;) {
           const snapshot = await inspectPiRunBudget(found.harness, found.owner, call.context);
