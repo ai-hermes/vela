@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
@@ -105,6 +106,12 @@ func (p *Provisioner) ApplyConfigSwitch(ctx context.Context, s *store.Store, b d
 	updated := current.TemplateAtespace == b.Atespace && current.TemplateName == *a.DerivedTemplate
 	if phase == "updated" && !updated {
 		return fail("Actor no longer uses confirmed template", nil, false)
+	}
+	forceRemount := a.LastError != nil && strings.HasPrefix(*a.LastError, store.ConfigMismatchReason)
+	if forceRemount && updated && phase != "updated" && phase != "updating" {
+		// A typed 409 means the volume content cannot be trusted even when the
+		// template name already matches. Force suspend/update/resume to remount.
+		updated = false
 	}
 	if !updated {
 		switch phase {

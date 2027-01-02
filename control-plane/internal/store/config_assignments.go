@@ -72,6 +72,28 @@ type AssignmentUpdate struct {
 
 var ErrAssignmentTransition = errors.New("invalid assignment state transition")
 
+// ConfigMismatchReason records that the runtime rejected a pinned digest with
+// typed 409 config mismatch. The mounted set is preserved for re-verification.
+const ConfigMismatchReason = "actor config mismatch"
+
+// MarkConfigAssignmentStale keeps the old mounted revision set and schedules
+// reconciler re-verification after a runtime config mismatch.
+func (s *Store) MarkConfigAssignmentStale(ctx context.Context, bindingID uuid.UUID, actorUID, reason string) (bool, error) {
+	if reason == "" {
+		reason = ConfigMismatchReason
+	}
+	result, err := s.pool.Exec(ctx, `UPDATE vela.actor_config_assignments
+SET status = 'stale', blocked_reason = NULL, retry_at = NULL, attempts = 0,
+    last_error = $3, updated_at = clock_timestamp()
+WHERE binding_id = $1 AND actor_uid = $2 AND status NOT IN ('retired', 'applying') AND switch_phase IS NULL
+  AND NOT (status = 'stale' AND last_error LIKE $4 || '%')`,
+		bindingID, actorUID, reason, ConfigSwitchFailurePrefix)
+	if err != nil {
+		return false, fmt.Errorf("mark actor config assignment stale: %w", err)
+	}
+	return result.RowsAffected() == 1, nil
+}
+
 func (s *Store) EnsureActorConfigAssignment(ctx context.Context, key AssignmentKey) (ActorConfigAssignment, error) {
 	if err := ensureActorConfigAssignment(ctx, s.pool, key, false); err != nil {
 		return ActorConfigAssignment{}, err
@@ -89,6 +111,33 @@ ON CONFLICT (binding_id, actor_uid) DO NOTHING`, key.BindingID, key.ActorUID, sh
 		return fmt.Errorf("ensure actor config assignment: %w", err)
 	}
 	return nil
+}
+
+// ConfigSwitchKind returns the active aggregate switch kind for a binding, or
+// an empty string when the binding is not inside a config_switching fence.
+func (s *Store) ConfigSwitchKind(ctx context.Context, bindingID uuid.UUID) (string, error) {
+	var kind string
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(switch_kind, '') FROM vela.aggregate_bindings
+WHERE active_binding_id = $1`, bindingID).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read aggregate switch kind: %w", err)
+	}
+	return kind, nil
+}
+
+// ConfigLayerFailed reports a permanent config bundle failure for a digest.
+func (s *Store) ConfigLayerFailed(ctx context.Context, tenantID, digest string) (bool, error) {
+	var failed bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+SELECT FROM vela.config_bundles WHERE tenant_id = $1 AND config_digest = $2
+  AND schema_version = 1 AND status = 'failed')`, tenantID, digest).Scan(&failed)
+	if err != nil {
+		return false, fmt.Errorf("read config layer failure: %w", err)
+	}
+	return failed, nil
 }
 
 // ClaimActorConfigAssignment returns pgx.ErrNoRows if the lease is unavailable.

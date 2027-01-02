@@ -48,11 +48,11 @@ SET status = 'applying', switch_phase = 'claimed', attempts = LEAST(attempts, 63
     derived_template = $7, base_template = $8, base_uid = $9, base_version = $10,
     lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
 WHERE `+assignmentLeaseGuard+` AND status = 'pending' AND switch_phase IS NULL
-  AND NOT (desired_digests <@ mounted_digests)
+  AND (NOT (desired_digests <@ mounted_digests) OR last_error LIKE $11 || '%')
   AND target_digest IS NOT DISTINCT FROM (SELECT digest FROM vela.agent_config_revisions
     WHERE tenant_id = $5 AND agent_id = $6 AND status = 'active')`,
 			plan.BindingID, plan.ActorUID, plan.Owner, plan.Epoch, b.TenantID, b.AgentID,
-			target.TemplateName, target.BaseTemplate, target.BaseUID, strconv.FormatInt(target.BaseVersion, 10))
+			target.TemplateName, target.BaseTemplate, target.BaseUID, strconv.FormatInt(target.BaseVersion, 10), ConfigMismatchReason)
 		if err == nil && rows.RowsAffected() != 1 {
 			return pgx.ErrNoRows
 		}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -247,6 +249,110 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	}
 }
 
+func TestDispatcherConfigMismatchMarksStaleAndRetries(t *testing.T) {
+	id, bindingID := uuid.New(), uuid.New()
+	created := time.Now()
+	storeStub := &dispatchStoreStub{
+		request: domain.Request{ID: id, BindingID: bindingID, TenantID: "tenant", AgentID: uuid.New(),
+			RequestID: "req", Status: "queued", CreatedAt: created},
+		binding: domain.Binding{ID: bindingID, TenantID: "tenant", ActorUID: "actor-uid"},
+	}
+	storeStub.binding.AgentID = storeStub.request.AgentID
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submitError: fmt.Errorf("%w: config mismatch", actor.ErrConfigMismatch)}
+	dispatcher := testDispatcher(storeStub, queue, runtime)
+	dispatcher.Now = func() time.Time { return created.Add(time.Second) }
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if !storeStub.staleMarked || storeStub.staleBinding != bindingID || storeStub.staleReason != store.ConfigMismatchReason {
+		t.Fatalf("assignment stale mark = %t/%s/%q", storeStub.staleMarked, storeStub.staleBinding, storeStub.staleReason)
+	}
+	if storeStub.failed || storeStub.admitted || runtime.submitCalls != 1 || len(queue.acks) != 0 {
+		t.Fatalf("config mismatch failed=%t admitted=%t submits=%d acks=%v",
+			storeStub.failed, storeStub.admitted, runtime.submitCalls, queue.acks)
+	}
+	if storeStub.dispatchCalls != 0 || storeStub.request.DispatchAttempts != 0 ||
+		storeStub.deferCalls != 1 || !storeStub.nextAttemptAt.After(dispatcher.Now()) {
+		t.Fatalf("config mismatch retry failures=%d attempts=%d defers=%d next=%v",
+			storeStub.dispatchCalls, storeStub.request.DispatchAttempts, storeStub.deferCalls, storeStub.nextAttemptAt)
+	}
+}
+
+func TestDispatcherConfigWaitTimeoutSettlesUnavailableRevision(t *testing.T) {
+	id := uuid.New()
+	created := time.Now().Add(-defaultConfigWait - time.Second)
+	storeStub := &dispatchStoreStub{request: domain.Request{
+		ID: id, BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+		RequestID: "req", Status: "queued", CreatedAt: created,
+	}, configPin: &domain.ConfigReference{RevisionID: "rev", Digest: "sha256:abc"},
+		gate: domain.BindingConfigGate{Mode: "verify", SubstrateVersion: domain.ConfigImageVolumeVersion, MeasuredAt: time.Now()}}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submitError: fmt.Errorf("%w: config mismatch", actor.ErrConfigMismatch)}
+	dispatcher := testDispatcher(storeStub, queue, runtime)
+	dispatcher.Now = time.Now
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if !storeStub.failed || storeStub.failureResult != `{"status":"actor_failed","reason":"config_revision_unavailable"}` ||
+		storeStub.lastError != "config revision unavailable" || len(queue.acks) != 1 {
+		t.Fatalf("config wait timeout failed=%t result=%s lastError=%q acks=%v",
+			storeStub.failed, storeStub.failureResult, storeStub.lastError, queue.acks)
+	}
+}
+
+func TestDeferFencedDispatchTimesOutOnlyMaterializedConfigWait(t *testing.T) {
+	id := uuid.New()
+	created := time.Now().Add(-defaultConfigWait - time.Second)
+	request := domain.Request{ID: id, BindingID: uuid.New(), RequestID: "req", Status: "queued", CreatedAt: created}
+	binding := domain.Binding{ID: request.BindingID, ClusterID: "cluster"}
+	verifyGate := domain.BindingConfigGate{Mode: "verify", SubstrateVersion: domain.ConfigImageVolumeVersion, MeasuredAt: time.Now()}
+	pin := &domain.ConfigReference{RevisionID: "rev", Digest: "sha256:abc"}
+	cases := []struct {
+		name   string
+		pin    *domain.ConfigReference
+		gate   domain.BindingConfigGate
+		kind   string
+		cause  error
+		allow  bool
+		settle bool
+	}{
+		{"pinned verify config fence", pin, verifyGate, "config", domain.ErrAggregateConfigSwitching, true, true},
+		{"pinned verify not mounted", pin, verifyGate, "", store.ErrDispatchConfigNotMounted, true, true},
+		{"unpinned config fence", nil, verifyGate, "config", domain.ErrAggregateConfigSwitching, true, false},
+		{"echo binding", pin, domain.BindingConfigGate{Mode: "echo"}, "config", domain.ErrAggregateConfigSwitching, true, false},
+		{"egress fence", pin, verifyGate, "egress", domain.ErrAggregateConfigSwitching, true, false},
+		{"recover fence", pin, verifyGate, "recover", domain.ErrAggregateConfigSwitching, true, false},
+		{"suspending fence", pin, verifyGate, "config", ErrAggregateSuspending, true, false},
+		{"state changed", pin, verifyGate, "config", domain.ErrAggregateStateChanged, true, false},
+		{"post-Submit unknown", pin, verifyGate, "config", domain.ErrAggregateConfigSwitching, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			storeStub := &dispatchStoreStub{request: request, configPin: tc.pin, gate: tc.gate, switchKind: tc.kind}
+			queue := &dispatchStreamStub{}
+			dispatcher := testDispatcher(storeStub, queue, &actorStub{})
+			dispatcher.Now = time.Now
+			if !dispatcher.deferFencedDispatch(context.Background(), stream.Message{ID: "1-0"}, request,
+				binding, dispatcher.Logger, tc.cause, tc.allow) {
+				t.Fatal("fence wait was not handled")
+			}
+			if tc.settle {
+				if !storeStub.failed || storeStub.failureResult != `{"status":"actor_failed","reason":"config_revision_unavailable"}` ||
+					storeStub.lastError != "config revision unavailable" || len(queue.acks) != 1 {
+					t.Fatalf("fence timeout failed=%t result=%s lastError=%q acks=%v",
+						storeStub.failed, storeStub.failureResult, storeStub.lastError, queue.acks)
+				}
+				return
+			}
+			if storeStub.failed || storeStub.deferCalls != 1 || storeStub.request.DispatchAttempts != 0 || len(queue.acks) != 0 {
+				t.Fatalf("unexpected config settlement failed=%t defers=%d attempts=%d acks=%v",
+					storeStub.failed, storeStub.deferCalls, storeStub.request.DispatchAttempts, queue.acks)
+			}
+		})
+	}
+}
+
 func TestDispatcherSkipsAttemptBeforeBackoffElapses(t *testing.T) {
 	id := uuid.New()
 	next := time.Now().Add(time.Minute)
@@ -431,6 +537,8 @@ func (r staticResolver) Resolve(context.Context, domain.Request) (actor.Runtime,
 	return r.runtime, nil
 }
 
+func (staticResolver) SubstrateVersion(string) string { return domain.ConfigImageVolumeVersion }
+
 type dispatchStoreStub struct {
 	request        domain.Request
 	binding        domain.Binding
@@ -446,14 +554,34 @@ type dispatchStoreStub struct {
 	deferCalls     int
 	nextAttemptAt  time.Time
 	toolCallPin    *domain.ToolCallRequestPin
+	staleMarked    bool
+	staleBinding   uuid.UUID
+	staleReason    string
+	failureResult  string
+	configPin      *domain.ConfigReference
+	gate           domain.BindingConfigGate
+	switchKind     string
+}
+
+func (s *dispatchStoreStub) GetBindingConfigGate(context.Context, uuid.UUID) (domain.BindingConfigGate, error) {
+	return s.gate, nil
+}
+
+func (s *dispatchStoreStub) ConfigSwitchKind(context.Context, uuid.UUID) (string, error) {
+	return s.switchKind, nil
+}
+
+func (s *dispatchStoreStub) MarkConfigAssignmentStale(_ context.Context, bindingID uuid.UUID, _ string, reason string) (bool, error) {
+	s.staleMarked, s.staleBinding, s.staleReason = true, bindingID, reason
+	return true, nil
 }
 
 func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error) {
 	return "", nil
 }
 
-func (*dispatchStoreStub) GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error) {
-	return nil, nil
+func (s *dispatchStoreStub) GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error) {
+	return s.configPin, nil
 }
 
 func (s *dispatchStoreStub) GetRequestToolCallPin(context.Context, uuid.UUID) (*domain.ToolCallRequestPin, error) {
@@ -516,6 +644,7 @@ func (s *dispatchStoreStub) SettleRequest(_ context.Context, input domain.Settle
 	}
 	s.failed = true
 	s.failureMessage = input.LastError
+	s.failureResult = string(input.Result)
 	s.lastError = input.LastError
 	s.request.Status = "failed"
 	s.request.DispatchNextAttemptAt = nil
