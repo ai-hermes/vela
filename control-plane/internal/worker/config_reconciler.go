@@ -94,11 +94,34 @@ func (r *ConfigReconciler) Reconcile(ctx context.Context) error {
 			}
 		}()
 	}
+	if r.Switch != nil {
+		r.reconcileSharedSwitches(ctx, &workers, batch)
+	}
 	workers.Wait()
 	if len(ids) < batch {
 		r.cursor = uuid.Nil
 	}
 	return nil
+}
+
+func (r *ConfigReconciler) reconcileSharedSwitches(ctx context.Context, workers *sync.WaitGroup, batch int) {
+	leases, err := r.Store.ClaimDrainedSharedConfigSwitches(ctx, uuid.NewString(), time.Minute, batch)
+	if err != nil {
+		r.Logger.Warn("scan shared config switches", "error", err)
+		return
+	}
+	for _, lease := range leases {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			op, cancel := context.WithTimeout(ctx, 55*time.Second)
+			defer cancel()
+			if err := r.Switch.ApplySharedConfigSwitch(op, r.Store, lease); err != nil &&
+				!errors.Is(err, domain.ErrAggregateStateChanged) {
+				r.Logger.Warn("reconcile shared config switch", "binding_id", lease.BindingID, "fence_epoch", lease.Epoch, "error", err)
+			}
+		}()
+	}
 }
 
 func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
