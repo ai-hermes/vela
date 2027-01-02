@@ -80,10 +80,85 @@ FROM vela.binding_rollback_states WHERE binding_id = $1`, bindingID).Scan(&worke
 	return record, nil
 }
 
+// MarkRevertPending records that a guarded Revert RPC is about to be issued and
+// returns whether a previous unknown result was already marked. Callers must not
+// clear an earlier unknown result merely because a retry guard rejected.
+func (s *Store) MarkRevertPending(ctx context.Context, lease ConfigSwitchLease, bindingID uuid.UUID) (bool, error) {
+	if bindingID == uuid.Nil || bindingID != lease.BindingID {
+		return false, errors.New("revert pending marker requires the leased binding")
+	}
+	var previous bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := lockRollbackLease(ctx, tx, lease); err != nil {
+			return err
+		}
+		err := tx.QueryRow(ctx, `SELECT revert_pending FROM vela.binding_rollback_states
+WHERE binding_id = $1 FOR UPDATE`, bindingID).Scan(&previous)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("load revert pending marker: %w", err)
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO vela.binding_rollback_states (binding_id, revert_pending)
+VALUES ($1, true) ON CONFLICT (binding_id) DO UPDATE
+SET revert_pending = true, updated_at = clock_timestamp()`, bindingID)
+		if err != nil {
+			return fmt.Errorf("set revert pending marker: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("mark revert pending marker: %w", err)
+	}
+	return previous, nil
+}
+
+// SetRevertPending records that a guarded Revert RPC is about to be issued
+// under the recovery lease. The marker survives an interrupted Revert or epoch
+// write so a later takeover completes the rollback instead of reopening
+// dispatch with unverified references; BeginRollbackEpoch clears it in the same
+// transaction that advances the epoch.
+func (s *Store) SetRevertPending(ctx context.Context, lease ConfigSwitchLease, bindingID uuid.UUID, pending bool) error {
+	if bindingID == uuid.Nil || bindingID != lease.BindingID {
+		return errors.New("revert pending marker requires the leased binding")
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := lockRollbackLease(ctx, tx, lease); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO vela.binding_rollback_states (binding_id, revert_pending)
+VALUES ($1, $2) ON CONFLICT (binding_id) DO UPDATE
+SET revert_pending = EXCLUDED.revert_pending, updated_at = clock_timestamp()`,
+			bindingID, pending)
+		if err != nil {
+			return fmt.Errorf("set revert pending marker: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("set revert pending marker: %w", err)
+	}
+	return nil
+}
+
+// RevertPending reports whether a guarded Revert RPC is in flight or was
+// interrupted before its rollback epoch was persisted.
+func (s *Store) RevertPending(ctx context.Context, bindingID uuid.UUID) (bool, error) {
+	var pending bool
+	err := s.pool.QueryRow(ctx, `SELECT revert_pending FROM vela.binding_rollback_states WHERE binding_id = $1`, bindingID).Scan(&pending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("load revert pending marker: %w", err)
+	}
+	return pending, nil
+}
+
 // BeginRollbackEpoch advances the binding's Revert epoch once under the active
 // recovery lease and captures every runtime reference that existed at Revert.
 // References are keyed by (binding, revert_epoch, submission_id), so objects
-// created after recovery cannot be mistaken for an earlier epoch.
+// created after recovery cannot be mistaken for an earlier epoch. The
+// pending-revert marker is cleared in the same transaction: a committed epoch
+// means the Revert was durable and no takeover needs to redo it.
 func (s *Store) BeginRollbackEpoch(ctx context.Context, lease ConfigSwitchLease, bindingID uuid.UUID) (int64, error) {
 	if bindingID == uuid.Nil || bindingID != lease.BindingID {
 		return 0, errors.New("rollback epoch requires the leased binding")
@@ -95,7 +170,8 @@ func (s *Store) BeginRollbackEpoch(ctx context.Context, lease ConfigSwitchLease,
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO vela.binding_rollback_states (binding_id, revert_epoch)
 VALUES ($1, 1) ON CONFLICT (binding_id) DO UPDATE
-SET revert_epoch = vela.binding_rollback_states.revert_epoch + 1, updated_at = clock_timestamp()
+SET revert_epoch = vela.binding_rollback_states.revert_epoch + 1,
+    revert_pending = false, updated_at = clock_timestamp()
 RETURNING revert_epoch`, bindingID).Scan(&epoch); err != nil {
 			return fmt.Errorf("advance rollback epoch: %w", err)
 		}
@@ -256,7 +332,10 @@ func (s *Store) FinishSuspendedRecovery(ctx context.Context, lease ConfigSwitchL
     switch_kind = NULL, switch_phase = NULL, lease_owner = NULL, lease_expires_at = NULL,
     recovery_dispatch_request_id = NULL, last_error = NULL, suspended_at = NULL,
     last_activity_at = clock_timestamp(), updated_at = clock_timestamp()
-WHERE `+switchDrainOwner+` AND a.switch_kind = 'recover'`,
+WHERE `+switchDrainOwner+` AND a.switch_kind = 'recover'
+  AND NOT EXISTS (SELECT FROM vela.binding_rollback_states st
+    WHERE st.binding_id = a.active_binding_id
+      AND (st.revert_pending OR st.revert_epoch > st.reconciled_epoch))`,
 		lease.BindingID, lease.Owner, lease.Epoch)
 	if err == nil && rows.RowsAffected() != 1 {
 		return domain.ErrAggregateStateChanged

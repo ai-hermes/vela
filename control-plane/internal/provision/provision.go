@@ -741,9 +741,63 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	if err := checkLease(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("%w: revalidate lease before resume: %w", ErrProvisionFailed, err)
 	}
+	recoverAbnormal := func() (bool, error) {
+		return p.recoverAbnormalSuspendedResume(ctx, ateClient, profile, binding, owner, epoch, harnessAdapter)
+	}
+	// Complete any Revert that was in flight when a previous recovery attempt
+	// was interrupted: the marker is set under a recovery fence before the
+	// Revert RPC and cleared when the epoch is persisted. A SUSPENDED Actor
+	// means the Revert applied remotely, so the epoch must be advanced and the
+	// captured references GET-checked before dispatch reopens; a CRASHED Actor
+	// falls through to the abnormal-resume path, which retries the guarded
+	// Revert under a fresh recovery fence.
+	if s, ok := p.Store.(*store.Store); ok {
+		pendingRevert, err := s.RevertPending(ctx, binding.ID)
+		if err != nil {
+			wrapped := fmt.Errorf("check pending revert: %w", err)
+			markFailed(wrapped)
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+		}
+		if pendingRevert {
+			current, err := ateClient.GetActor(ctx, binding.Atespace, binding.ActorName)
+			if err != nil {
+				wrapped := fmt.Errorf("read actor for pending revert: %w", err)
+				markFailed(wrapped)
+				return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+			}
+			if current.UID != binding.ActorUID {
+				wrapped := fmt.Errorf("pending revert actor uid %q does not match bound uid %q", current.UID, binding.ActorUID)
+				markFailed(wrapped)
+				return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+			}
+			if current.State == "ACTOR_STATE_SUSPENDED" {
+				recovered, err := p.completeSuspendedPendingRevert(ctx, ateClient, profile, binding, owner, epoch, harnessAdapter)
+				if err != nil {
+					wrapped := fmt.Errorf("complete pending revert: %w", err)
+					markFailed(wrapped)
+					return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+				}
+				if !recovered {
+					wrapped := errors.New("pending revert completion unavailable")
+					markFailed(wrapped)
+					return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+				}
+				logger.Info("dedicated actor recovered after pending revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
+				return bindingID, nil
+			}
+		}
+	}
 	resumed, _, err := ateClient.ResumeActor(ctx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
+		if recovered, recoverErr := recoverAbnormal(); recoverErr != nil {
+			wrapped := fmt.Errorf("recover abnormal resume: %w", recoverErr)
+			markFailed(wrapped)
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+		} else if recovered {
+			logger.Info("dedicated actor recovered after guarded revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
+			return bindingID, nil
+		}
 		wrapped := fmt.Errorf("resume actor: %w", err)
 		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
@@ -758,6 +812,14 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	}
 	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
 	if err != nil {
+		if recovered, recoverErr := recoverAbnormal(); recoverErr != nil {
+			wrapped := fmt.Errorf("recover abnormal resume: %w", recoverErr)
+			markFailed(wrapped)
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+		} else if recovered {
+			logger.Info("dedicated actor recovered after guarded revert", "actor_uid", binding.ActorUID, "binding_id", bindingID)
+			return bindingID, nil
+		}
 		wrapped := fmt.Errorf("probe actor: %w", err)
 		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
@@ -888,7 +950,7 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	if err != nil {
 		return err
 	}
-	agentBinding, _, ateClient, actorName, harnessAdapter := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName, resolved.harnessAdapter
+	agentBinding, profile, ateClient, actorName, harnessAdapter := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName, resolved.harnessAdapter
 	record := *loaded
 	if record.DesiredActorName != "" && record.DesiredActorName != actorName {
 		return fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
@@ -963,9 +1025,76 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
 	)
+	finishRevertedRecovery := func(snapshotID string) error {
+		epoch, err := p.beginRollback(opCtx, s, binding, l, snapshotID)
+		if err != nil {
+			return err
+		}
+		finish := func(ctx context.Context) error { return s.FinishRecoverySwitch(ctx, l, own) }
+		return p.completeRevertedRecovery(opCtx, ateClient, binding, harnessAdapter, l, check, finish, epoch)
+	}
+	revertRecovery := func() (bool, error) {
+		snapshotID, reverted, err := p.guardedRevert(opCtx, ateClient, profile, binding, l, check)
+		if err != nil || !reverted {
+			return false, err
+		}
+		if err := finishRevertedRecovery(snapshotID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	// Complete any Revert that was in flight when the previous recovery attempt
+	// was interrupted. The marker is set under the recovery lease before the
+	// Revert RPC and cleared when the epoch is persisted; a SUSPENDED Actor
+	// means the Revert applied remotely, a CRASHED one that it never did.
+	// Either way the epoch must be advanced once, the Actor resumed and
+	// verified, and the captured references GET-checked before dispatch reopens.
+	if pendingRevert, err := s.RevertPending(opCtx, binding.ID); err != nil {
+		return err
+	} else if pendingRevert {
+		if err := check(opCtx); err != nil {
+			return err
+		}
+		current, err := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
+		if err != nil {
+			return fmt.Errorf("read actor for pending revert: %w", err)
+		}
+		if current.UID != binding.ActorUID {
+			return fmt.Errorf("%w: pending revert actor uid %q does not match bound uid %q", ErrProvisionFailed, current.UID, binding.ActorUID)
+		}
+		switch current.State {
+		case "ACTOR_STATE_SUSPENDED":
+			if err := finishRevertedRecovery(""); err != nil {
+				return err
+			}
+			logger.Info("recovered dedicated actor after pending revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
+		case "ACTOR_STATE_CRASHED":
+			snapshotID, reverted, err := p.guardedRevert(opCtx, ateClient, profile, binding, l, check)
+			if err != nil {
+				return err
+			}
+			if !reverted {
+				return fmt.Errorf("%w: retry of pending guarded revert was rejected", ErrProvisionFailed)
+			}
+			if err := finishRevertedRecovery(snapshotID); err != nil {
+				return err
+			}
+			logger.Info("recovered dedicated actor after pending guarded revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
+		default:
+			return fmt.Errorf("%w: pending revert actor in state %q", ErrProvisionFailed, current.State)
+		}
+	}
 	resumed, _, err := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
+		if recovered, recoverErr := revertRecovery(); recoverErr != nil {
+			return recoverErr
+		} else if recovered {
+			logger.Info("recovered dedicated actor after guarded revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
+		}
 		return fmt.Errorf("%w: resume actor: %w", ErrProvisionFailed, err)
 	}
 	if resumed.UID != binding.ActorUID {
@@ -976,6 +1105,12 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	}
 	probed, err := p.Prober.Probe(opCtx, registrationFor(binding, harnessAdapter))
 	if err != nil {
+		if recovered, recoverErr := revertRecovery(); recoverErr != nil {
+			return recoverErr
+		} else if recovered {
+			logger.Info("recovered dedicated actor after guarded revert", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+			return nil
+		}
 		return fmt.Errorf("%w: probe actor: %w", ErrProvisionFailed, err)
 	}
 	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
@@ -983,6 +1118,13 @@ func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, age
 	}
 	if err := p.observeConfigGate(opCtx, ateClient, resumed, binding, probed.ConfigGate, "config_switching", l.Owner, l.Epoch); err != nil {
 		return fmt.Errorf("observe config gate after recovery: %w", err)
+	}
+	if epoch, pending, err := s.CurrentRollbackEpoch(opCtx, binding.ID); err != nil {
+		return err
+	} else if pending {
+		if err := p.ReconcileRollback(opCtx, binding, l, epoch); err != nil {
+			return err
+		}
 	}
 	if err := s.FinishRecoverySwitch(opCtx, l, own); err != nil {
 		return err

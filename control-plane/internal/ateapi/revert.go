@@ -2,6 +2,7 @@ package ateapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
@@ -55,16 +56,27 @@ func (c *Client) RevertActor(ctx context.Context, space, name string, guard Reve
 		Uid: guard.UID, Version: current.GetMetadata().GetVersion(),
 	}})
 	if err != nil {
-		return Actor{}, "", mapActorGuardError(err)
+		mapped := mapActorGuardError(err)
+		if errors.Is(mapped, ErrActorPrecondition) {
+			return Actor{}, "", mapped
+		}
+		// A transport failure or timeout is not a confirmed rejection: the
+		// platform may have applied the Revert before the response was lost.
+		return Actor{}, "", fmt.Errorf("%w: %w", ErrRevertResultUnknown, mapped)
 	}
+	// The RPC succeeded: from here on the Revert may have applied remotely, so
+	// response validation failures are unknown outcomes rather than preconditions.
 	reverted := response.GetActor()
 	if err := checkActor(reverted, ref, guard.UID, suspended); err != nil {
-		return Actor{}, "", err
+		return Actor{}, "", fmt.Errorf("%w: revert response actor validation failed: %v", ErrRevertResultUnknown, err)
 	}
 	verified := latestSnapshot(reverted, false)
 	if !usableSnapshot(verified) || verified.GetUuid() != snapshot.GetUuid() || verified.GetGeneration() != snapshot.GetGeneration() {
-		return Actor{}, "", fmt.Errorf("%w: could not verify the restored durable snapshot", ErrActorPrecondition)
+		return Actor{}, "", fmt.Errorf("%w: could not verify the restored durable snapshot", ErrRevertResultUnknown)
 	}
 	actor, err := actorFromProto(reverted, space, name)
-	return actor, verified.GetUuid(), err
+	if err != nil {
+		return Actor{}, "", fmt.Errorf("%w: invalid reverted actor response: %v", ErrRevertResultUnknown, err)
+	}
+	return actor, verified.GetUuid(), nil
 }

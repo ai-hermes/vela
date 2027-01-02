@@ -13,6 +13,11 @@ import (
 )
 
 var ErrActorPrecondition = errors.New("ateapi: actor precondition failed")
+
+// ErrRevertResultUnknown reports that the Revert RPC may have applied remotely
+// (it returned successfully, timed out, or returned an unverifiable response) so
+// callers must not treat the result as definitely not executed.
+var ErrRevertResultUnknown = errors.New("ateapi: revert result unknown")
 var ErrConfigUpdateRejected = errors.New("ateapi: config volume update rejected")
 
 const (
