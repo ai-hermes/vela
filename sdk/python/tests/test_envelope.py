@@ -634,6 +634,16 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
         self.assertNotIn("tenantId", record)
         self.assertEqual(record["usage"][0]["model"], "reference-model")
 
+    def test_model_is_hidden_without_model_selection_capability(self) -> None:
+        selected = {"provider": "reference", "id": "chosen-model"}
+        admitted = self.submit("model-hidden", model=selected)
+        self.assertEqual(admitted.status, 202, admitted.text)
+        record = self.wait_terminal(admitted.json()["submissionId"])
+        self.assertNotIn("model", record)
+        self.assertEqual(record["usage"][0]["model"], "chosen-model")
+        replay = self.submit("model-hidden", model=None)
+        self.assertEqual((replay.status, replay.json()["created"]), (202, False))
+
     def test_unknown_status_404_and_nonterminal_state(self) -> None:
         unknown = self.request("GET", "/submissions/999999999")
         self.assertEqual(unknown.status, 404)

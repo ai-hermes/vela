@@ -68,6 +68,7 @@ class LangGraphConfig:
     test_run_budget: bool = False
     test_run_budget_max_output_tokens: int = 4096
     test_run_budget_unenforceable: bool = False
+    llm_available_models: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.config_revision_mode not in ("echo", "verify"):
@@ -159,4 +160,7 @@ class LangGraphConfig:
                 (source.get("VELA_TEST_RUN_BUDGET_MAX_OUTPUT_TOKENS") or "4096").strip() or "4096"
             ),
             test_run_budget_unenforceable=source.get("VELA_TEST_RUN_BUDGET_UNENFORCEABLE") == "1",
+            llm_available_models=frozenset(
+                {model, *parse_approval_tools(source.get("VELA_LLM_AVAILABLE_MODELS"))}
+            ),
         )

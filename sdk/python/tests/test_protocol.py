@@ -27,6 +27,7 @@ from vela_runtime_sdk.protocol import (
     MAX_TOOL_RECORD_BYTES,
     MAX_TOOL_STRUCTURED_BYTES,
     MAX_TOOL_USAGE_BYTES,
+    ModelRef,
     PendingInput,
     ProgressSnapshot,
     SubmissionRecord,
@@ -44,6 +45,7 @@ from vela_runtime_sdk.protocol import (
     parse_cancel_request,
     parse_config_ref,
     parse_input_request,
+    parse_model_ref,
     parse_submit_request,
     validate_artifacts,
     validate_submission_identity,
@@ -92,6 +94,7 @@ class ProtocolValidationTests(unittest.TestCase):
         self.assertEqual(request.requestId, "req-1")
         self.assertEqual(request.aggregateId, "default")
         self.assertIsNone(request.config)
+        self.assertIsNone(request.validated_model())
 
         with self.assertRaises(HttpError) as ctx:
             parse_submit_request({"prompt": "x"})
@@ -109,6 +112,37 @@ class ProtocolValidationTests(unittest.TestCase):
         )
         with self.assertRaises(HttpError):
             parse_submit_request({"requestId": "r", "prompt": "x", "aggregateId": "UPPER"})
+
+    def test_model_ref_validation_is_deferred_and_exact(self) -> None:
+        request = parse_submit_request({
+            "requestId": "model", "prompt": "p",
+            "model": {"provider": " openai ", "id": "gpt-x"},
+        })
+        # Parsing the envelope preserves the raw value; admission validates after dedup.
+        self.assertEqual(
+            request.validated_model(),
+            ModelRef(provider=" openai ", id="gpt-x"),
+        )
+        self.assertEqual(
+            parse_model_ref({"provider": "openai", "id": "gpt-x"}).to_dict(),
+            {"provider": "openai", "id": "gpt-x"},
+        )
+        invalid = (
+            None, [], "openai/gpt-x", {},
+            {"provider": "openai"},
+            {"provider": "openai", "id": "gpt-x", "extra": True},
+            {"provider": " ", "id": "gpt-x"},
+            {"provider": "openai", "id": 1},
+            {"provider": "x" * 129, "id": "gpt-x"},
+            {"provider": "openai", "id": "😀" * 33},
+            {"provider": "\ud800", "id": "gpt-x"},
+        )
+        for value in invalid:
+            with self.subTest(value=repr(value)):
+                deferred = parse_submit_request({"requestId": "r", "prompt": "p", "model": value})
+                with self.assertRaises(HttpError) as ctx:
+                    deferred.validated_model()
+                self.assertEqual((ctx.exception.status, str(ctx.exception)), (400, "invalid model"))
 
     def test_submit_identity_validation_matches_pi(self) -> None:
         agent_id = "bD0F0698-fc0e-49f6-8920-bACc5eA23cBf"

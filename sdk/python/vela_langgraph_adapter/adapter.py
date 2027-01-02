@@ -43,6 +43,7 @@ from vela_runtime_sdk.protocol import (
     Capabilities,
     InputRequest,
     InputResult,
+    ModelRef,
     PendingInput,
     ProgressSnapshot,
     SubmitRequest,
@@ -272,6 +273,8 @@ class LangGraphAdapter(HarnessAdapter):
             "configRevision": self._config.config_revision_mode,
             "submissionIdentity": self._durable_resume,
             "artifacts": True,
+            # Recovery is part of §7.6; memory-only runs do not declare it.
+            "modelSelection": self._durable_resume,
         }
         if self._pending_enabled:
             features["approvals"] = "live+decisions"
@@ -527,6 +530,18 @@ class LangGraphAdapter(HarnessAdapter):
                         created=False,
                     )
 
+            requested_model = request.validated_model()
+            available_models = {self._config.llm_model, *self._config.llm_available_models}
+            if requested_model is not None and (
+                requested_model.provider != self._config.llm_provider
+                or requested_model.id not in available_models
+            ):
+                raise HttpError(400, "model not available")
+            model = requested_model or ModelRef(
+                provider=self._config.llm_provider,
+                id=self._config.llm_model,
+            )
+
             verify_config = self._config.config_revision_mode == "verify"
             hook_policy = None
             if request.toolCallPolicy is not Ellipsis:
@@ -568,6 +583,7 @@ class LangGraphAdapter(HarnessAdapter):
                 "answer": None,
                 "reason": None,
                 "config": config.to_dict() if config is not None else None,
+                "model": model.to_dict(),
                 "usage": None,
                 "createdAt": now,
                 "updatedAt": now,
@@ -875,6 +891,13 @@ class LangGraphAdapter(HarnessAdapter):
                     return json.loads(tenant_json), agent_id
         return self._config.tenant_id, self._config.agent_id
 
+    def _submission_model(self, record: dict[str, Any]) -> ModelRef:
+        stored = record.get("model")
+        if isinstance(stored, dict):
+            return ModelRef.from_dict(stored)
+        # Records admitted before §7.6 used the environment default.
+        return ModelRef(provider=self._config.llm_provider, id=self._config.llm_model)
+
     def status(self, submission_id: int) -> SubmissionRecord | None:
         with self._lock:
             record = self._load_submission_locked(submission_id)
@@ -918,6 +941,7 @@ class LangGraphAdapter(HarnessAdapter):
                 if self._artifact_publisher is not None
                 else [],
                 budgetCharge=self._budget_charge_locked(record),
+                model=self._submission_model(record).to_dict(),
             )
 
     def artifact_content(
@@ -1835,6 +1859,7 @@ class LangGraphAdapter(HarnessAdapter):
                 policy = record.get("toolPolicy")
                 hook_pin = record.get("toolCallPolicy")
                 hook_policy = ToolCallPolicy.from_dict(hook_pin) if hook_pin is not None else None
+                model = self._submission_model(record)
             system_texts = (
                 config_system_texts(base64.b64decode(config_snapshot, validate=True), config_version)
                 if config_snapshot is not None
@@ -1842,7 +1867,7 @@ class LangGraphAdapter(HarnessAdapter):
             )
             graph = build_agent_graph(
                 self._config, saver, self, run, tool_identity=identity, system_texts=system_texts,
-                policy=policy, hook_policy=hook_policy,
+                policy=policy, hook_policy=hook_policy, model=model,
             )
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:
