@@ -331,6 +331,71 @@ version. Publishing `{"schemaVersion":1,"providers":{}}` withdraws all quotes
 for new roots and preserves the D5 missing-price behavior. Tenant routes and
 daily token quota accounting keep their existing contracts.
 
+### Proposed: per-request model selection (additive, #397)
+
+This section is non-normative and not yet implemented. The fixed interface
+contract is
+[#397 comment 8297269446](https://github.com/ai-hermes/vela/issues/397#issuecomment-8297269446).
+The [model selection design](model-selection.md) records goals, data flow,
+per-turn semantics, and failure modes.
+
+- **Model reference.** `ModelRef` is `{"provider":"<provider>","id":"<model-id>"}`.
+  Both fields are strings, non-empty after trimming, and at most 128 UTF-8 bytes
+  each. Only the two keys are accepted; missing/extra fields, non-strings, or
+  whitespace-only values are invalid. Values are compared by exact string match,
+  case-sensitively, without alias expansion or normalization.
+- **Config revisions.** `config.modelParams` remains an open JSON object with
+  the existing 16 KiB and JCS digest rules. Two known keys are proposed:
+  - `allowedModels`: optional array of 1–32 unique `ModelRef` values. Absent
+    `allowedModels` and `defaultModel` means model selection is off for the
+    Agent.
+  - `defaultModel`: optional `ModelRef`. When present, `allowedModels` must be
+    present and contain it.
+  New revisions validate these keys at creation; failures return
+  `400 {"error":"invalid modelParams: <reason>"}` and create no revision.
+  Previously stored revisions remain readable and eligible for activation under
+  the normal lifecycle rules; unknown keys remain preserved and ignored by the
+  runtime. `modelParams.model` remains reserved for the deferred #188 alias
+  design.
+- **Model catalog.**
+  `GET /v1/agents/:agentId/models` uses the tenant key or tenant session (GET
+  needs no CSRF token). It returns the active revision's selection:
+
+  ```json
+  {
+    "selectable": true,
+    "models": [{"provider": "agentgateway", "id": "gpt-6-astra"}],
+    "default": {"provider": "agentgateway", "id": "gpt-6-astra"}
+  }
+  ```
+
+  `models` is the active revision's `allowedModels`; `default` is its
+  `defaultModel` or `null` when unset. `selectable` is true only when
+  `allowedModels` is non-empty and the Agent's runtime declares
+  `features.modelSelection: true` (a runtime not yet probed counts as `false`).
+  When not selectable, the response is exactly
+  `{"selectable":false,"models":[],"default":null}`. Unknown or cross-tenant
+  Agents return `404`.
+- **Submit.** `POST /v1/agents/:agentId/requests` accepts an optional top-level
+  `"model": ModelRef` in addition to the existing fields. Unknown fields
+  continue to return `400`.
+  - Invalid `model` shape returns `400 {"error":"invalid model"}`.
+  - A model not in the active revision's `allowedModels` returns
+    `400 {"error":"model not allowed"}`.
+  - An explicit model when the Agent's runtime lacks `features.modelSelection`
+    (including not yet probed) returns
+    `400 {"error":"model selection not supported"}`.
+  - When `model` is absent, the effective model is the revision's
+    `defaultModel` if set and the runtime declares the capability; otherwise
+    there is no model override and the runtime environment default is used.
+  - The explicit `model` participates in the idempotency fingerprint; the same
+    `requestId` with a different model keeps the existing `409` mismatch
+    behavior.
+  - The request object gains `"model": ModelRef|null`, the effective model sent
+    to the runtime (`null` means the runtime default). It is persisted in a new
+    migration column and immutable after admission. `answer.provider` /
+    `answer.model` continue to reflect the model actually used.
+
 ### New: tenant request quotas (batch D1b)
 
 Before creating a new request on either the shared or dedicated path, the
